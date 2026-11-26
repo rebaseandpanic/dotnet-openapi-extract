@@ -1,8 +1,6 @@
 using System.Text.Json;
 using Asp.Versioning.ApiExplorer;
-using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
-using Swashbuckle.AspNetCore.SwaggerGen;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
@@ -19,11 +17,8 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-using (var provider = builder.Services.BuildServiceProvider())
-{
-    _ = provider.GetRequiredService<IOptions<SwaggerGenOptions>>().Value;
-    _ = provider.GetRequiredService<IOptions<ApiExplorerOptions>>().Value;
-}
+// A service provider built from the host collection while the configuration is still running.
+_ = builder.Services.BuildServiceProvider();
 
 builder.Services.AddSwaggerGen(c =>
 {

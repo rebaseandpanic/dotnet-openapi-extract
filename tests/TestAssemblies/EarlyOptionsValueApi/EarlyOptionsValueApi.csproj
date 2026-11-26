@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for options values read while the configuration is still running, with no service
+       provider built by project code. The old WebHost builds the hosting provider itself: it registers
+       SwaggerGen (info, V_BeforeRead) and ApiExplorerOptions in WebHostBuilder.ConfigureServices, then
+       creates Startup with IOptions<SwaggerGenOptions> and IOptions<ApiExplorerOptions> in its
+       constructor. Startup.ConfigureServices reads both .Value, then registers V_AfterRead and another
+       ApiExplorerOptions setting. The controllers' JSON naming policy (another options type) is set too.
+       The form needs the old WebHost: the generic host does not inject services into Startup. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The form under test is the IWebHostBuilder host that ASP.NET Core 10 marks obsolete. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASPDEPR004;ASPDEPR008</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="8.1.0" />
+  </ItemGroup>
+
+</Project>

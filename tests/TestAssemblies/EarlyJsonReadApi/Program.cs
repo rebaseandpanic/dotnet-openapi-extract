@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -14,10 +13,8 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-using (var provider = builder.Services.BuildServiceProvider())
-{
-    _ = provider.GetRequiredService<IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>>().Value;
-}
+// A service provider built from the host collection while the configuration is still running.
+_ = builder.Services.BuildServiceProvider();
 
 builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower);
 

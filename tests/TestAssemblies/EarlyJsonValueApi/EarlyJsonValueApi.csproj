@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the controllers' JSON options value read while the configuration is still running,
+       with no service provider built by project code. The old WebHost registers AddJsonOptions
+       (snake_case) and a SwaggerGen scheme (another options type, JV_Swagger) in
+       WebHostBuilder.ConfigureServices, then creates Startup with IOptions<Mvc.JsonOptions> in its
+       constructor. Startup.ConfigureServices reads .Value, then registers AddJsonOptions (kebab-case).
+       The form needs the old WebHost: the generic host does not inject services into Startup. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The form under test is the IWebHostBuilder host that ASP.NET Core 10 marks obsolete. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASPDEPR004;ASPDEPR008</NoWarn>
+  </PropertyGroup>
+
+</Project>

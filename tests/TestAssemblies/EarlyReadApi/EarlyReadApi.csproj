@@ -1,9 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
-  <!-- Fixture for options read while the configuration is still running: BuildServiceProvider() on the
-       host collection between registrations, then IOptions<SwaggerGenOptions>.Value and
-       IOptions<ApiExplorerOptions>.Value from that provider. SwaggerGen info and schemes are registered
-       before and after the read; the controllers' JSON naming policy (another options type) is set too. -->
+  <!-- Fixture for a service provider built while the configuration is still running: only
+       BuildServiceProvider() on the host collection between registrations, no options value is read.
+       SwaggerGen info and schemes and ApiExplorerOptions are set before and after it; the controllers'
+       JSON naming policy (another options type) is set before it. -->
   <Import Project="../Shared/ConfigurationFixture.props" />
 
   <!-- The early BuildServiceProvider() is the form under test; the analyzer warns against it. -->
