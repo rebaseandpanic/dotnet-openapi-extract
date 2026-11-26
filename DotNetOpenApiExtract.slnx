@@ -39,6 +39,7 @@
     <Project Path="tests/TestAssemblies/ReceiverFormsApi/ReceiverFormsApi.csproj" />
     <Project Path="tests/TestAssemblies/ReferencesFormsApi/ReferencesFormsApi.csproj" />
     <Project Path="tests/TestAssemblies/RegistrationScopeApi/RegistrationScopeApi.csproj" />
+    <Project Path="tests/TestAssemblies/ReplaceScopeApi/ReplaceScopeApi.csproj" />
     <Project Path="tests/TestAssemblies/SampleApi/SampleApi.csproj" />
     <Project Path="tests/TestAssemblies/StartupBranchApi/StartupBranchApi.csproj" />
     <Project Path="tests/TestAssemblies/StartupByNameApi/StartupByNameApi.csproj" />

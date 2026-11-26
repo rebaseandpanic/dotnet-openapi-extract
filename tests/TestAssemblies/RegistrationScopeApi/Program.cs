@@ -39,27 +39,6 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-// Replace drops what was registered before it, then registers its own options class.
-builder.Services.AddSwaggerGen(c =>
-{
-    c.AddSecurityDefinition("S_BeforeReplace", new OpenApiSecurityScheme
-    {
-        Type = SecuritySchemeType.ApiKey,
-        In = ParameterLocation.Header,
-        Name = "X-S-BeforeReplace",
-    });
-});
-builder.Services.Replace(ServiceDescriptor.Transient<IConfigureOptions<SwaggerGenOptions>, ReplacingSwaggerOptions>());
-builder.Services.AddSwaggerGen(c =>
-{
-    c.AddSecurityDefinition("S_AfterReplace", new OpenApiSecurityScheme
-    {
-        Type = SecuritySchemeType.ApiKey,
-        In = ParameterLocation.Header,
-        Name = "X-S-AfterReplace",
-    });
-});
-
 // TryAddEnumerable leaves what was registered before it.
 builder.Services.AddSwaggerGen(c =>
 {

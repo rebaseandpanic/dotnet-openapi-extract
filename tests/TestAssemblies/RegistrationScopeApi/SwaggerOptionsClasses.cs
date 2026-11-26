@@ -4,21 +4,6 @@ using Swashbuckle.AspNetCore.SwaggerGen;
 
 namespace RegistrationScopeApi;
 
-/// <summary>Put in by Replace.</summary>
-public sealed class ReplacingSwaggerOptions : IConfigureOptions<SwaggerGenOptions>
-{
-    /// <inheritdoc />
-    public void Configure(SwaggerGenOptions c)
-    {
-        c.AddSecurityDefinition("S_Replacing", new OpenApiSecurityScheme
-        {
-            Type = SecuritySchemeType.ApiKey,
-            In = ParameterLocation.Header,
-            Name = "X-S-Replacing",
-        });
-    }
-}
-
 /// <summary>Put in by TryAddEnumerable.</summary>
 public sealed class TryAddedSwaggerOptions : IConfigureOptions<SwaggerGenOptions>
 {
