@@ -6,17 +6,11 @@ namespace ReferencesFormsApi;
 /// <summary>Two overloads of the Swagger registration.</summary>
 public static class ApiSwaggerExtensions
 {
-    /// <summary>Registers SwaggerGen on the services: document info, the JWT scheme and A_ServiceCollection.</summary>
+    /// <summary>Registers SwaggerGen on the services: the JWT scheme and A_ServiceCollection.</summary>
     public static IServiceCollection AddApiSwagger(this IServiceCollection services)
     {
         return services.AddSwaggerGen(c =>
         {
-            c.SwaggerDoc("v1", new()
-            {
-                Title = "References Forms",
-                Version = "1.0",
-                License = new() { Name = "References Forms License", Url = new Uri("https://license.example.com/references-forms") },
-            });
             c.AddSecurityDefinition(JwtBearerDefaults.AuthenticationScheme, new OpenApiSecurityScheme
             {
                 Type = SecuritySchemeType.Http,

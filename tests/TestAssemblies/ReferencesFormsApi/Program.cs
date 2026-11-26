@@ -5,11 +5,13 @@ using ReferencesFormsApi;
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControllers();
 
+// The first declared document: AddOpenApi with the info set by ConfigureDocs.
+builder.Services.AddOpenApi(o => o.ConfigureDocs());
+
 // Overloaded extension: the IServiceCollection overload is the one called.
 builder.Services.AddApiSwagger();
 
-// Extensions on OpenApiOptions.
-builder.Services.AddOpenApi(o => o.ConfigureDocs());
+// Extensions on OpenApiOptions declared twice.
 builder.Services.AddOpenApi("tuned", o =>
 {
     o.Tune();

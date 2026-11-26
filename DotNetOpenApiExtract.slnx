@@ -49,6 +49,7 @@
     <Project Path="tests/TestAssemblies/StartupWebHostApi/StartupWebHostApi.csproj" />
     <Project Path="tests/TestAssemblies/StrayEntryApi/StrayEntryApi.csproj" />
     <Project Path="tests/TestAssemblies/SwaggerSetupApi/SwaggerSetupApi.csproj" />
+    <Project Path="tests/TestAssemblies/TargetTypedInfoApi/TargetTypedInfoApi.csproj" />
     <Project Path="tests/TestAssemblies/TransformerFormsApi/TransformerFormsApi.csproj" />
     <Project Path="tests/TestAssemblies/TraversalFormsApi/TraversalFormsApi.csproj" />
     <Project Path="tests/TestAssemblies/UnreachedFormsApi/UnreachedFormsApi.csproj" />
