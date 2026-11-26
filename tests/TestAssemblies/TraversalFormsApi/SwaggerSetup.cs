@@ -51,7 +51,10 @@ public static class SwaggerSetup
         });
     }
 
-    /// <summary>Registers SwaggerGen through a delegate variable declared here.</summary>
+    /// <summary>
+    /// Registers SwaggerGen through delegate variables declared here: a lambda, an anonymous method
+    /// and a method group.
+    /// </summary>
     public static void AddDelegateHelper(IServiceCollection services)
     {
         Action<SwaggerGenOptions> configure = c =>
@@ -68,6 +71,39 @@ public static class SwaggerSetup
             });
         };
         services.AddSwaggerGen(configure);
+
+        Action<SwaggerGenOptions> anonymous = delegate (SwaggerGenOptions c)
+        {
+            c.AddSecurityDefinition("F_DelegateHelperAnonymous", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.ApiKey,
+                In = ParameterLocation.Header,
+                Name = "X-F-DelegateHelperAnonymous",
+            });
+            c.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+            {
+                [new OpenApiSecuritySchemeReference("F_DelegateHelperAnonymous", document)] = [],
+            });
+        };
+        services.AddSwaggerGen(anonymous);
+
+        Action<SwaggerGenOptions> group = ConfigureHelperGroup;
+        services.AddSwaggerGen(group);
+    }
+
+    /// <summary>Assigned to a delegate variable as a method group inside <see cref="AddDelegateHelper"/>.</summary>
+    public static void ConfigureHelperGroup(SwaggerGenOptions c)
+    {
+        c.AddSecurityDefinition("F_DelegateHelperGroup", new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.ApiKey,
+            In = ParameterLocation.Header,
+            Name = "X-F-DelegateHelperGroup",
+        });
+        c.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+        {
+            [new OpenApiSecuritySchemeReference("F_DelegateHelperGroup", document)] = [],
+        });
     }
 
     /// <summary>Registers SwaggerGen on the collection it receives.</summary>
