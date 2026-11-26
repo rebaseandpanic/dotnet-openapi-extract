@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for AddOpenApi document transformers whose info is not read: a built-in transformer that
+       writes a field of the existing document.Info, a transformer registered by its type and one
+       registered as an instance; no global security requirement is declared. Next to them, the
+       OpenApiOptions forms left for later: Configure, PostConfigure, ConfigureAll and PostConfigureAll
+       of OpenApiOptions, and IConfigureOptions<OpenApiOptions> / IPostConfigureOptions<OpenApiOptions>
+       classes. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.14" />
+  </ItemGroup>
+
+</Project>

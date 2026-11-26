@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the document info set in an extension method in another file: Program.cs calls
+       builder.Services.AddInfoSwagger(), declared in SwaggerExtensions.cs. The document info (title, version, license) is the only configuration, so the value comes from this form alone. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

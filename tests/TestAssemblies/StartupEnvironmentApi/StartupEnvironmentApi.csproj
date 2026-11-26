@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for a Startup type with an environment method: ConfigureServices registers the scheme Key
+       and ConfigureDevelopmentServices registers DevKey. The host calls ConfigureDevelopmentServices in
+       Development and ConfigureServices elsewhere, so neither scheme is set in every run. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The form under test is the IWebHostBuilder host that ASP.NET Core 10 marks obsolete. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASPDEPR004;ASPDEPR008</NoWarn>
+  </PropertyGroup>
+
+</Project>

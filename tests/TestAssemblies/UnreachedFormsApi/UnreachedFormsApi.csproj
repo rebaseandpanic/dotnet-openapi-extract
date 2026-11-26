@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for configuration the traversal from the entry point does not reach. Schemes U_<form>: an
+       options class registered through reflection (assembly scanning), a delegate handed to a method
+       of another assembly (Lazy<T>), an uncalled local function, an options class registered with
+       services.Add(ServiceDescriptor) and one registered only in an uncalled method, and an uncalled
+       method whose AddSwaggerGen delegate holds only IncludeXmlComments. IConfigureNamedOptions<T>
+       classes for SwaggerGenOptions, both JsonOptions and ApiExplorerOptions are registered from the
+       entry point. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- An uncalled local function is one of the forms under test. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);CS8321</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="8.1.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for registrations that do or may not reach the options of the document. SwaggerGen
+       schemes S_<form>: schemes registered before RemoveAll and before Replace of
+       IConfigureOptions<SwaggerGenOptions>, schemes after them, an options class put in by Replace and
+       one by TryAddEnumerable, a registration on new ServiceCollection() and one on a collection of
+       untracked origin. JSON: an unnamed AddJsonOptions next to Configure<Mvc.JsonOptions> with the
+       name "internal" and with a name from the configuration, and ConfigureAll/PostConfigureAll for the
+       minimal API options. AddControllers().AddJsonOptions and AddAuthentication().AddJwtBearer chains
+       on a separate new ServiceCollection(). -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+  </ItemGroup>
+
+</Project>

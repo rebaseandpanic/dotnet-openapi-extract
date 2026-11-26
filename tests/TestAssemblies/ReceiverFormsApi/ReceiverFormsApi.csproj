@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for instance Swagger helpers called on receivers of a known and of an unknown exact type.
+       Every pair of classes declares one scheme: the virtual base body names the header X-Api-Key, the
+       override names another one. A receiver typed as the base and created by a factory that chooses
+       the class at run time (directly and as a method group) has an unknown exact type; a receiver
+       created with new, and a receiver of a sealed type (directly and as a method group), has a known
+       one. A static method group stands next to them. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

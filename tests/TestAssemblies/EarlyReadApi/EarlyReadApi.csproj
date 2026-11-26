@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for options read while the configuration is still running: BuildServiceProvider() on the
+       host collection between registrations, then IOptions<SwaggerGenOptions>.Value and
+       IOptions<ApiExplorerOptions>.Value from that provider. SwaggerGen info and schemes are registered
+       before and after the read; the controllers' JSON naming policy (another options type) is set too. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The early BuildServiceProvider() is the form under test; the analyzer warns against it. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASP0000</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="8.1.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the document info set in an instance method called on an object created in a straight
+       line: var setup = new SwaggerSetup(); AddSwaggerGen(c => setup.Configure(c)). The document info (title, version, license) is the only configuration, so the value comes from this form alone. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

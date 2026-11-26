@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for ApiExplorerOptions of Asp.Versioning set outside AddApiExplorer: an
+       IConfigureOptions<ApiExplorerOptions> class registered with ConfigureOptions<T>() turns on the
+       version substitution, and PostConfigure<ApiExplorerOptions> sets the substitution format. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="8.1.0" />
+  </ItemGroup>
+
+</Project>

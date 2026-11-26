@@ -1,0 +1,18 @@
+<Project>
+
+  <!-- Common settings of the fixtures for configuration written outside the entry point. Each fixture
+       is one compiled form of that configuration; a fixture adds only what its form needs. Imported
+       explicitly so the older fixtures of this folder keep their own settings. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerGen" Version="10.3.0" />
+  </ItemGroup>
+
+</Project>

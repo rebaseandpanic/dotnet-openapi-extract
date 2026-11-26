@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for two OAuth 2 security definitions with one name: the first uses the implicit flow,
+       the second the authorization code flow, with other URLs. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

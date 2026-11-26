@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture with implicit usings turned off: Program.cs and the extension method name every namespace
+       they use. Built with its PDB, like every fixture. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <PropertyGroup>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture whose configuration needs the application's references to bind. It references
+       Microsoft.AspNetCore.OpenApi, the JWT bearer package and Newtonsoft.Json (used by a DTO). Program.cs
+       calls AddApiSwagger() on the services; an overload on IMvcBuilder with its own scheme exists too.
+       The IServiceCollection overload uses JwtBearerDefaults.AuthenticationScheme and a target-typed
+       new() for the document info. AddOpenApi calls o.ConfigureDocs() (one declaration, a built-in
+       transformer that sets document.Info = new …) and o.Tune() / o.Shape(), each declared twice: for
+       OpenApiOptions and for SwaggerGenOptions, with configuration calls in every body and SwaggerDoc in
+       one of them. A call with a receiver of unknown exact type, an uncalled local function with
+       SwaggerDoc, and two uncalled TuneTwice(this SwaggerGenOptions) declarations in two static
+       classes stand next to them. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- An uncalled local function is one of the forms under test. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);CS8321</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.14" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+
+</Project>

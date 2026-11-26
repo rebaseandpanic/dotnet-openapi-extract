@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the document info set by services.Configure<SwaggerGenOptions>(lambda) next to a
+       delegate-less AddSwaggerGen(). The document info (title, version, license) is the only configuration, so the value comes from this form alone. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

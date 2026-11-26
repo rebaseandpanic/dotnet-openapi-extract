@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the controllers' JSON options read while the configuration is still running:
+       BuildServiceProvider() on the host collection, then IOptions<Mvc.JsonOptions>.Value, between two
+       AddJsonOptions registrations. A SwaggerGen scheme (another options type) is registered too. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The early BuildServiceProvider() is the form under test; the analyzer warns against it. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASP0000</NoWarn>
+  </PropertyGroup>
+
+</Project>

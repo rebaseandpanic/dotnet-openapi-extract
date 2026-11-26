@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the Startup type chosen by a condition: UseStartup<DevStartup>() in one branch of an
+       if statement and UseStartup<ProdStartup>() in the other. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- The form under test is the IWebHostBuilder host that ASP.NET Core 10 marks obsolete. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASPDEPR004;ASPDEPR008</NoWarn>
+  </PropertyGroup>
+
+</Project>

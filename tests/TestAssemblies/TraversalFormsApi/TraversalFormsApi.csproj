@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the forms of configuration reached from the entry point through project code. Each
+       form declares its own API key scheme F_<form> with literal fields and a requirement on it; the
+       document info is declared once, in Program.cs. One JSON helper receives the nested serializer
+       options of MVC and of minimal APIs with different naming policies, and once a serializer options
+       object that does not come from the options. Execution probes stand in the constructor of an
+       options class, in a static helper called from Program.cs and in the AddSwaggerGen callback of
+       that helper. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- builder.Host.ConfigureServices is one of the forms under test; the analyzer suggests the
+       builder.Services form instead. -->
+  <PropertyGroup>
+    <NoWarn>$(NoWarn);ASP0012</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+  </ItemGroup>
+
+</Project>

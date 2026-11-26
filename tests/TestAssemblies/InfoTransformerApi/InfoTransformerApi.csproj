@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for the document info of AddOpenApi set by the built-in transformer form document.Info = new
+       OpenApiInfo { … }, written in a helper that receives the OpenApiOptions. The document info (title, version, license) is the only configuration, so the value comes from this form alone. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.14" />
+  </ItemGroup>
+
+</Project>

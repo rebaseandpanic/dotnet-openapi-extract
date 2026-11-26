@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for a source file compiled into the assembly from outside the project root:
+       ../LinkedSources/LinkedSwaggerSetup.cs is added with Compile Include. Program.cs calls its method
+       (scheme L_Linked) and a method of a file under the root (scheme L_Local). -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <Compile Include="../LinkedSources/LinkedSwaggerSetup.cs" Link="LinkedSwaggerSetup.cs" />
+  </ItemGroup>
+
+</Project>

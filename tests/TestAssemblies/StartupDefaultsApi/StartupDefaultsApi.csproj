@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for configuration in Startup.ConfigureServices reached through the generic host:
+       Host.CreateDefaultBuilder(args).ConfigureWebHostDefaults(w => w.UseStartup<Startup>()). -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>

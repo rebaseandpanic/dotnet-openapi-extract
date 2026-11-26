@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for configuration under #if SYMBOL / #elif OTHER / #else, built with the symbol OTHER only. Each
+       branch declares its own scheme (P_If, P_Elif, P_Else). Under #if SYMBOL also stand configuration
+       calls of every area (info, JSON, API explorer) and the registrations of two options classes;
+       under #if OTHER configuration names stand only in a comment and a string; under #if SYMBOL ||
+       OTHER stands plain code. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <!-- Exactly the symbols of this fixture: no TRACE, no configuration symbol (DEBUG, RELEASE), no
+       framework symbols. -->
+  <PropertyGroup>
+    <DefineConstants>OTHER</DefineConstants>
+    <DisableImplicitConfigurationDefines>true</DisableImplicitConfigurationDefines>
+    <DisableImplicitFrameworkDefines>true</DisableImplicitFrameworkDefines>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Asp.Versioning.Mvc.ApiExplorer" Version="8.1.0" />
+  </ItemGroup>
+
+</Project>

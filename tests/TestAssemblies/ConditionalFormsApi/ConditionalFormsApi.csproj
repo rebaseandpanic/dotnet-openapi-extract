@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for configuration that does not run in every start of the application. Each conditional
+       form registers its own API key scheme C_<form>: the branches of if/else, a case label, an arm of a
+       switch expression and of the conditional operator, a loop body, a catch block, the right side of
+       &&, || and ??, a conditional access, code after a conditional return, throw, break, continue and
+       goto, a delegate chosen by ?: and an argument chosen by ?:. C_Unconditional is registered
+       unconditionally next to them. The conditions are read from the environment and the
+       configuration, so none of them is a constant. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+</Project>
