@@ -2,10 +2,11 @@
 
   <!-- Fixture for the shape of the call graph from the entry point. CallGraph.Level01 … Level30: every level
        calls the next one twice, and only the last level holds a condition (scheme G_DeepCondition).
-       Next to it: a helper with a registration in each branch of an if/else, a helper called first
-       under a condition and then unconditionally, mutual recursion entered from two places, and a
-       self-recursive helper under a condition followed by one more conditional registration. The
-       conditions come from the environment, so none of them is a constant. -->
+       Next to it: one helper called with the same arguments in both branches of an if/else (scheme
+       G_BothBranches), a helper called first under a condition and then unconditionally, mutual
+       recursion entered from two places, and a self-recursive helper under a condition followed by one
+       more conditional registration. The conditions come from the environment, so none of them is a
+       constant. -->
   <Import Project="../Shared/ConfigurationFixture.props" />
 
 </Project>

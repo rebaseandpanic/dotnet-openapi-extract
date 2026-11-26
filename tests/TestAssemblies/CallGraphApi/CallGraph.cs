@@ -225,33 +225,18 @@ public static class CallGraph
         }
     }
 
-    /// <summary>Registers one scheme in each branch of an if/else.</summary>
-    public static void AddInBothBranches(IServiceCollection services, bool condition)
+    /// <summary>Registers G_BothBranches; called with the same arguments in both branches of one if/else.</summary>
+    public static void AddInEitherBranch(IServiceCollection services)
     {
-        if (condition)
+        services.AddSwaggerGen(c =>
         {
-            services.AddSwaggerGen(c =>
+            c.AddSecurityDefinition("G_BothBranches", new OpenApiSecurityScheme
             {
-                c.AddSecurityDefinition("G_BranchIf", new OpenApiSecurityScheme
-                {
-                    Type = SecuritySchemeType.ApiKey,
-                    In = ParameterLocation.Header,
-                    Name = "X-G-BranchIf",
-                });
+                Type = SecuritySchemeType.ApiKey,
+                In = ParameterLocation.Header,
+                Name = "X-G-BothBranches",
             });
-        }
-        else
-        {
-            services.AddSwaggerGen(c =>
-            {
-                c.AddSecurityDefinition("G_BranchElse", new OpenApiSecurityScheme
-                {
-                    Type = SecuritySchemeType.ApiKey,
-                    In = ParameterLocation.Header,
-                    Name = "X-G-BranchElse",
-                });
-            });
-        }
+        });
     }
 
     /// <summary>Registers the shared scheme.</summary>

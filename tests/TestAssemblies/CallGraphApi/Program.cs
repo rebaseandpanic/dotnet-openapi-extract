@@ -17,8 +17,15 @@ builder.Services.AddSwaggerGen(c =>
 // Every level calls the next one twice; the condition is in the last level only.
 CallGraph.Level01(builder.Services, isDevelopment);
 
-// One registration in each branch of an if/else.
-CallGraph.AddInBothBranches(builder.Services, isDevelopment);
+// One helper with the same arguments in both branches of an if/else.
+if (isDevelopment)
+{
+    CallGraph.AddInEitherBranch(builder.Services);
+}
+else
+{
+    CallGraph.AddInEitherBranch(builder.Services);
+}
 
 // The same helper first under a condition, then unconditionally.
 if (isDevelopment)
