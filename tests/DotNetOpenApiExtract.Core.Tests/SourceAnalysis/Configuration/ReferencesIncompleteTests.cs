@@ -25,11 +25,11 @@ public class ReferencesIncompleteTests
 
         // (1) the bound overload and (2) the one declaration of ConfigureDocs are proved: no warning, no
         // name. (3) Tune and Shape fit two declarations each, under the registration AddOpenApi that does
-        // not bind: their bodies are named. (4) the virtual call on an unknown receiver keeps its own reason.
+        // not bind: their bodies are named — the info of their built-in transformers and their Swagger calls. (4) the virtual call on an unknown receiver keeps its own reason.
         var aggregate = diagnostics.ReferencesIncomplete().Should().ContainSingle().Subject;
         aggregate.SourceLocation.Should().BeNull();
         aggregate.Feature.Should().BeNullOrEmpty();
-        aggregate.Subjects.Should().Equal("Microsoft.AspNetCore.OpenApi", "AddSecurityDefinition", "SwaggerDoc");
+        aggregate.Subjects.Should().Equal("Microsoft.AspNetCore.OpenApi", "AddDocumentTransformer", "AddSecurityDefinition", "SwaggerDoc");
 
         var notApplied = diagnostics.NotApplied().Should().ContainSingle().Subject;
         notApplied.SourceLocation.Should().Be("Program.cs:23");
