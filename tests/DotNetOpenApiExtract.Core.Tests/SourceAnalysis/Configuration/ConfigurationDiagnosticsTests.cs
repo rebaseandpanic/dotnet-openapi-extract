@@ -412,4 +412,28 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
             (ProgramLine(program, "// static leaf"), "conditional"),
         ]);
     }
+
+    [Fact]
+    public void CoalescingAssignmentOfASetting_IsAConditionalWrite()
+    {
+        // ПР-3: the right operand of ??= runs only under a condition. A setting of ApiExplorerOptions keeps
+        // its unit (api-version.setting-conditional on the assignment, the field in Subjects); a JSON setting
+        // gives document.configuration-not-applied with Feature json.
+        var program = """
+            using System.Text.Json;
+            using Asp.Versioning.ApiExplorer;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o => o.SubstitutionFormat ??= "VV"); // explorer
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy ??= JsonNamingPolicy.CamelCase); // json
+            builder.Build().Run();
+            """;
+
+        var diagnostics = BuildWithProgram(TestPaths.FixtureDll("EarlyReadApi"), program);
+
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingConditional).Should().ContainSingle()
+            .Which.Should().Match<ExtractionDiagnostic>(d => d.SourceLocation == ProgramLine(program, "// explorer") && d.Subjects.Single() == "SubstitutionFormat");
+        diagnostics.NotApplied().Should().ContainSingle()
+            .Which.Should().Match<ExtractionDiagnostic>(d => d.SourceLocation == ProgramLine(program, "// json") && d.Feature == "json" && d.Subjects[0] == "conditional");
+    }
 }

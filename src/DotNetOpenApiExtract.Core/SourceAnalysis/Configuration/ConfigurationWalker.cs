@@ -614,7 +614,13 @@ internal sealed class ConfigurationWalker
     {
         if (assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression))
         {
-            Conditionally(LinkKind.CoalesceRight, assignment.Right, () => Eval(assignment.Right));
+            // The write happens only when the member is null: a field write under the condition of ??=.
+            Conditionally(LinkKind.CoalesceRight, assignment.Right, () =>
+            {
+                Eval(assignment.Right);
+                if (assignment.Left is MemberAccessExpressionSyntax)
+                    RecordFieldWrite(assignment, assignment.Left);
+            });
             if (LocalKey(assignment.Left) is { } coalesced)
                 _frame.Env[coalesced] = TracedValue.Unknown;
             return TracedValue.Unknown;
