@@ -159,7 +159,8 @@ public static class SecuritySchemeExtractor
         // delegate the tool does not read, a section binding): such a registration may define any name.
         var definitions = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition")
             .Concat(reached.Where(a => a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen }, Verdict.Kind: VerdictKind.NotApplied })));
-        var requirements = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityRequirement"));
+        // The requirements are written in the exact order of their runs: the array of the document keeps it.
+        var requirements = context.Trace.InExecutionOrder(a => a is { Action: { Kind: ActionKind.Call, Name: "AddSecurityRequirement" }, Verdict.Kind: VerdictKind.Applied });
 
         // The first name decides the scheme; null: the name is unknown, an unapplied definition came first.
         var decided = new Dictionary<string, OpenApiSecurityScheme?>(StringComparer.Ordinal);
@@ -321,8 +322,16 @@ public static class SecuritySchemeExtractor
         }
 
         // ── 3. AddSecurityRequirement registrations ───────────────────────────
-        foreach (var traced in requirements.Where(a => a.Verdict.Kind == VerdictKind.Applied))
+        // Their order is not followed when one runs more times than the trace holds entries: the global
+        // requirements are not written, the schemes are.
+        if (requirements.InApplicationOrder() == null)
+            DiagnosticBag.Deliver(onDiagnostic, ConfigurationDiagnostics.Repetition(requirements, "security", "the global security requirements are not written", context));
+        var seen = new HashSet<ActionRuns>(ReferenceEqualityComparer.Instance);
+        foreach (var traced in requirements.InApplicationOrder() ?? [])
         {
+            // A run repeats what the first run of the same call reported.
+            var report = seen.Add(traced) ? onDiagnostic : Ignore;
+
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             // A requirement that is not an object creation (a variable, a call, a lambda returning one)
             // cannot be read: reported, never guessed.
@@ -331,7 +340,7 @@ public static class SecuritySchemeExtractor
                 if (ObjectCreations.Of(requirement) != null)
                     continue;
                 var where = SourceLocations.Of(requirement, context);
-                DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+                DiagnosticBag.Deliver(report, new ExtractionDiagnostic
                 {
                     Code           = ExtractionDiagnosticCodes.SecurityRequirementNotStatic,
                     Message        = $"{where}: AddSecurityRequirement: {requirement} is not an object creation the extractor can read — " +
@@ -344,17 +353,13 @@ public static class SecuritySchemeExtractor
 
             // One call = one Security Requirement Object: its names are combined (AND),
             // separate calls are alternatives (OR).
-            var entries = TryExtractRequirementSchemeNames(invocation, context, onDiagnostic);
+            var entries = TryExtractRequirementSchemeNames(invocation, context, report);
             if (entries.Count > 0)
-            {
-                // Each run of the call adds its requirement.
-                for (var run = 0L; run < traced.Count; run++)
-                    globalRequirements.Add(entries);
-            }
+                globalRequirements.Add(entries);
         }
 
         // ── 4. Filters that may set the requirements at run time ──────────────
-        if (globalRequirements.Count == 0)
+        if (globalRequirements.Count == 0 && requirements.Runs != null)
             WarnFiltersWithoutRequirements(reached, context, onDiagnostic);
 
         var schemes = decided.Where(e => e.Value != null).ToDictionary(e => e.Key, e => e.Value!, StringComparer.Ordinal);
@@ -1150,6 +1155,9 @@ public static class SecuritySchemeExtractor
             Subjects       = [name.ToString()],
         });
     }
+
+    /// <summary>A subscriber that drops what a repeated run reports again.</summary>
+    private static readonly Action<ExtractionDiagnostic> Ignore = static _ => { };
 
     private static void WarnDuplicateScheme(Action<ExtractionDiagnostic>? onDiagnostic, string schemeName)
         => DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic

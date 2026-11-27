@@ -509,4 +509,30 @@ public class JsonOptionsOnTraceTests
 
         ItemIdName(document, Mvc).Should().Be(Camel);
     }
+
+    [Theory]
+    [InlineData("Json.A(json); json.Converters.Clear(); Json.A(json);", new[] { "FirstConverter" })]
+    [InlineData("Json.A(json); Json.B(json); json.Converters.RemoveAt(0); Json.A(json);", new[] { "SecondConverter", "FirstConverter" })]
+    public void HelperRepeatedAroundOtherChanges_ChangesTheConvertersInTheOrderTheyRun(string calls, string[] converters)
+    {
+        // Table of consumers «конвертеры — в порядке исполнения», Р-2 (Р1): one alias of the serializer options,
+        // a helper called twice with other changes between its calls.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers().AddJsonOptions(o => { var json = o.JsonSerializerOptions; CALLS });
+
+            static class Json
+            {
+                public static void A(JsonSerializerOptions options) => options.Converters.Add(new FirstConverter());
+                public static void B(JsonSerializerOptions options) => options.Converters.Add(new SecondConverter());
+            }
+            """.Replace("CALLS", calls);
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, _ => { }).Mvc;
+
+        mvc.GlobalConverterTypeNames.Select(n => n.Split('.').Last()).Should().Equal(converters);
+    }
 }

@@ -268,6 +268,36 @@ internal static class ConfigurationDiagnostics
         };
     }
 
+    /// <summary>
+    /// The warning of a consumer whose result depends on the order of every run of its actions (the
+    /// converters of a JSON context, the global security requirements), given when an action of it runs more
+    /// times than the bodies of the trace hold entries (<see cref="ActionRunsFold.InExecutionOrder"/>): the
+    /// exact order is not unfolded and the result of the area is left out — <paramref name="what"/> says
+    /// which. <c>Feature</c> is the area; <c>Subjects</c>: <c>repetition</c>, then the configuration call.
+    /// The place is the call from which the number of runs exceeds that size.
+    /// </summary>
+    public static ExtractionDiagnostic Repetition(ExecutionOrder order, string feature, string what, SourceAnalysisContext context)
+    {
+        var action = order.Exceeded!.Action;
+        var node = order.Place ?? action.Node;
+        var place = node is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } ? member.Name : node;
+        var where = SourceLocations.Of(place, context);
+        var precise = $"{where}:{place.GetLocation().GetLineSpan().StartLinePosition.Character + 1}";
+        return new ExtractionDiagnostic
+        {
+            Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotApplied,
+            Message        = $"{precise}: the call repeats {action.Name} ({feature}) more times than the configuration the tool reads holds " +
+                             $"entries, so the exact order of its runs is not followed and {what}. The tool does not run the code: " +
+                             "write the configuration without repeating it through nested calls.",
+            SourceLocation = where,
+            Feature        = feature,
+            Subjects       = [RepetitionToken, action.Name],
+        };
+    }
+
+    /// <summary>The first subject of the warning of <see cref="Repetition"/>.</summary>
+    internal const string RepetitionToken = "repetition";
+
     /// <summary>The CLI options that set the values of the area of a unit, where the tool has them.</summary>
     private static IReadOnlyList<string> Flags(Unit unit) => unit.Key.Feature switch
     {

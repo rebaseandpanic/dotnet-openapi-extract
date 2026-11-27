@@ -71,6 +71,54 @@ public class ConfigurationTraceTests
         writes[2].Verdict.Reason.Should().Be(LinkReason.Conditional);
     }
 
+    /// <summary>The counterexamples of the order of repeated helpers (Р1): converters on one alias, requirements A, B, A.</summary>
+    public static TheoryData<string> RepeatedHelpers => new()
+    {
+        // Add, then Clear between two calls of one helper
+        """
+        builder.Services.AddControllers().AddJsonOptions(o => { var json = o.JsonSerializerOptions; Json.A(json); json.Converters.Clear(); Json.A(json); });
+        """,
+        // AddA, AddB, RemoveAt(0), AddA
+        """
+        builder.Services.AddControllers().AddJsonOptions(o => { var json = o.JsonSerializerOptions; Json.A(json); Json.B(json); json.Converters.RemoveAt(0); Json.A(json); });
+        """,
+        // the requirements A, B, A
+        """
+        builder.Services.AddSwaggerGen(c => { Security.A(c); Security.B(c); Security.A(c); });
+        """,
+    };
+
+    [Theory]
+    [MemberData(nameof(RepeatedHelpers))]
+    public void ExecutionOrderOfTheFold_IsTheOrderOfTheFullExpansion(string statements)
+    {
+        // Р-2, ИНВ-6 (Р1): the runs a consumer of the order reads come in the order of the full expansion.
+        var context = InMemory("""
+            var builder = WebApplication.CreateBuilder(args);
+            STATEMENTS
+
+            static class Json
+            {
+                public static void A(JsonSerializerOptions options) => options.Converters.Add(new FirstConverter());
+                public static void B(JsonSerializerOptions options) => options.Converters.Add(new SecondConverter());
+            }
+
+            static class Security
+            {
+                public static void A(SwaggerGenOptions c) => c.AddSecurityRequirement(new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("A")] = [] });
+                public static void B(SwaggerGenOptions c) => c.AddSecurityRequirement(new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("B")] = [] });
+            }
+            """.Replace("STATEMENTS", statements));
+        static bool Ordered(ConfigurationAction a) => a.Kind == ActionKind.FieldWrite || a.Name == "AddSecurityRequirement";
+
+        var expanded = context.Trace.Actions.Where(a => Ordered(a.Action)).Select(a => a.Action.Node).ToList();
+        var order = context.Trace.InExecutionOrder(r => Ordered(r.Action));
+
+        expanded.Should().HaveCountGreaterThan(2);
+        order.Runs.Should().NotBeNull();
+        order.Runs!.Select(r => r.Action.Node).Should().Equal(expanded);
+    }
+
     private static SourceAnalysisContext InMemory(string source)
     {
         var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));

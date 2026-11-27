@@ -16,9 +16,9 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// <param name="Last">The position of its last run in the execution order.</param>
 /// <remarks>
 /// A rule of a consumer reads the runs it needs: a value the last run wins takes the action at
-/// <see cref="Last"/>, a value the first run wins at <see cref="First"/>; an effect that adds (a security
-/// requirement, a converter, a repeated definition) is applied <see cref="Count"/> times. The runs of one
-/// action are equal, so this gives what reading every run in order gives, without expanding the call graph.
+/// <see cref="Last"/>, a value the first run wins at <see cref="First"/>. A consumer whose result depends on
+/// the order of every run (the converters, the security requirements) reads them in the exact execution
+/// order from <see cref="ActionRunsFold.InExecutionOrder"/>.
 /// </remarks>
 internal sealed record ActionRuns(TracedAction Traced, long Count, BigInteger First, BigInteger Last)
 {
@@ -45,13 +45,13 @@ internal sealed record ActionRuns(TracedAction Traced, long Count, BigInteger Fi
 internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
 {
     /// <summary>What a value of an action reads: a parameter still to bind, or the text it was bound to.</summary>
-    private abstract record ValueRef;
+    internal abstract record ValueRef;
 
     private sealed record Pending(SyntaxNode Method, ParameterSyntax Parameter) : ValueRef;
 
     private sealed record Bound(string File, string Text) : ValueRef;
 
-    private sealed record Run(
+    internal sealed record Run(
         ConfigurationAction Action,
         ImmutableList<SyntaxNode> CallPath,
         ImmutableList<SyntaxNode> Bodies,
@@ -64,18 +64,43 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
 
     private sealed record RunKey(ConfigurationAction Action, (LinkReason? Reason, bool Foreign) Verdict, bool Removed, string Values);
 
-    private sealed record Visited(BigInteger Length, IReadOnlyList<Run> Runs);
+    /// <summary>An entry of the sequence of a visited body: one of its runs, or the runs of a body it calls.</summary>
+    internal abstract record Item;
+
+    /// <summary>An action of the body itself: the run at <paramref name="Index"/>.</summary>
+    internal sealed record Direct(int Index) : Item;
+
+    /// <summary>A call: the sequence of <paramref name="Child"/>, whose run <c>j</c> is the run <c>Map[j]</c> of the caller.</summary>
+    internal sealed record Nested(Visited Child, int[] Map, SyntaxNode Call) : Item;
+
+    /// <summary>A visited body: the length of its execution, its runs and the sequence that gives their exact order.</summary>
+    internal sealed record Visited(BigInteger Length, IReadOnlyList<Run> Runs, ImmutableArray<Item> Items);
 
     private readonly Dictionary<(TracedBody Body, (LinkReason?, bool) Prefix, string After), Visited> _memo = new(new MemoComparer());
 
-    /// <summary>The runs of the actions of the trace, ordered by their first run.</summary>
-    public IReadOnlyList<ActionRuns> Build()
+    /// <summary>The runs of the actions of the trace, with the sequence of their exact order.</summary>
+    public ActionRunsFold Build()
     {
         var root = Visit(trace.Root, (null, false), ImmutableDictionary<OptionsKind, ConfigurationLink>.Empty);
-        return root.Runs
-            .Select(r => new ActionRuns(Materialize(r), r.Count, r.First, r.Last))
-            .OrderBy(r => r.First)
-            .ToList();
+        var runs = root.Runs.Select(r => new ActionRuns(Materialize(r), r.Count, r.First, r.Last)).ToList();
+        return new ActionRunsFold(root, runs, SizeOf(trace.Root));
+    }
+
+    /// <summary>The number of entries of every body the trace holds, each body counted once.</summary>
+    private static long SizeOf(TracedBody root)
+    {
+        var seen = new HashSet<TracedBody>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TracedBody>([root]);
+        long size = 0;
+        while (pending.TryPop(out var body))
+        {
+            if (!seen.Add(body))
+                continue;
+            size += body.Entries.Count;
+            foreach (var call in body.Entries.OfType<CallEntry>())
+                pending.Push(call.Body);
+        }
+        return size;
     }
 
     private TracedAction Materialize(Run run)
@@ -105,23 +130,26 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
         if (_memo.TryGetValue(key, out var known))
             return known;
 
-        var runs = new Dictionary<RunKey, Run>();
-        var order = new List<RunKey>();
-        void Add(Run run)
+        var runs = new Dictionary<RunKey, int>();
+        var order = new List<Run>();
+        var items = ImmutableArray.CreateBuilder<Item>();
+        int Add(Run run)
         {
             var runKey = new RunKey(run.Action, VerdictClass(run.Links), run.Removal != null, Fingerprint(run.Values));
-            if (runs.TryGetValue(runKey, out var existing))
+            if (runs.TryGetValue(runKey, out var index))
             {
-                runs[runKey] = existing with
+                var existing = order[index];
+                order[index] = existing with
                 {
                     Count = existing.Count + run.Count,
                     First = BigInteger.Min(existing.First, run.First),
                     Last = BigInteger.Max(existing.Last, run.Last),
                 };
-                return;
+                return index;
             }
-            runs[runKey] = run;
-            order.Add(runKey);
+            runs[runKey] = order.Count;
+            order.Add(run);
+            return order.Count - 1;
         }
 
         BigInteger offset = 0;
@@ -133,8 +161,8 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
             switch (body.Entries[i])
             {
                 case ActionEntry { Action: var action }:
-                    Add(new Run(action, [], [], action.Links, action.Options is { } options ? RemovalAfter(options.Kind) : null,
-                        ValuesOf(action), 1, offset, offset));
+                    items.Add(new Direct(Add(new Run(action, [], [], action.Links, action.Options is { } options ? RemovalAfter(options.Kind) : null,
+                        ValuesOf(action), 1, offset, offset))));
                     offset += 1;
                     break;
 
@@ -146,9 +174,11 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
                         .ToImmutableDictionary(r => r.Kind, r => r.Link!);
                     var inner = Visit(call.Body, Combine(prefix, call.Links), later);
                     var method = call.Body.Node.Parent;
-                    foreach (var run in inner.Runs)
+                    var map = new int[inner.Runs.Count];
+                    for (var j = 0; j < inner.Runs.Count; j++)
                     {
-                        Add(run with
+                        var run = inner.Runs[j];
+                        map[j] = Add(run with
                         {
                             CallPath = run.CallPath.Insert(0, call.Call),
                             Bodies = run.Bodies.Insert(0, call.Body.Node),
@@ -158,13 +188,14 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
                             Last = run.Last + offset,
                         });
                     }
+                    items.Add(new Nested(inner, map, call.Call));
                     offset += inner.Length;
                     break;
                 }
             }
         }
 
-        var visited = new Visited(offset, order.Select(k => runs[k]).ToList());
+        var visited = new Visited(offset, order, items.ToImmutable());
         _memo[key] = visited;
         return visited;
     }
@@ -225,4 +256,131 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
         public int GetHashCode((TracedBody Body, (LinkReason?, bool) Prefix, string After) obj) =>
             HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Body), obj.Prefix, obj.After);
     }
+}
+
+/// <summary>
+/// The fold of the trace: its runs, and the exact execution order of the runs a consumer selects, unfolded
+/// from the sequence of the visited bodies without expanding the bodies that hold none of them.
+/// </summary>
+internal sealed class ActionRunsFold
+{
+    private readonly ActionRunsBuilder.Visited _root;
+    private readonly IReadOnlyList<ActionRuns> _runs;
+    private readonly long _size;
+
+    internal ActionRunsFold(ActionRunsBuilder.Visited root, IReadOnlyList<ActionRuns> runs, long size)
+    {
+        _root = root;
+        _runs = runs;
+        _size = size;
+        Runs = runs.OrderBy(r => r.First).ToList();
+    }
+
+    /// <summary>The runs of the actions of the trace, ordered by their first run.</summary>
+    public IReadOnlyList<ActionRuns> Runs { get; }
+
+    /// <summary>
+    /// Every run of the actions <paramref name="select"/> takes, in the exact execution order of the whole
+    /// configuration — one element per run, the same <see cref="ActionRuns"/> repeated for each run of it.
+    /// The order is given only when no selected action runs more times than the bodies of the trace hold
+    /// entries all together (each body counted once): the sequence is then at most that size per action, and
+    /// unfolding it stays polynomial in the sources. Otherwise <see cref="ExecutionOrder.Exceeded"/> names the
+    /// action and the call from which the number of its runs exceeds that size.
+    /// </summary>
+    public ExecutionOrder InExecutionOrder(Func<ActionRuns, bool> select)
+    {
+        var selected = new HashSet<int>();
+        for (var i = 0; i < _runs.Count; i++)
+        {
+            if (!select(_runs[i]))
+                continue;
+            if (_runs[i].Count > _size)
+                return new ExecutionOrder(null, _runs[i], PlaceOf(i));
+            selected.Add(i);
+        }
+
+        return new ExecutionOrder([.. Expand(_root, selected).Select(i => _runs[i])], null, null);
+    }
+
+    private static IEnumerable<int> Expand(ActionRunsBuilder.Visited visited, HashSet<int> selected)
+    {
+        foreach (var item in visited.Items)
+        {
+            switch (item)
+            {
+                case ActionRunsBuilder.Direct direct when selected.Contains(direct.Index):
+                    yield return direct.Index;
+                    break;
+                case ActionRunsBuilder.Nested nested:
+                    var inner = new HashSet<int>();
+                    for (var j = 0; j < nested.Map.Length; j++)
+                    {
+                        if (selected.Contains(nested.Map[j]))
+                            inner.Add(j);
+                    }
+                    if (inner.Count == 0)
+                        break;
+                    foreach (var j in Expand(nested.Child, inner))
+                        yield return nested.Map[j];
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The call, on the path of the first run of the run <paramref name="index"/>, from which the number of
+    /// its runs exceeds the size of the trace: the call of the deepest body in which it runs more times.
+    /// </summary>
+    private SyntaxNode? PlaceOf(int index)
+    {
+        SyntaxNode? place = null;
+        var visited = _root;
+        var position = visited.Runs[index].First;
+        while (true)
+        {
+            BigInteger offset = 0;
+            ActionRunsBuilder.Nested? into = null;
+            var inner = -1;
+            foreach (var item in visited.Items)
+            {
+                if (item is ActionRunsBuilder.Nested nested && position >= offset && position < offset + nested.Child.Length)
+                {
+                    for (var j = 0; j < nested.Map.Length; j++)
+                    {
+                        if (nested.Map[j] == index && nested.Child.Runs[j].First == position - offset)
+                        {
+                            inner = j;
+                            break;
+                        }
+                    }
+                    into = nested;
+                    break;
+                }
+                offset += item is ActionRunsBuilder.Nested n ? n.Child.Length : 1;
+            }
+
+            if (into == null || inner < 0)
+                return place;
+            if (visited.Runs[index].Count > _size)
+                place = into.Call;
+            visited = into.Child;
+            index = inner;
+            position -= offset;
+        }
+    }
+}
+
+/// <summary>
+/// The runs a consumer selected in their exact execution order, or, when an action of them runs more times
+/// than the trace holds entries, that action and the call from which it does (<see cref="Place"/>).
+/// </summary>
+internal sealed record ExecutionOrder(IReadOnlyList<ActionRuns>? Runs, ActionRuns? Exceeded, SyntaxNode? Place)
+{
+    /// <summary>
+    /// <see cref="Runs"/> in the order the options apply them: every <c>Configure</c>, then every
+    /// <c>PostConfigure</c>, each in the execution order.
+    /// </summary>
+    public IReadOnlyList<ActionRuns>? InApplicationOrder() => Runs == null
+        ? null
+        : [.. Runs.Where(r => r.Action.Phase != OptionsPhase.PostConfigure), .. Runs.Where(r => r.Action.Phase == OptionsPhase.PostConfigure)];
 }

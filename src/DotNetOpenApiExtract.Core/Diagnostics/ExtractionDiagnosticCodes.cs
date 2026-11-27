@@ -517,6 +517,12 @@ public static class ExtractionDiagnosticCodes
     /// <c>file:line:column</c>. Subjects: the reason, then the names of the configuration calls it
     /// affects (for a step without an area, the name of the call). Feature: the area — <c>info</c>,
     /// <c>security</c> or <c>json</c>; empty for a step without an area.
+    /// Also given, with the reason <c>repetition</c>, when a converter change of a JSON context or a global
+    /// security requirement runs more times than the bodies the walk reads hold entries all together (nested
+    /// calls that each call the next several times): the exact order of its runs is not followed, and the
+    /// converters of that context or the global requirements are left out (the schemes stay). One per area;
+    /// <see cref="ExtractionDiagnostic.SourceLocation"/>: the call from which the number of runs exceeds
+    /// that size; Subjects: <c>repetition</c>, then the configuration call.
     /// </summary>
     public const string DocumentConfigurationNotApplied = "document.configuration-not-applied";
 

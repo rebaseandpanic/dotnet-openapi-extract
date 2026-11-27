@@ -317,12 +317,12 @@ internal sealed class ConfigurationTrace
     private readonly Dictionary<ConfigurationEvent, HashSet<OptionsKind>> _readKinds;
 
     private readonly IReadOnlySet<SyntaxNode> _reached;
-    private readonly Lazy<IReadOnlyList<ActionRuns>> _consumed;
+    private readonly Lazy<ActionRunsFold> _consumed;
 
     internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs, IReadOnlySet<SyntaxNode>? reached = null)
     {
         _reached = reached ?? new HashSet<SyntaxNode>();
-        _consumed = new Lazy<IReadOnlyList<ActionRuns>>(() => new ActionRunsBuilder(this).Build(), LazyThreadSafetyMode.ExecutionAndPublication);
+        _consumed = new Lazy<ActionRunsFold>(() => new ActionRunsBuilder(this).Build(), LazyThreadSafetyMode.ExecutionAndPublication);
         Root = root;
         AttributedInputs = attributedInputs;
         Events = CollectEvents(root).ToList();
@@ -378,7 +378,10 @@ internal sealed class ConfigurationTrace
     /// graph that calls each helper twice, directly or through another helper, stays linear (ИНВ-5), and a
     /// repeated call keeps its effect (Р-2).
     /// </summary>
-    public IReadOnlyList<ActionRuns> ConsumedActions => _consumed.Value;
+    public IReadOnlyList<ActionRuns> ConsumedActions => _consumed.Value.Runs;
+
+    /// <summary>Every run of the actions <paramref name="select"/> takes in the exact execution order: see <see cref="ActionRunsFold.InExecutionOrder"/>.</summary>
+    public ExecutionOrder InExecutionOrder(Func<ActionRuns, bool> select) => _consumed.Value.InExecutionOrder(select);
 
     /// <summary>
     /// The consumed actions that configure options of a kind <paramref name="kinds"/> holds, in the order

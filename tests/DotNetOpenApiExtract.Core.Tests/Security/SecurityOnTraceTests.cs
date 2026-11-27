@@ -530,4 +530,65 @@ public class SecurityOnTraceTests
         TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/authorizationUrl").Should().Be("https://login.example.com/authorize");
         TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/scopes/items.read").Should().Be("Read the items");
     }
+
+    [Fact]
+    public void RequirementsOfAHelperCalledAroundAnother_KeepTheOrderOfTheirRuns()
+    {
+        // Р-2, ИНВ-6 (Р1): each run adds its requirement in the order it runs — A, B, A in the array.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.AddSecurityDefinition("A", Scheme("X-A"));
+                c.AddSecurityDefinition("B", Scheme("X-B"));
+                Setup.A(c);
+                Setup.B(c);
+                Setup.A(c);
+            });
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void A(SwaggerGenOptions c) =>
+                    c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("A", document)] = [] });
+                public static void B(SwaggerGenOptions c) =>
+                    c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("B", document)] = [] });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Requirements(document).Should().BeEquivalentTo(new[] { new[] { "A" }, new[] { "B" }, new[] { "A" } },
+            o => o.WithStrictOrdering());
+    }
+
+    [Fact]
+    public void RequirementRepeatedBeyondTheSizeOfTheTrace_IsNotWritten_AndTheSchemesAre()
+    {
+        // Решение ведущего по Р1: ten levels, each calling the next four times, the leaf defines G and requires
+        // it — 4^9 runs, more than the bodies of the trace hold entries. The order is not unfolded: no global
+        // requirement, the scheme G, one warning of the security with «repetition» at the call of Level07, the
+        // deepest body in which the leaf runs more times than that size (4^3 = 64 against about 45 entries).
+        var levels = Enumerable.Range(1, 9).Select(i =>
+            $"void Level{i:00}() {{ Level{i + 1:00}(); Level{i + 1:00}(); Level{i + 1:00}(); Level{i + 1:00}(); }} // level {i:00}");
+        var program = ProgramHeader + "Level01();\nbuilder.Build().Run();\n\n" + string.Join("\n", levels) + "\n" + """
+            void Level10()
+            {
+                builder.Services.AddSwaggerGen(c =>
+                {
+                    c.AddSecurityDefinition("G", Scheme("X-G"));
+                    c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("G", document)] = [] });
+                });
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("G");
+        TraceBuild.Requirements(document).Should().BeEmpty();
+        var warning = diagnostics.NotApplied().Should().ContainSingle(TraceBuild.Seen(diagnostics)).Subject;
+        warning.Feature.Should().Be("security");
+        warning.Subjects.Should().Equal("repetition", "AddSecurityRequirement");
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// level 07"));
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityRequirementsMayComeFromFilter);
+    }
 }

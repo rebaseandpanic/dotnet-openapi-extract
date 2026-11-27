@@ -177,12 +177,11 @@ public static class JsonOptionsExtractor
 
         var mvc = new ContextReader();
         var http = new ContextReader();
-        // A scalar setting takes the value of the last run of its writes; the converters change at every run of
-        // their changes, in the order of their first runs.
-        var runs = context.Trace.InApplicationOrder(byLastRun: false, OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.JsonUnknownContext);
-        var converters = runs.Where(r => r.Action.Field is { } f && SettingOf(f) == "Converters");
-        var scalars = ConfigurationTrace.InApplicationOrder(runs.Where(r => !(r.Action.Field is { } f && SettingOf(f) == "Converters")), byLastRun: true);
-        foreach (var traced in scalars.Concat(converters))
+        // A scalar setting takes the value of the last run of its writes; the converters of a context change at
+        // every run of their changes, in the exact order of execution (below).
+        var scalars = context.Trace.InApplicationOrder(byLastRun: true, OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.JsonUnknownContext)
+            .Where(r => !IsConverterChange(r, OptionsKind.MvcJson) && !IsConverterChange(r, OptionsKind.HttpJson));
+        foreach (var traced in scalars)
         {
             // A registration the trace does not apply and whose writes are not seen may set any scalar setting
             // of its context (ПР-6): they are unknown from here; of both contexts when its type does not bind.
@@ -221,6 +220,23 @@ public static class JsonOptionsExtractor
             reader.Apply(setting, traced, context, onDiagnostic);
         }
 
+        foreach (var (kind, reader) in new[] { (OptionsKind.MvcJson, mvc), (OptionsKind.HttpJson, http) })
+        {
+            var order = context.Trace.InExecutionOrder(r => r.Verdict.Kind == VerdictKind.Applied && IsConverterChange(r, kind));
+            if (order.InApplicationOrder() is not { } changes)
+            {
+                // The order of the changes is not followed: the converters of the context are left out.
+                reader.LeaveConvertersOut();
+                DiagnosticBag.Deliver(onDiagnostic, ConfigurationDiagnostics.Repetition(order, "json",
+                    $"the converters of the {(kind == OptionsKind.MvcJson ? "MVC" : "HTTP")} JSON options are left out", context));
+                continue;
+            }
+
+            var seen = new HashSet<ActionRuns>(ReferenceEqualityComparer.Instance);
+            foreach (var change in changes)
+                reader.Apply("Converters", change, context, seen.Add(change) ? onDiagnostic : null);
+        }
+
         var mvcOptions = mvc.Result();
         var httpOptions = http.Result();
 #pragma warning disable CS0618 // the merged view is kept for compatibility
@@ -236,6 +252,10 @@ public static class JsonOptionsExtractor
         };
 #pragma warning restore CS0618
     }
+
+    /// <summary>Whether <paramref name="traced"/> changes the converters of the options <paramref name="kind"/>.</summary>
+    private static bool IsConverterChange(ActionRuns traced, OptionsKind kind) =>
+        traced.Action is { Kind: ActionKind.FieldWrite, Field: { } field, Options: { } options } && options.Kind == kind && SettingOf(field) == "Converters";
 
     /// <summary>The serializer options member of each options type: <c>o.JsonSerializerOptions</c>, <c>o.SerializerOptions</c>.</summary>
     private static readonly string[] SerializerMembers = ["JsonSerializerOptions", "SerializerOptions"];
@@ -271,13 +291,12 @@ public static class JsonOptionsExtractor
             var applied = traced.Verdict.Kind == VerdictKind.Applied;
             if (setting == "Converters")
             {
-                // An unapplied change of the converters is not made; an applied one is made at each of its runs.
+                // An unapplied change of the converters is not made; an applied one is made at this run of it.
                 if (applied && traced.Action.Node is InvocationExpressionSyntax invocation)
                 {
                     _applied = true;
                     var view = traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList();
-                    for (var run = 0L; run < traced.Count; run++)
-                        ChangeConverters(invocation, view, context, run == 0 ? onDiagnostic : null);
+                    ChangeConverters(invocation, view, context, onDiagnostic);
                 }
                 return;
             }
@@ -317,6 +336,13 @@ public static class JsonOptionsExtractor
                         WarnNonLiteral(onDiagnostic, setting, value);
                     break;
             }
+        }
+
+        /// <summary>The converters are applied, but in an order the tool does not follow: they are left out.</summary>
+        public void LeaveConvertersOut()
+        {
+            _applied = true;
+            _converters.Clear();
         }
 
         /// <summary>The context applies a setting of JSON whose value is not read.</summary>
