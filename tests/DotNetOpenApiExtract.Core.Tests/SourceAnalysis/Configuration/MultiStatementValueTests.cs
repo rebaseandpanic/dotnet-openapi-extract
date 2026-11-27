@@ -512,6 +512,39 @@ public class MultiStatementValueTests
         warning.Subjects[1].Should().StartWith("(");
     }
 
+    public static TheoryData<string, string?, string?> SchemesWrittenAgainAfterUnreadCode => new()
+    {
+        // what is written again after the scheme went to code the tool does not read, the name in the document (none:
+        // the scheme is omitted), the code at the call
+        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\";", "X-New", ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic },
+        { "scheme.Name = \"X-New\";", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic },
+    };
+
+    [Theory]
+    [MemberData(nameof(SchemesWrittenAgainAfterUnreadCode))]
+    public void SchemeWrittenAgainAfterUnreadCode_KeepsTheMembersWrittenAfter_AndOnlyTheOthersAreUnknown(string again, string? name, string? code)
+    {
+        // US-5 «отказ»: the members written after the call are computed; a member the scheme needs that is not written
+        // again keeps it out, a descriptive one is left out with its warning.
+        var program = InSwaggerGen($$"""
+            var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Old" };
+            ArgumentNullException.ThrowIfNull(scheme); // MARK
+            {{again}}
+            c.AddSecurityDefinition("S", scheme);
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        if (name == null)
+            TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
+        else
+        {
+            TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be(name);
+            TraceBuild.Text(document, "/components/securitySchemes/S/in").Should().Be("header");
+        }
+        diagnostics.Where(d => d.Code == code).Select(d => d.SourceLocation).Should().Contain(ProgramLine(program, "// MARK"), TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================

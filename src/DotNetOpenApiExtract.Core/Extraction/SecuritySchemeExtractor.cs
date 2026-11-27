@@ -671,7 +671,7 @@ public static class SecuritySchemeExtractor
         // A value the walk did not compute — a variable passed by reference or chosen by a condition, an object
         // that went to code the tool does not read — keeps the scheme out, at the place it stopped being known.
         var view = args[1];
-        if ((view.Failure ?? view.UnwrittenFailure) is { } failure)
+        if (view.Failure is { } failure)
             return SchemeDraft.NotComputed(failure.Place);
 
         // The second argument is new OpenApiSecurityScheme { … }, the target-typed new() { … } (the parameter is
@@ -789,7 +789,32 @@ public static class SecuritySchemeExtractor
 
         // The address of OpenID Connect is a slot whether the declaration writes it or not: a flag may give it.
         if (openIdConnect == null)
-            issues.Slots.Add(new UrlSlot(OpenIdConnectUrlFlag, null, "OpenIdConnectUrl"));
+            issues.Slots.Add(openIdConnect = new UrlSlot(OpenIdConnectUrlFlag, null, "OpenIdConnectUrl"));
+
+        // After the object went to code the tool does not read, what was not written again is not known: a member the
+        // scheme needs keeps it out, a descriptive one is left out with its warning, the address is a slot not
+        // computed — a flag may still give it (US-5: the members written after are known).
+        if (view.UnwrittenFailure is { } escaped)
+        {
+            var written = view.Members.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+            string[] needed = scheme.Type switch
+            {
+                null                          => ["Type"],
+                SecuritySchemeType.ApiKey     => ["Name", "In"],
+                SecuritySchemeType.Http       => ["Scheme"],
+                SecuritySchemeType.OAuth2     => ["Flows"],
+                _                             => [],
+            };
+            if (needed.Any(m => !written.Contains(m)))
+                issues.NotComputed(escaped);
+            foreach (var descriptive in new[] { "Description", "BearerFormat" }.Where(m => !written.Contains(m)))
+                issues.SkippedFields.Add(new SkippedField(descriptive, view.Expression, escaped.Place));
+            if (!written.Contains("OpenIdConnectUrl"))
+            {
+                openIdConnect.State = UrlState.NotComputed;
+                openIdConnect.Place = escaped.Place;
+            }
+        }
 
         return new SchemeDraft(scheme, issues.Unresolved, issues.NotComputedAt, issues.Slots, issues.Invalids, issues.SkippedFields);
     }
@@ -1108,7 +1133,7 @@ public static class SecuritySchemeExtractor
         public bool Computed(ObjectView view, out ObjectView resolved)
         {
             resolved = view.Version == ObjectViewVersion.Initializer ? ObjectView.Of(Resolve(view.Expression)) : view;
-            if ((resolved.Failure ?? resolved.UnwrittenFailure) is not { } failure)
+            if (resolved.Failure is not { } failure)
                 return true;
             NotComputed(failure);
             return false;
@@ -1182,6 +1207,11 @@ public static class SecuritySchemeExtractor
             return null;
         }
 
+        // After the flows went to code the tool does not read, a flow not written again may be there or not.
+        if (resolved.UnwrittenFailure is { } escapedFlows
+            && FlowUrlMembers.Keys.Any(f => resolved.Member(f) == null))
+            issues.NotComputed(escapedFlows);
+
         var flows = new OpenApiOAuthFlows();
         foreach (var member in resolved.Members)
         {
@@ -1242,6 +1272,19 @@ public static class SecuritySchemeExtractor
         {
             if (!issues.Slots.Any(s => s.Flow == flow && s.Member == member))
                 issues.Slots.Add(new UrlSlot(OAuthUrlFlag(member)!, flow, member));
+        }
+
+        // After the flow went to code the tool does not read, an address not written again is a slot not computed (a
+        // flag may give it); the scopes and the device address not written again are not known.
+        if (resolved.UnwrittenFailure is { } escaped)
+        {
+            foreach (var slot in issues.Slots.Where(s => s.Flow == flow && resolved.Member(s.Member) == null))
+            {
+                slot.State = UrlState.NotComputed;
+                slot.Place = escaped.Place;
+            }
+            if (resolved.Member("Scopes") == null || flowName == "DeviceAuthorization" && resolved.Member("DeviceAuthorizationUrl") == null)
+                issues.NotComputed(escaped);
         }
 
         // OpenAPI requires the scopes map; a flow that names none has an empty one.
