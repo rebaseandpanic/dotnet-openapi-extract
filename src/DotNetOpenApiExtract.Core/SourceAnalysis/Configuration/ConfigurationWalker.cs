@@ -110,23 +110,24 @@ internal sealed class ConfigurationWalker
                 WalkStatements(block.Statements);
                 break;
             case ArrowExpressionClauseSyntax arrow:
-                Return(Eval(arrow.Expression));
+                Eval(arrow.Expression);
                 break;
             case CompilationUnitSyntax unit:
                 WalkStatements(unit.Members.OfType<GlobalStatementSyntax>().Select(g => g.Statement));
                 break;
             case ExpressionSyntax expression:
-                Return(Eval(expression));
+                Eval(expression);
                 break;
         }
     }
 
     /// <summary>
     /// Reads <paramref name="body"/> as called at <paramref name="call"/> with <paramref name="arguments"/>
-    /// bound to its parameters, adds the call to the current body and returns the value it returns. A body
-    /// on the current path is not entered (recursion), and the call gives nothing.
+    /// bound to its parameters and adds the call to the current body. What the body returns is not traced
+    /// (ПР-5 lists the straight forms only). A body on the current path is not entered (recursion), and the
+    /// call gives nothing.
     /// </summary>
-    private TracedValue EnterBody(
+    private void EnterBody(
         SyntaxNode call,
         ConfigurationLink callLink,
         SyntaxNode body,
@@ -137,7 +138,7 @@ internal sealed class ConfigurationWalker
         if (onPath >= 0)
         {
             _frame.LowestGuard = Math.Min(_frame.LowestGuard, onPath);
-            return TracedValue.Unknown;
+            return;
         }
 
         var bound = parameters.Select(arguments).ToImmutableArray();
@@ -153,7 +154,6 @@ internal sealed class ConfigurationWalker
         // The configuration ends with the body only when the call to it is proved to run.
         if (summary.EndsConfiguration && callLink.IsProved)
             _configurationEnded = true;
-        return summary.Return;
     }
 
     private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters)
@@ -189,7 +189,7 @@ internal sealed class ConfigurationWalker
         _configurationEnded = callerEnded;
         caller.LowestGuard = Math.Min(caller.LowestGuard, frame.LowestGuard);
 
-        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.ReturnValue(), frame.Entered.ToImmutableHashSet(), ended);
+        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended);
         // A body that entered a body on the path above it reads differently on another path; a local
         // function that writes a local it captures changes its caller, which a replay would not do.
         if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
@@ -209,7 +209,6 @@ internal sealed class ConfigurationWalker
         _frame.Env[KeyOf(symbol, parameter.Identifier.Text)] = Typed(value, symbol?.Type, parameter);
     }
 
-    private void Return(TracedValue value) => _frame.Returns.Add(value);
 
     // =========================================================================
     // Statements
@@ -322,7 +321,9 @@ internal sealed class ConfigurationWalker
                 return [];
 
             case ReturnStatementSyntax ret:
-                Return(ret.Expression is { } value ? Eval(value) : TracedValue.Unknown);
+                // The value is not traced; the calls in it run.
+                if (ret.Expression is { } value)
+                    Eval(value);
                 return [new Exit(SyntaxKind.ReturnStatement, ret, Conditional: false, null)];
 
             case ThrowStatementSyntax thrown:
@@ -1114,7 +1115,6 @@ internal sealed class ConfigurationWalker
         foreach (var parameter in ParametersOf(lambda))
             Bind(parameter, values(parameter));
 
-        var savedReturns = _frame.Returns.Count;
         switch (lambda.Body)
         {
             case BlockSyntax block:
@@ -1124,8 +1124,6 @@ internal sealed class ConfigurationWalker
                 Eval(expression);
                 break;
         }
-
-        _frame.Returns.RemoveRange(savedReturns, _frame.Returns.Count - savedReturns);
     }
 
     private static IReadOnlyList<ParameterSyntax> ParametersOf(AnonymousFunctionExpressionSyntax lambda) => lambda switch
@@ -1201,7 +1199,7 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// A call of a method of the project (ПР-4, ПР-8): the body it leads to is read in the place of the
-    /// call with the arguments bound to its parameters, and the call returns the value the body returns.
+    /// call with the arguments bound to its parameters; the value the call returns is not traced.
     /// When the call-link is not proved, every body it could lead to is read under the failing link: their
     /// actions are seen and none is applied. A call that does not bind and leads into a body outside the
     /// compilation is an action without an area, not applied (ПР-2).
@@ -1271,7 +1269,7 @@ internal sealed class ConfigurationWalker
     /// Reads the body of <paramref name="declaration"/> (a method or a local function) as called at
     /// <paramref name="call"/>; <paramref name="arguments"/> gives the value of each parameter by position.
     /// </summary>
-    private TracedValue EnterDeclaration(SyntaxNode call, ConfigurationLink link, SyntaxNode declaration, Func<int, TracedValue> arguments)
+    private void EnterDeclaration(SyntaxNode call, ConfigurationLink link, SyntaxNode declaration, Func<int, TracedValue> arguments)
     {
         var (body, parameters) = declaration switch
         {
@@ -1279,9 +1277,8 @@ internal sealed class ConfigurationWalker
             LocalFunctionStatementSyntax function => ((SyntaxNode?)function.Body ?? function.ExpressionBody, function.ParameterList.Parameters),
             _ => (null, default(SeparatedSyntaxList<ParameterSyntax>)),
         };
-        if (body == null)
-            return TracedValue.Unknown;
-        return EnterBody(call, link, body, parameters, parameter => arguments(parameters.IndexOf(parameter)));
+        if (body != null)
+            EnterBody(call, link, body, parameters, parameter => arguments(parameters.IndexOf(parameter)));
     }
 
     /// <summary>
@@ -1762,7 +1759,6 @@ internal sealed class ConfigurationWalker
 
         public List<TraceEntry> Entries { get; } = [];
 
-        public List<TracedValue> Returns { get; } = [];
 
         /// <summary>The links of the conditional forward gotos whose label is not reached yet, by label.</summary>
         public Dictionary<string, List<ConfigurationLink>> PendingGotos { get; } = new(StringComparer.Ordinal);
@@ -1779,11 +1775,9 @@ internal sealed class ConfigurationWalker
         /// <summary>The lowest position on the path of a body a call inside this one did not enter (recursion).</summary>
         public int LowestGuard { get; set; } = int.MaxValue;
 
-        public TracedValue ReturnValue() =>
-            Returns.Count > 0 && Returns.All(r => Equals(r, Returns[0])) ? Returns[0] : TracedValue.Unknown;
     }
 
-    private sealed record Summary(TracedBody Body, TracedValue Return, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration);
+    private sealed record Summary(TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration);
 
     /// <summary>
     /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
