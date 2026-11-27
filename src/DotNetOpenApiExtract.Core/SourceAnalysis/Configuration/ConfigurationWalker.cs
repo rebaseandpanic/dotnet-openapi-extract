@@ -1985,7 +1985,8 @@ internal sealed class ConfigurationWalker
         var computed = value switch
         {
             ReferenceValue or FailedValue or CapturedValue => true,
-            ExpressionValue => stripped is IdentifierNameSyntax && Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
+            // A local holding an expression, or a member of an object the walk follows; a parameter is read by its call path.
+            ExpressionValue => stripped is MemberAccessExpressionSyntax || Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
             _ => false,
         };
         return computed ? ObjectView.Accumulated(expression, value) : ObjectView.Of(expression);
