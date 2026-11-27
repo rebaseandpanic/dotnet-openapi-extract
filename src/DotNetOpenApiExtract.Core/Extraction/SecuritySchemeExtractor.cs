@@ -235,8 +235,8 @@ public static class SecuritySchemeExtractor
 
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             // A parameter of a helper is the argument of its call on the path of this definition.
-            var view = traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList();
-            var name = view.Count > 0 ? InvocationMatcher.GetStringValue(view[0].Expression, compilation) : null;
+            var view = traced.Action.View.Select(v => v.On(traced.CallPath)).ToList();
+            var name = view.Count > 0 && view[0].Failure == null ? InvocationMatcher.GetStringValue(view[0].Value, compilation) : null;
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
                 // It may run: a name it defines before the first applied definition is unknown; a name that is
@@ -273,12 +273,17 @@ public static class SecuritySchemeExtractor
 
             locations.TryAdd(name!, where);
             var scheme = TryParseSecurityScheme(view, name!, compilation, e => ArgumentValues.Resolve(e, traced.CallPath),
-                out var notStatic, out var invalidUri, out var skippedFields);
+                out var notStatic, out var invalidUri, out var skippedFields, out var notComputedAt);
 
             if (notStatic)
             {
                 if (!decided.ContainsKey(name!) && !omitted.Contains(name!))
+                {
                     omitted.Add(name!);
+                    // A value the walk did not compute is reported where it stopped being known (US-5).
+                    if (notComputedAt != null)
+                        locations[name!] = SourceLocations.Of(notComputedAt, context);
+                }
                 continue;
             }
 
@@ -300,9 +305,9 @@ public static class SecuritySchemeExtractor
                 // later runs defines the name once more.
                 WarnDuplicateScheme(onDiagnostic, name!, traced.Count - 1, traced, context.Trace);
 
-                foreach (var (field, value) in skippedFields)
+                foreach (var (field, value, place) in skippedFields)
                 {
-                    var valueWhere = SourceLocations.Of(value, context);
+                    var valueWhere = SourceLocations.Of(place, context);
                     var pointer = $"{Validation.JsonPointerHelper.ForSecurityScheme(name!)}/{JsonFieldName(field)}";
                     DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
                     {
@@ -463,25 +468,38 @@ public static class SecuritySchemeExtractor
 
     /// <summary>
     /// Attempts to parse an <c>OpenApiSecurityScheme</c> from the view of the arguments of an
-    /// <c>AddSecurityDefinition("Name", new OpenApiSecurityScheme { ... })</c> call.
-    /// Returns null if the second argument is not a recognisable object-creation expression, or
-    /// with <paramref name="notStatic"/> set when a value the scheme needs cannot be resolved statically.
+    /// <c>AddSecurityDefinition("Name", scheme)</c> call, in either version of the view: the creation written
+    /// at the call, or the object several statements built (US-5).
+    /// Returns null if the second argument is not a recognisable object, or with <paramref name="notStatic"/>
+    /// set when a value the scheme needs cannot be resolved statically — <paramref name="notComputedAt"/> then
+    /// holds where the walk stopped computing it, when that is the reason.
     /// </summary>
     private static OpenApiSecurityScheme? TryParseSecurityScheme(
         IReadOnlyList<ObjectView> args, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
         out bool notStatic, out string? invalidUri,
-        out IReadOnlyList<(string Field, ExpressionSyntax Value)> skippedFields)
+        out IReadOnlyList<SkippedField> skippedFields, out SyntaxNode? notComputedAt)
     {
         notStatic = false;
         invalidUri = null;
         skippedFields = [];
+        notComputedAt = null;
         if (args.Count < 2)
             return null;
 
-        // The second argument is new OpenApiSecurityScheme { … } or the target-typed new() { … }
-        // (the parameter is an OpenApiSecurityScheme); loose type check on the explicit form.
-        // Anything else (a variable, a call) cannot be read: the scheme is omitted with a warning.
-        if (ObjectCreations.Of(args[1].Expression) is not { } objCreation)
+        // A value the walk did not compute — a variable passed by reference or chosen by a condition, an object
+        // that went to code the tool does not read — keeps the scheme out, at the place it stopped being known.
+        var view = args[1];
+        if ((view.Failure ?? view.UnwrittenFailure) is { } failure)
+        {
+            notStatic = true;
+            notComputedAt = failure.Place;
+            return null;
+        }
+
+        // The second argument is new OpenApiSecurityScheme { … }, the target-typed new() { … } (the parameter is
+        // an OpenApiSecurityScheme), or the object a variable holds; loose type check on the explicit form.
+        // Anything else (a call) cannot be read: the scheme is omitted with a warning.
+        if (view.Creation is not { } objCreation)
         {
             notStatic = true;
             return null;
@@ -490,43 +508,58 @@ public static class SecuritySchemeExtractor
         if (!ObjectCreations.Creates(objCreation, name => name.Contains("SecurityScheme", StringComparison.Ordinal)))
             return null;
 
-        return ParseObjectInitializer(objCreation.Initializer, schemeName, compilation, resolve, out notStatic, out invalidUri, out skippedFields);
+        return ParseObjectInitializer(view, schemeName, compilation, resolve, out notStatic, out invalidUri, out skippedFields, out notComputedAt);
     }
 
+    /// <summary>A descriptive field left out of a scheme: its name, the value as written, and the place of the warning.</summary>
+    private sealed record SkippedField(string Field, ExpressionSyntax Value, SyntaxNode Place);
+
+    /// <summary>The members of a scheme whose value decides what the scheme is, or that OpenAPI needs: one not known keeps the scheme out.</summary>
+    private static readonly HashSet<string> RequiredMembers = new(StringComparer.Ordinal)
+    {
+        "Type", "In", "Scheme", "Name", "Flows", "OpenIdConnectUrl", "OAuth2MetadataUrl", "Deprecated",
+    };
+
     /// <summary>
-    /// Parses properties from an <c>InitializerExpressionSyntax</c> for <c>OpenApiSecurityScheme</c>.
-    /// Descriptive values that are not literals are skipped. The values an OAuth2 or OpenID Connect
-    /// scheme needs — <c>Flows</c> (every flow, its URLs and scopes), <c>OpenIdConnectUrl</c> — and
+    /// Parses the members of an <c>OpenApiSecurityScheme</c>: those of its initializer, or those several
+    /// statements wrote. Descriptive values that are not literals are skipped. The values an OAuth2 or OpenID
+    /// Connect scheme needs — <c>Flows</c> (every flow, its URLs and scopes), <c>OpenIdConnectUrl</c> — and
     /// <c>OAuth2MetadataUrl</c> / <c>Deprecated</c> must be resolved statically: otherwise
     /// <paramref name="notStatic"/> is set and the scheme is omitted. A fully literal OAuth2 declaration
     /// without flows, or OpenID Connect declaration without its URL, is an extraction error: no OpenAPI
     /// document can hold it.
     /// </summary>
     private static OpenApiSecurityScheme? ParseObjectInitializer(
-        InitializerExpressionSyntax? initializer, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
+        ObjectView view, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
         out bool notStatic, out string? invalidUri,
-        out IReadOnlyList<(string Field, ExpressionSyntax Value)> skippedFields)
+        out IReadOnlyList<SkippedField> skippedFields, out SyntaxNode? notComputedAt)
     {
         notStatic = false;
         invalidUri = null;
         skippedFields = [];
-        if (initializer == null)
+        notComputedAt = null;
+        if (view.Version == ObjectViewVersion.Initializer && view.Creation?.Initializer == null)
             return null;
 
         var scheme = new OpenApiSecurityScheme();
         var issues = new ParseIssues { Resolve = resolve };
 
-        foreach (var expr in initializer.Expressions)
+        foreach (var member in view.Members)
         {
-            if (expr is not AssignmentExpressionSyntax assignment)
+            var propName = member.Name;
+            // A field the walk did not compute (written under a condition, US-5): a descriptive one is left out,
+            // any other keeps the scheme out.
+            if (member.Value.Failure is { } failed)
+            {
+                if (propName is "BearerFormat" or "Description")
+                    issues.SkippedFields.Add(new SkippedField(propName, member.Value.Expression, failed.Place));
+                else if (RequiredMembers.Contains(propName))
+                    issues.NotComputed(failed);
                 continue;
-
-            var propName = (assignment.Left as IdentifierNameSyntax)?.Identifier.Text;
-            if (propName == null)
-                continue;
+            }
 
             // A parameter of a helper is the argument of its call on the path of the definition.
-            var value = resolve(assignment.Right);
+            var value = issues.Scalar(member.Value);
 
             switch (propName)
             {
@@ -562,15 +595,15 @@ public static class SecuritySchemeExtractor
                     break;
 
                 case "Flows":
-                    scheme.Flows = ParseFlows(value, compilation, issues);
+                    scheme.Flows = ParseFlows(member.Value, compilation, issues);
                     break;
 
                 case "OpenIdConnectUrl":
-                    scheme.OpenIdConnectUrl = ParseUri(value, compilation, issues);
+                    scheme.OpenIdConnectUrl = ParseUri(member.Value, compilation, issues);
                     break;
 
                 case "OAuth2MetadataUrl":
-                    scheme.OAuth2MetadataUrl = ParseUri(value, compilation, issues);
+                    scheme.OAuth2MetadataUrl = ParseUri(member.Value, compilation, issues);
                     break;
 
                 case "Deprecated":
@@ -588,6 +621,7 @@ public static class SecuritySchemeExtractor
         if (issues.Unresolved)
         {
             notStatic = true;
+            notComputedAt = issues.NotComputedAt;
             return null;
         }
 
@@ -681,7 +715,37 @@ public static class SecuritySchemeExtractor
         public string? InvalidUri { get; set; }
 
         /// <summary>Descriptive fields left out because their value cannot be resolved statically.</summary>
-        public List<(string Field, ExpressionSyntax Value)> SkippedFields { get; } = [];
+        public List<SkippedField> SkippedFields { get; } = [];
+
+        /// <summary>Where the walk stopped computing the first value the scheme needs (US-5), if that is why it is unresolved.</summary>
+        public SyntaxNode? NotComputedAt { get; private set; }
+
+        /// <summary>A value the scheme needs is not computed: unresolved, at the place of <paramref name="failure"/>.</summary>
+        public void NotComputed(FailedValue failure)
+        {
+            Unresolved = true;
+            NotComputedAt ??= failure.Place;
+        }
+
+        /// <summary>
+        /// The expression a scalar <paramref name="view"/> is read from, a parameter of a helper resolved by the call
+        /// path of the definition: as written, or the expression the walk computed (which may still name one).
+        /// </summary>
+        public ExpressionSyntax Scalar(ObjectView view) => Resolve(view.Value);
+
+        /// <summary>
+        /// <paramref name="view"/> with its helper parameters resolved, as <paramref name="resolved"/>; whether it is
+        /// computed — a value the walk did not compute, or an object that went to code the tool does not read,
+        /// marks the issues unresolved.
+        /// </summary>
+        public bool Computed(ObjectView view, out ObjectView resolved)
+        {
+            resolved = view.Version == ObjectViewVersion.Initializer ? ObjectView.Of(Resolve(view.Expression)) : view;
+            if ((resolved.Failure ?? resolved.UnwrittenFailure) is not { } failure)
+                return true;
+            NotComputed(failure);
+            return false;
+        }
     }
 
     /// <summary>
@@ -708,7 +772,7 @@ public static class SecuritySchemeExtractor
             return null;
         var text = InvocationMatcher.GetStringValue(value, compilation);
         if (text == null)
-            issues.SkippedFields.Add((field, value));
+            issues.SkippedFields.Add(new SkippedField(field, value, value));
         return text;
     }
 
@@ -735,30 +799,32 @@ public static class SecuritySchemeExtractor
 
     /// <summary>
     /// <c>new OpenApiOAuthFlows { Implicit = …, Password = …, ClientCredentials = …, AuthorizationCode = …,
-    /// DeviceAuthorization = … }</c>; anything else marks <paramref name="issues"/> unresolved.
+    /// DeviceAuthorization = … }</c>, or the object several statements built; anything else marks
+    /// <paramref name="issues"/> unresolved.
     /// </summary>
-    private static OpenApiOAuthFlows? ParseFlows(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
+    private static OpenApiOAuthFlows? ParseFlows(ObjectView view, CSharpCompilation? compilation, ParseIssues issues)
     {
-        value = issues.Resolve(value);
-        if (IsNoValue(value))
+        if (!issues.Computed(view, out var resolved))
+            return null;
+        if (IsNoValue(resolved.Value))
             return null; // known: no flows
 
-        if (Creation(value) is not { } creation)
+        if (!resolved.IsObject)
         {
             issues.Unresolved = true;
             return null;
         }
 
         var flows = new OpenApiOAuthFlows();
-        foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+        foreach (var member in resolved.Members)
         {
-            switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+            switch (member.Name)
             {
-                case "Implicit":            flows.Implicit = ParseFlow(assignment.Right, compilation, issues); break;
-                case "Password":            flows.Password = ParseFlow(assignment.Right, compilation, issues); break;
-                case "ClientCredentials":   flows.ClientCredentials = ParseFlow(assignment.Right, compilation, issues); break;
-                case "AuthorizationCode":   flows.AuthorizationCode = ParseFlow(assignment.Right, compilation, issues); break;
-                case "DeviceAuthorization": flows.DeviceAuthorization = ParseFlow(assignment.Right, compilation, issues); break;
+                case "Implicit":            flows.Implicit = ParseFlow(member.Value, compilation, issues); break;
+                case "Password":            flows.Password = ParseFlow(member.Value, compilation, issues); break;
+                case "ClientCredentials":   flows.ClientCredentials = ParseFlow(member.Value, compilation, issues); break;
+                case "AuthorizationCode":   flows.AuthorizationCode = ParseFlow(member.Value, compilation, issues); break;
+                case "DeviceAuthorization": flows.DeviceAuthorization = ParseFlow(member.Value, compilation, issues); break;
             }
         }
 
@@ -766,31 +832,33 @@ public static class SecuritySchemeExtractor
     }
 
     /// <summary>
-    /// <c>new OpenApiOAuthFlow { AuthorizationUrl, TokenUrl, RefreshUrl, DeviceAuthorizationUrl, Scopes }</c>;
-    /// a value that is not a literal (or an in-project constant) marks <paramref name="issues"/> unresolved.
+    /// <c>new OpenApiOAuthFlow { AuthorizationUrl, TokenUrl, RefreshUrl, DeviceAuthorizationUrl, Scopes }</c>, or
+    /// the object several statements built; a value that is not a literal (or an in-project constant) marks
+    /// <paramref name="issues"/> unresolved.
     /// </summary>
-    private static OpenApiOAuthFlow? ParseFlow(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
+    private static OpenApiOAuthFlow? ParseFlow(ObjectView view, CSharpCompilation? compilation, ParseIssues issues)
     {
-        value = issues.Resolve(value);
-        if (IsNoValue(value))
+        if (!issues.Computed(view, out var resolved))
+            return null;
+        if (IsNoValue(resolved.Value))
             return null; // known: no such flow
 
-        if (Creation(value) is not { } creation)
+        if (!resolved.IsObject)
         {
             issues.Unresolved = true;
             return null;
         }
 
         var flow = new OpenApiOAuthFlow();
-        foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+        foreach (var member in resolved.Members)
         {
-            switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+            switch (member.Name)
             {
-                case "AuthorizationUrl":       flow.AuthorizationUrl = ParseUri(assignment.Right, compilation, issues); break;
-                case "TokenUrl":               flow.TokenUrl = ParseUri(assignment.Right, compilation, issues); break;
-                case "RefreshUrl":             flow.RefreshUrl = ParseUri(assignment.Right, compilation, issues); break;
-                case "DeviceAuthorizationUrl": flow.DeviceAuthorizationUrl = ParseUri(assignment.Right, compilation, issues); break;
-                case "Scopes":                 flow.Scopes = ParseScopes(assignment.Right, compilation, issues); break;
+                case "AuthorizationUrl":       flow.AuthorizationUrl = ParseUri(member.Value, compilation, issues); break;
+                case "TokenUrl":               flow.TokenUrl = ParseUri(member.Value, compilation, issues); break;
+                case "RefreshUrl":             flow.RefreshUrl = ParseUri(member.Value, compilation, issues); break;
+                case "DeviceAuthorizationUrl": flow.DeviceAuthorizationUrl = ParseUri(member.Value, compilation, issues); break;
+                case "Scopes":                 flow.Scopes = ParseScopes(member.Value, compilation, issues); break;
             }
         }
 
@@ -803,9 +871,11 @@ public static class SecuritySchemeExtractor
     /// <c>new Uri("…")</c> (or <c>new("…")</c>, an optional <c>UriKind</c>) with a literal or in-project
     /// constant string; anything else marks <paramref name="issues"/> unresolved.
     /// </summary>
-    private static Uri? ParseUri(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
+    private static Uri? ParseUri(ObjectView view, CSharpCompilation? compilation, ParseIssues issues)
     {
-        value = issues.Resolve(value);
+        if (!issues.Computed(view, out var resolved))
+            return null;
+        var value = resolved.Value;
         if (IsNoValue(value))
             return null; // known: no URL
 
@@ -828,34 +898,36 @@ public static class SecuritySchemeExtractor
 
     /// <summary>
     /// <c>new Dictionary&lt;string, string&gt; { ["scope"] = "description", { "scope", "description" } }</c>
-    /// with literal or constant strings; anything else marks <paramref name="issues"/> unresolved.
+    /// with literal or constant strings, or a dictionary several statements filled (<c>Scopes["scope"] = …</c>,
+    /// <c>Scopes.Add(…)</c>); anything else marks <paramref name="issues"/> unresolved.
     /// </summary>
-    private static Dictionary<string, string>? ParseScopes(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
+    private static Dictionary<string, string>? ParseScopes(ObjectView view, CSharpCompilation? compilation, ParseIssues issues)
     {
-        value = issues.Resolve(value);
-        if (IsNoValue(value))
+        if (!issues.Computed(view, out var resolved))
+            return null;
+        if (IsNoValue(resolved.Value))
             return null; // known: no scopes (written as the empty map)
 
         // A constructor copying another dictionary is unknown; a capacity or a comparer is still empty.
-        if (Creation(value) is not { } creation || !OnlyCapacityOrComparer(creation))
+        if (resolved.Creation is not { } creation || !OnlyCapacityOrComparer(creation))
         {
             issues.Unresolved = true;
             return null;
         }
 
-        var scopes = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var entry in creation.Initializer?.Expressions ?? [])
+        if (resolved.EntriesFailure is { } entriesFailure)
         {
-            (ExpressionSyntax Key, ExpressionSyntax Value)? pair = entry switch
-            {
-                AssignmentExpressionSyntax { Left: ImplicitElementAccessSyntax { ArgumentList.Arguments: [var key] } } indexed
-                    => (key.Expression, indexed.Right),
-                InitializerExpressionSyntax { Expressions: [var key, var description] } => (key, description),
-                _ => null,
-            };
-            if (pair is not { } p
-                || InvocationMatcher.GetStringValue(issues.Resolve(p.Key), compilation) is not { } scope
-                || InvocationMatcher.GetStringValue(issues.Resolve(p.Value), compilation) is not { } text)
+            issues.NotComputed(entriesFailure);
+            return null;
+        }
+
+        var scopes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var entry in resolved.Entries)
+        {
+            if (entry is not { Key: { } key, Value: { } description }
+                || key.Failure != null || description.Failure != null
+                || InvocationMatcher.GetStringValue(issues.Scalar(key), compilation) is not { } scope
+                || InvocationMatcher.GetStringValue(issues.Scalar(description), compilation) is not { } text)
             {
                 issues.Unresolved = true;
                 return null;

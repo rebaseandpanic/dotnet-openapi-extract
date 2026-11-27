@@ -212,19 +212,19 @@ public static class DocumentTagsExtractor
         var unknown = new HashSet<string>(StringComparer.Ordinal);
         foreach (var contribution in built.Contributions)
         {
-            var creations = contribution.Creations.ToList();
-            var (url, desc) = RootExternalDocs(creations, compilation);
-            var metadata = TryExtractInfoMetadata(creations, compilation, context.CompilationResult?.SourceRoot);
-            if (!contribution.Applied)
+            var views = contribution.Views;
+            var (url, desc) = RootExternalDocs(views, compilation);
+            var metadata = TryExtractInfoMetadata(views, compilation, context.CompilationResult?.SourceRoot);
+            // An applied declaration whose value the walk did not compute leaves those fields unknown (US-5, ПР-7);
+            // an unapplied one, every field it may set (ПР-6).
+            var fields = contribution.Applied ? NotComputedFields(views) : contribution.Fields ?? WrittenFields(views);
+            foreach (var field in fields)
             {
-                var fields = contribution.Fields ?? WrittenFields(creations);
-                foreach (var field in fields)
-                {
-                    if (!IsSet(field, infoMetadata, rootExternalDocsUrl, rootExternalDocsDesc))
-                        unknown.Add(field);
-                }
-                continue;
+                if (!IsSet(field, infoMetadata, rootExternalDocsUrl, rootExternalDocsDesc))
+                    unknown.Add(field);
             }
+            if (!contribution.Applied)
+                continue;
 
             if (!string.IsNullOrWhiteSpace(url))
             {
@@ -273,10 +273,11 @@ public static class DocumentTagsExtractor
     ];
 
     /// <summary>
-    /// What one declaration of the document built gives: whether it is applied, the <c>OpenApiInfo</c>
-    /// creations it carries, and, for an unapplied one whose info is not read, the fields it may set.
+    /// What one declaration of the document built gives: whether it is applied, the views of the
+    /// <c>OpenApiInfo</c> it carries (the creations written at it, or the object several statements built), and,
+    /// for an unapplied one whose info is not read, the fields it may set.
     /// </summary>
-    private sealed record Contribution(bool Applied, IEnumerable<BaseObjectCreationExpressionSyntax> Creations, IReadOnlyList<string>? Fields);
+    private sealed record Contribution(bool Applied, IReadOnlyList<ObjectView> Views, IReadOnlyList<string>? Fields);
 
     /// <summary>
     /// The document built: the method that declares it, its contributions in the order of application,
@@ -284,8 +285,11 @@ public static class DocumentTagsExtractor
     /// </summary>
     private sealed record BuiltDocumentInfo(string? Method, IReadOnlyList<Contribution> Contributions, IReadOnlyList<AppliedDeclaration> Applied);
 
-    /// <summary>An applied declaration of the document built: a <c>SwaggerDoc</c> call, or the <c>Info</c> assignment of a transformer.</summary>
-    private sealed record AppliedDeclaration(InvocationExpressionSyntax? SwaggerDoc, AssignmentExpressionSyntax? InfoAssignment);
+    /// <summary>
+    /// An applied declaration of the document built: a <c>SwaggerDoc</c> call, or the <c>Info</c> assignment of a
+    /// transformer; the view of its info when the walk computed it from several statements (US-5).
+    /// </summary>
+    private sealed record AppliedDeclaration(InvocationExpressionSyntax? SwaggerDoc, AssignmentExpressionSyntax? InfoAssignment, ObjectView? Computed = null);
 
     private static readonly BuiltDocumentInfo NoDocument = new(null, [], []);
 
@@ -356,15 +360,29 @@ public static class DocumentTagsExtractor
             switch (traced.Action)
             {
                 case { Kind: ActionKind.Call, Name: "SwaggerDoc", Node: InvocationExpressionSyntax swaggerDoc }:
+                    if (ComputedInfo(traced, SwaggerDocInfoArgument(swaggerDoc)?.Expression) is { } computedInfo)
+                    {
+                        contributions.Add(new Contribution(isApplied, [computedInfo], isApplied || computedInfo.IsObject ? null : AllFields));
+                        if (isApplied)
+                            applied.Add(new AppliedDeclaration(swaggerDoc, null, computedInfo));
+                        break;
+                    }
                     var readable = SwaggerDocInfoArgument(swaggerDoc) is not { } info || ObjectCreations.Of(info.Expression) != null;
-                    contributions.Add(new Contribution(isApplied, InfoCreations(swaggerDoc), isApplied || readable ? null : AllFields));
+                    contributions.Add(new Contribution(isApplied, [.. InfoCreations(swaggerDoc).Select(c => ObjectView.Of(c))], isApplied || readable ? null : AllFields));
                     if (isApplied)
                         applied.Add(new AppliedDeclaration(swaggerDoc, null));
                     break;
 
                 case { Kind: ActionKind.Transformer, Node: AssignmentExpressionSyntax { Left: MemberAccessExpressionSyntax { Name.Identifier.Text: "Info" } } assignment }:
+                    if (ComputedInfo(traced, assignment.Right) is { } computedValue)
+                    {
+                        contributions.Add(new Contribution(isApplied, [computedValue], isApplied || computedValue.IsObject ? null : AllFields));
+                        if (isApplied)
+                            applied.Add(new AppliedDeclaration(null, assignment, computedValue));
+                        break;
+                    }
                     var creation = ObjectCreations.Of(assignment.Right);
-                    contributions.Add(new Contribution(isApplied, creation == null ? [] : [creation], isApplied || creation != null ? null : AllFields));
+                    contributions.Add(new Contribution(isApplied, creation == null ? [] : [ObjectView.Of(creation)], isApplied || creation != null ? null : AllFields));
                     if (isApplied)
                         applied.Add(new AppliedDeclaration(null, assignment));
                     break;
@@ -384,6 +402,19 @@ public static class DocumentTagsExtractor
         return new BuiltDocumentInfo(InvocationMatcher.GetSimpleMethodName(((InvocationExpressionSyntax)first.Action.Node).Expression), contributions, applied);
     }
 
+    /// <summary>
+    /// The view of the info <paramref name="argument"/> of a declaration when the walk computed it from several
+    /// statements (US-5): the object a variable holds, a value it did not compute. <see langword="null"/> for the
+    /// info written at the declaration, which is read as written.
+    /// </summary>
+    private static ObjectView? ComputedInfo(ActionRuns traced, ExpressionSyntax? argument)
+    {
+        if (argument == null)
+            return null;
+        var stripped = ObjectView.Strip(argument);
+        return traced.Action.View.FirstOrDefault(v => v.Version == ObjectViewVersion.AccumulatedWrites && v.Expression == stripped);
+    }
+
     /// <summary>The field a write of a member of <c>OpenApiInfo</c> sets; a nested object, every field of it.</summary>
     private static string FieldOfInfoMember(string member) => member switch
     {
@@ -393,50 +424,126 @@ public static class DocumentTagsExtractor
         _              => member,
     };
 
+    /// <summary>The fields of the nested objects of <c>OpenApiInfo</c>, by the member of the info and the member of the nested object.</summary>
+    private static readonly (string Member, (string Member, string Field)[] Fields)[] NestedFields =
+    [
+        ("Contact", [("Name", InfoFieldContactName), ("Email", FieldContactEmail), ("Url", FieldContactUrl)]),
+        ("License", [("Name", FieldLicenseName), ("Url", FieldLicenseLink), ("Identifier", FieldLicenseLink)]),
+        ("ExternalDocs", [("Url", FieldExternalDocsUrl), ("Description", FieldExternalDocsDescription)]),
+    ];
+
+    /// <summary>The field a scalar member of <c>OpenApiInfo</c> sets, or <see langword="null"/> for any other member.</summary>
+    private static string? ScalarField(string member) => member switch
+    {
+        "Title"          => InfoFieldTitle,
+        "Description"    => InfoFieldDescription,
+        "Version"        => "Version",
+        "Summary"        => "Summary",
+        "TermsOfService" => "TermsOfService",
+        _                => null,
+    };
+
     /// <summary>
-    /// The fields the <c>OpenApiInfo</c> creations of a declaration write — whatever their values are: a value
+    /// The fields the <c>OpenApiInfo</c> views of a declaration write — whatever their values are: a value
     /// the tool cannot read is still written when the declaration runs. A nested object that is not a
     /// creation may write every field of it; one known to be absent (<c>null</c>, <c>default</c>) writes none.
+    /// An info whose value the walk did not compute, or that went to code the tool does not read, may write
+    /// every field.
     /// </summary>
-    private static IReadOnlyList<string> WrittenFields(IEnumerable<BaseObjectCreationExpressionSyntax> creations)
+    private static IReadOnlyList<string> WrittenFields(IEnumerable<ObjectView> views)
     {
         var fields = new List<string>();
-        foreach (var creation in creations)
+        foreach (var view in views)
         {
-            foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+            if (view.Failure != null || view.UnwrittenFailure != null)
             {
-                var nested = ObjectCreations.Of(assignment.Right);
-                // A nested object that is known to be absent (null, default) sets none of its fields (InfoMetadata.OrElse);
-                // one that is not a creation may set every one of them.
-                IEnumerable<string> Members(params (string Member, string Field)[] map) =>
-                    nested == null
-                        ? IsNoValue(assignment.Right) ? [] : map.Select(m => m.Field)
-                        : nested.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>()
-                              .Select(a => (a.Left as IdentifierNameSyntax)?.Identifier.Text)
-                              .SelectMany(member => map.Where(m => m.Member == member).Select(m => m.Field)) ?? [];
-                switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+                fields.AddRange(AllFields);
+                continue;
+            }
+
+            foreach (var member in view.Members)
+            {
+                if (ScalarField(member.Name) is { } scalar)
                 {
-                    case "Title":          fields.Add(InfoFieldTitle); break;
-                    case "Description":    fields.Add(InfoFieldDescription); break;
-                    case "Version":        fields.Add("Version"); break;
-                    case "Summary":        fields.Add("Summary"); break;
-                    case "TermsOfService": fields.Add("TermsOfService"); break;
-                    case "Contact":
-                        fields.AddRange(Members(("Name", InfoFieldContactName), ("Email", FieldContactEmail), ("Url", FieldContactUrl)));
-                        break;
-                    case "License":
-                        fields.AddRange(Members(("Name", FieldLicenseName), ("Url", FieldLicenseLink), ("Identifier", FieldLicenseLink)));
-                        break;
-                    case "ExternalDocs":
-                        // Only a declaration that gives a url takes part in the root externalDocs.
-                        var docs = Members(("Url", FieldExternalDocsUrl), ("Description", FieldExternalDocsDescription)).ToList();
-                        if (docs.Contains(FieldExternalDocsUrl))
-                            fields.AddRange(docs);
-                        break;
+                    fields.Add(scalar);
+                    continue;
                 }
+                if (NestedFields.FirstOrDefault(n => n.Member == member.Name) is not { Fields: { } map })
+                    continue;
+                var nested = member.Value;
+                // A nested object that is known to be absent (null, default) sets none of its fields (InfoMetadata.OrElse);
+                // one that is not an object, or not computed, may set every one of them.
+                var written = nested.Failure != null || nested.UnwrittenFailure != null || !nested.IsObject
+                    ? IsNoValue(nested.Value) && nested.Failure == null ? [] : map.Select(m => m.Field)
+                    : nested.Members.SelectMany(n => map.Where(m => m.Member == n.Name).Select(m => m.Field));
+                var list = written.ToList();
+                // Only a declaration that gives a url takes part in the root externalDocs.
+                if (member.Name == "ExternalDocs" && !list.Contains(FieldExternalDocsUrl))
+                    continue;
+                fields.AddRange(list);
             }
         }
         return fields;
+    }
+
+    /// <summary>
+    /// The fields an applied declaration leaves unknown because the walk did not compute their values (US-5,
+    /// ПР-7): a field written under a condition with no unconditional write after it; every field of an info,
+    /// or of a nested object, that is not computed; every field not written after the object went to code the
+    /// tool does not read.
+    /// </summary>
+    private static IReadOnlyList<string> NotComputedFields(IEnumerable<ObjectView> views)
+    {
+        var fields = new List<string>();
+        foreach (var view in views)
+        {
+            if (view.Version != ObjectViewVersion.AccumulatedWrites)
+                continue;
+            if (view.Failure != null)
+            {
+                fields.AddRange(AllFields);
+                continue;
+            }
+
+            var known = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var member in view.Members)
+            {
+                if (ScalarField(member.Name) is { } scalar)
+                {
+                    if (member.Value.Failure != null)
+                        fields.Add(scalar);
+                    else
+                        known.Add(scalar);
+                    continue;
+                }
+                if (NestedFields.FirstOrDefault(n => n.Member == member.Name) is not { Fields: { } map })
+                    continue;
+                var nested = member.Value;
+                if (nested.Failure != null)
+                {
+                    fields.AddRange(map.Select(m => m.Field));
+                    continue;
+                }
+                foreach (var (nestedMember, field) in map)
+                {
+                    if (nested.Member(nestedMember) is { } written)
+                    {
+                        if (written.Value.Failure != null)
+                            fields.Add(field);
+                        else
+                            known.Add(field);
+                    }
+                    else if (nested.UnwrittenFailure != null)
+                        fields.Add(field);
+                    else
+                        known.Add(field);
+                }
+            }
+
+            if (view.UnwrittenFailure != null)
+                fields.AddRange(AllFields.Where(f => !known.Contains(f)));
+        }
+        return fields.Distinct(StringComparer.Ordinal).ToList();
     }
 
     /// <summary>Whether <paramref name="field"/> already has a value from an applied declaration.</summary>
@@ -524,14 +631,15 @@ public static class DocumentTagsExtractor
     }
 
     /// <summary>
-    /// The fields of the <c>OpenApiInfo</c> initializers in a <c>SwaggerDoc</c> / <c>AddOpenApi</c> call —
+    /// The fields of the <c>OpenApiInfo</c> views of a <c>SwaggerDoc</c> / <c>AddOpenApi</c> declaration —
     /// <c>Title</c>, <c>Description</c>, <c>Version</c>, <c>Summary</c>, <c>TermsOfService</c>, <c>Contact</c>,
-    /// <c>License</c> — from literals and in-project constants; other values are skipped, never evaluated.
+    /// <c>License</c> — from literals and in-project constants, as the initializer writes them or as several
+    /// statements left them; other values, and values the walk did not compute, are skipped, never evaluated.
     /// </summary>
-    private static InfoMetadata TryExtractInfoMetadata(IEnumerable<BaseObjectCreationExpressionSyntax> creations, CSharpCompilation? compilation, string? sourceRoot)
+    private static InfoMetadata TryExtractInfoMetadata(IEnumerable<ObjectView> views, CSharpCompilation? compilation, string? sourceRoot)
     {
         var result = new InfoMetadata();
-        foreach (var objCreation in creations)
+        foreach (var view in views)
         {
             string? title = null, description = null, version = null, summary = null, termsOfService = null;
             ContactMetadata? contact = null;
@@ -542,54 +650,58 @@ public static class DocumentTagsExtractor
                 if (value != null)
                     locations[field] = SourceLocations.Of(at, sourceRoot);
             }
-            foreach (var assignment in objCreation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+            string? Text(ObjectView value) => value.Failure == null ? InvocationMatcher.GetStringValue(value.Value, compilation) : null;
+            string? Uri(ObjectView value) => value.Failure == null ? TryExtractUriLiteral(value.Value, compilation) : null;
+
+            foreach (var member in view.Members)
             {
-                switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+                var value = member.Value;
+                switch (member.Name)
                 {
                     case "Title":
-                        title = InvocationMatcher.GetStringValue(assignment.Right, compilation);
-                        Locate(InfoFieldTitle, title, assignment.Right);
+                        title = Text(value);
+                        Locate(InfoFieldTitle, title, value.Value);
                         break;
                     case "Description":
-                        description = InvocationMatcher.GetStringValue(assignment.Right, compilation);
-                        Locate(InfoFieldDescription, description, assignment.Right);
+                        description = Text(value);
+                        Locate(InfoFieldDescription, description, value.Value);
                         break;
                     case "Version":
-                        version = InvocationMatcher.GetStringValue(assignment.Right, compilation);
+                        version = Text(value);
                         break;
                     case "Summary":
-                        summary = InvocationMatcher.GetStringValue(assignment.Right, compilation);
+                        summary = Text(value);
                         break;
                     case "TermsOfService":
-                        termsOfService = TryExtractUriLiteral(assignment.Right, compilation);
+                        termsOfService = Uri(value);
                         break;
                     // The same normalization as the diagnostics: parentheses around the creation are read through.
-                    case "Contact" when ObjectCreations.Of(assignment.Right) is { Initializer: { } contactInit }:
+                    case "Contact" when value.IsObject:
                         string? contactName = null, email = null, contactUrl = null;
-                        foreach (var field in contactInit.Expressions.OfType<AssignmentExpressionSyntax>())
+                        foreach (var field in value.Members)
                         {
-                            switch ((field.Left as IdentifierNameSyntax)?.Identifier.Text)
+                            switch (field.Name)
                             {
                                 case "Name":
-                                    contactName = InvocationMatcher.GetStringValue(field.Right, compilation);
-                                    Locate(InfoFieldContactName, contactName, field.Right);
+                                    contactName = Text(field.Value);
+                                    Locate(InfoFieldContactName, contactName, field.Value.Value);
                                     break;
-                                case "Email": email = InvocationMatcher.GetStringValue(field.Right, compilation); break;
-                                case "Url":   contactUrl = TryExtractUriLiteral(field.Right, compilation); break;
+                                case "Email": email = Text(field.Value); break;
+                                case "Url":   contactUrl = Uri(field.Value); break;
                             }
                         }
                         if (contactName != null || email != null || contactUrl != null)
                             contact = new ContactMetadata(contactName, email, contactUrl);
                         break;
-                    case "License" when ObjectCreations.Of(assignment.Right) is { Initializer: { } licenseInit }:
+                    case "License" when value.IsObject:
                         string? name = null, url = null, identifier = null;
-                        foreach (var field in licenseInit.Expressions.OfType<AssignmentExpressionSyntax>())
+                        foreach (var field in value.Members)
                         {
-                            switch ((field.Left as IdentifierNameSyntax)?.Identifier.Text)
+                            switch (field.Name)
                             {
-                                case "Name":       name = InvocationMatcher.GetStringValue(field.Right, compilation); break;
-                                case "Identifier": identifier = InvocationMatcher.GetStringValue(field.Right, compilation); break;
-                                case "Url":        url = TryExtractUriLiteral(field.Right, compilation); break;
+                                case "Name":       name = Text(field.Value); break;
+                                case "Identifier": identifier = Text(field.Value); break;
+                                case "Url":        url = Uri(field.Value); break;
                             }
                         }
                         if (name != null || url != null || identifier != null)
@@ -785,30 +897,22 @@ public static class DocumentTagsExtractor
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Attempts to extract root-level externalDocs from a <c>SwaggerDoc</c> or
-    /// <c>AddOpenApi</c> call by scanning its arguments for an <c>OpenApiInfo</c>
-    /// object initializer that contains an <c>ExternalDocs</c> property.
+    /// Attempts to extract root-level externalDocs from a <c>SwaggerDoc</c> or <c>AddOpenApi</c> declaration:
+    /// the <c>ExternalDocs</c> of its <c>OpenApiInfo</c> views, written in an initializer or by several statements.
     /// </summary>
-    private static (string? url, string? description) RootExternalDocs(
-        IEnumerable<BaseObjectCreationExpressionSyntax> creations, CSharpCompilation? compilation)
+    private static (string? url, string? description) RootExternalDocs(IEnumerable<ObjectView> views, CSharpCompilation? compilation)
     {
-        // Scan the OpenApiInfo creations of the declaration for an ExternalDocs property.
-        foreach (var objCreation in creations)
+        foreach (var view in views)
         {
-            if (objCreation.Initializer == null)
+            if (view.Member("ExternalDocs") is not { } member)
                 continue;
-
-            foreach (var expr in objCreation.Initializer.Expressions)
-            {
-                if (expr is not AssignmentExpressionSyntax assignment)
-                    continue;
-
-                var propName = (assignment.Left as IdentifierNameSyntax)?.Identifier.Text;
-                if (propName != "ExternalDocs")
-                    continue;
-
-                return ParseExternalDocsExpression(assignment.Right, compilation);
-            }
+            var docs = member.Value;
+            // new OpenApiExternalDocs { … } or the target-typed new() { … }; loose type check on the explicit form.
+            if (!docs.IsObject || docs.Creation is { } creation && !ObjectCreations.Creates(creation, name => name.Contains("ExternalDoc", StringComparison.Ordinal)))
+                return (null, null);
+            var url = docs.Member("Url") is { Value: { Failure: null } urlValue } ? TryExtractUriLiteral(urlValue.Value, compilation) : null;
+            var description = docs.Member("Description") is { Value: { Failure: null } text } ? InvocationMatcher.GetStringValue(text.Value, compilation) : null;
+            return (url, description);
         }
 
         return (null, null);
@@ -984,19 +1088,24 @@ public static class DocumentTagsExtractor
 
         var compilation = context.CompilationResult?.Compilation;
 
-        void Report(string place, ExpressionSyntax value, string what, params string[] flags)
+        void Deliver(string place, SyntaxNode at, string value, string what, string[] flags)
         {
-            if (IsNoValue(value))
-                return;
-            var where = SourceLocations.Of(value, context);
+            var where = SourceLocations.Of(at, context);
             var hint = flags.Length == 0 ? "" : $" Set it with {string.Join(" / ", flags)}.";
             DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
             {
                 Code           = ExtractionDiagnosticCodes.DocumentMetadataNotStatic,
                 Message        = $"{where}: {place}: {value} {what}{hint}",
                 SourceLocation = where,
-                Subjects       = [place, value.ToString(), .. flags],
+                Subjects       = [place, value, .. flags],
             });
+        }
+
+        void Report(string place, ExpressionSyntax value, string what, params string[] flags)
+        {
+            if (IsNoValue(value))
+                return;
+            Deliver(place, value, value.ToString(), what, flags);
         }
 
         void ReportCreation(string place, ExpressionSyntax value, params string[] flags) =>
@@ -1005,30 +1114,47 @@ public static class DocumentTagsExtractor
         void ReportValue(string place, ExpressionSyntax value, params string[] flags) =>
             Report(place, value, "cannot be resolved statically — the field is not written.", flags);
 
-        void CheckMembers(BaseObjectCreationExpressionSyntax creation, string owner, params (string Member, string[] Flags)[] members)
-        {
-            foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+        // A value the walk did not compute from several statements (US-5): reported where it stopped being known.
+        void ReportNotComputed(string place, ObjectView value, FailedValue failure, params string[] flags) =>
+            Deliver(place, failure.Place, value.Expression.ToString(), failure.Kind switch
             {
-                if ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text is { } member
-                    && members.FirstOrDefault(m => m.Member == member) is { Member: not null } known
-                    && ObjectCreations.Of(assignment.Right) == null)
-                    ReportCreation($"{owner}.{member}", assignment.Right, known.Flags);
+                ValueFailureKind.ConditionalWrite => "is written on some paths only — the field is not written.",
+                ValueFailureKind.Escaped => "goes to code the extractor does not read — the fields it may set are not written.",
+                _ => "is not one object the extractor can follow — its fields are not written.",
+            }, flags);
+
+        void CheckMembers(ObjectView creation, string owner, params (string Member, string[] Flags)[] members)
+        {
+            foreach (var member in creation.Members)
+            {
+                if (members.FirstOrDefault(m => m.Member == member.Name) is not { Member: not null } known)
+                    continue;
+                if (member.Value.Failure is { } failure)
+                    ReportNotComputed($"{owner}.{member.Name}", member.Value, failure, known.Flags);
+                else if (member.Value.UnwrittenFailure is { } escaped)
+                    ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped, known.Flags);
+                else if (!member.Value.IsObject)
+                    ReportCreation($"{owner}.{member.Name}", member.Value.Value, known.Flags);
             }
         }
 
         // The string fields read from a creation: a value that is neither a literal nor a constant is reported.
-        void CheckValues(BaseObjectCreationExpressionSyntax creation, string owner, params (string Member, bool IsUri, string[] Flags)[] fields)
+        void CheckValues(ObjectView creation, string owner, params (string Member, bool IsUri, string[] Flags)[] fields)
         {
-            foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+            foreach (var member in creation.Members)
             {
-                if ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text is not { } member
-                    || fields.FirstOrDefault(f => f.Member == member) is not { Member: not null } field)
+                if (fields.FirstOrDefault(f => f.Member == member.Name) is not { Member: not null } field)
                     continue;
+                if (member.Value.Failure is { } failure)
+                {
+                    ReportNotComputed($"{owner}.{member.Name}", member.Value, failure, field.Flags);
+                    continue;
+                }
                 var value = field.IsUri
-                    ? TryExtractUriLiteral(assignment.Right, compilation)
-                    : InvocationMatcher.GetStringValue(assignment.Right, compilation);
+                    ? TryExtractUriLiteral(member.Value.Value, compilation)
+                    : InvocationMatcher.GetStringValue(member.Value.Value, compilation);
                 if (value == null)
-                    ReportValue($"{owner}.{member}", assignment.Right, field.Flags);
+                    ReportValue($"{owner}.{member.Name}", member.Value.Value, field.Flags);
             }
         }
 
@@ -1036,12 +1162,21 @@ public static class DocumentTagsExtractor
         // are no loss of this one, and a flag would set them on the wrong document.
         foreach (var declaration in declarations)
         {
-            IEnumerable<BaseObjectCreationExpressionSyntax> creations;
-            if (declaration.SwaggerDoc is { } invocation)
+            IEnumerable<ObjectView> views;
+            if (declaration.Computed is { } computed)
+            {
+                var place = declaration.SwaggerDoc != null ? "SwaggerDoc info" : "AddOpenApi Info";
+                if ((computed.Failure ?? computed.UnwrittenFailure) is { } failure)
+                    ReportNotComputed(place, computed, failure, InfoFlags);
+                else if (!computed.IsObject)
+                    ReportCreation(place, computed.Value, InfoFlags);
+                views = computed.Failure == null && computed.IsObject ? [computed] : [];
+            }
+            else if (declaration.SwaggerDoc is { } invocation)
             {
                 if (SwaggerDocInfoArgument(invocation) is { } info && ObjectCreations.Of(info.Expression) == null)
                     ReportCreation("SwaggerDoc info", info.Expression, InfoFlags);
-                creations = InfoCreations(invocation);
+                views = InfoCreations(invocation).Select(c => ObjectView.Of(c)).ToList();
             }
             else
             {
@@ -1049,31 +1184,31 @@ public static class DocumentTagsExtractor
                 var creation = ObjectCreations.Of(assignment.Right);
                 if (creation == null)
                     ReportCreation("AddOpenApi Info", assignment.Right, InfoFlags);
-                creations = creation == null ? [] : [creation];
+                views = creation == null ? [] : [ObjectView.Of(creation)];
             }
 
-            foreach (var creation in creations)
+            foreach (var view in views)
             {
-                CheckMembers(creation, "OpenApiInfo", ("Contact", ContactFlags), ("License", LicenseFlags), ("ExternalDocs", []));
-                CheckValues(creation, "OpenApiInfo",
+                CheckMembers(view, "OpenApiInfo", ("Contact", ContactFlags), ("License", LicenseFlags), ("ExternalDocs", []));
+                CheckValues(view, "OpenApiInfo",
                     ("Title", false, ["--title"]), ("Description", false, ["--description"]), ("Version", false, ["--version"]),
                     ("Summary", false, ["--summary"]), ("TermsOfService", true, ["--terms-of-service"]));
-                foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+                foreach (var member in view.Members)
                 {
-                    if (ObjectCreations.Of(assignment.Right) is not { } nested)
+                    if (member.Value.Failure != null || !member.Value.IsObject)
                         continue;
-                    switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+                    switch (member.Name)
                     {
                         case "Contact":
-                            CheckValues(nested, "OpenApiContact",
+                            CheckValues(member.Value, "OpenApiContact",
                                 ("Name", false, ["--contact-name"]), ("Email", false, ["--contact-email"]), ("Url", true, ["--contact-url"]));
                             break;
                         case "License":
-                            CheckValues(nested, "OpenApiLicense",
+                            CheckValues(member.Value, "OpenApiLicense",
                                 ("Name", false, ["--license-name"]), ("Url", true, ["--license-url"]), ("Identifier", false, ["--license-identifier"]));
                             break;
                         case "ExternalDocs":
-                            CheckValues(nested, "OpenApiExternalDocs", ("Url", true, []), ("Description", false, []));
+                            CheckValues(member.Value, "OpenApiExternalDocs", ("Url", true, []), ("Description", false, []));
                             break;
                     }
                 }
@@ -1086,12 +1221,12 @@ public static class DocumentTagsExtractor
                 continue;
             if (ObjectCreations.Of(tag.Expression) is { } creation)
             {
-                CheckMembers(creation, "OpenApiTag", ("ExternalDocs", []));
-                foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+                var view = ObjectView.Of(creation);
+                CheckMembers(view, "OpenApiTag", ("ExternalDocs", []));
+                foreach (var member in view.Members)
                 {
-                    if ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text == "ExternalDocs"
-                        && ObjectCreations.Of(assignment.Right) is { } docs)
-                        CheckValues(docs, "OpenApiExternalDocs", ("Url", true, []), ("Description", false, []));
+                    if (member.Name == "ExternalDocs" && member.Value.IsObject)
+                        CheckValues(member.Value, "OpenApiExternalDocs", ("Url", true, []), ("Description", false, []));
                 }
             }
             else

@@ -329,8 +329,18 @@ public static class JsonOptionsExtractor
             }
 
             _applied = true;
-            // A parameter of a helper is the argument of its call on the path of this write.
-            var value = ArgumentValues.Resolve(assignment.Right, traced.CallPath);
+            // The value the walk computed for the write (US-5: a variable in its value, a captured one in its last
+            // value, ПР-7); a value written at it with a parameter of a helper resolved by the call path.
+            var written = traced.Action.View is [var writtenView] ? writtenView.On(traced.CallPath) : ObjectView.Of(ArgumentValues.Resolve(assignment.Right, traced.CallPath));
+            if (written.Failure is { } failure)
+            {
+                // A value the walk did not compute: the setting is unknown, reported where it stopped being known.
+                Set(setting, null);
+                WarnNotComputed(onDiagnostic, setting, written, failure, context);
+                return;
+            }
+
+            var value = written.Value;
             switch (setting)
             {
                 case "PropertyNamingPolicy":
@@ -945,6 +955,27 @@ public static class JsonOptionsExtractor
     // ──────────────────────────────────────────────────────────────────────────
     // Helpers
     // ──────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A JSON setting whose value the walk did not compute from several statements (US-5): a captured variable
+    /// written again under a condition, a variable chosen by a condition. Reported at the place that made it
+    /// unknown, with the flag that sets it instead, if any.
+    /// </summary>
+    private static void WarnNotComputed(
+        Action<ExtractionDiagnostic>? onDiagnostic, string setting, ObjectView value, FailedValue failure, SourceAnalysisContext context)
+    {
+        var where = SourceLocations.Of(failure.Place, context);
+        string[] flags = setting == "PropertyNamingPolicy" ? ["--naming-policy"] : [];
+        var hint = flags.Length == 0 ? "" : $" Set it with {string.Join(" / ", flags)}.";
+        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+        {
+            Code           = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
+            Message        = $"{where}: JsonOptions.{setting} = {value.Expression} — the value is not one the extractor can follow " +
+                             $"(it may be written on some paths only), skipped.{hint}",
+            SourceLocation = where,
+            Subjects       = [setting, .. flags],
+        });
+    }
 
     private static void WarnNonLiteral(
         Action<ExtractionDiagnostic>? onDiagnostic, string propName, ExpressionSyntax expr)
