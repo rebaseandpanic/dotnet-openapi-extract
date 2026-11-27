@@ -388,6 +388,9 @@ internal sealed class ConfigurationTrace
     /// <summary>Every run of the actions <paramref name="select"/> takes in the exact execution order: see <see cref="ActionRunsFold.InExecutionOrder"/>.</summary>
     public ExecutionOrder InExecutionOrder(Func<ActionRuns, bool> select) => _consumed.Value.InExecutionOrder(select);
 
+    /// <summary>Whether <paramref name="runs"/> runs at most as many times as the bodies of the trace hold entries: see <see cref="ActionRunsFold.InExecutionOrder"/>.</summary>
+    public bool IsWithinSize(ActionRuns runs) => _consumed.Value.IsWithinSize(runs);
+
     /// <summary>
     /// The consumed actions that configure options of a kind <paramref name="kinds"/> holds, in the order
     /// the options apply them (Microsoft.Extensions.Options): see <see cref="InApplicationOrder(IEnumerable{ActionRuns}, bool)"/>.

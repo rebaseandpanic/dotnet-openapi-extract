@@ -215,13 +215,14 @@ public static class SecuritySchemeExtractor
                 Description = "JWT Bearer authentication",
             }))
             {
+                // Every run repeats a name decided before.
                 if (decided[schemeName] != null)
-                    WarnDuplicateScheme(onDiagnostic, schemeName);
+                    WarnDuplicateScheme(onDiagnostic, schemeName, traced.Count, traced, context.Trace);
             }
-            else if (traced.Count > 1)
+            else
             {
-                // The same registration runs again: its later runs repeat the name.
-                WarnDuplicateScheme(onDiagnostic, schemeName);
+                // The same registration runs again: each of its later runs repeats the name.
+                WarnDuplicateScheme(onDiagnostic, schemeName, traced.Count - 1, traced, context.Trace);
             }
         }
 
@@ -294,14 +295,13 @@ public static class SecuritySchemeExtractor
             {
                 if (!decided.TryAdd(name!, scheme))
                 {
-                    WarnDuplicateScheme(onDiagnostic, name!);
+                    WarnDuplicateScheme(onDiagnostic, name!, traced.Count, traced, context.Trace);
                     continue;
                 }
 
-                // The same definition runs again (a helper called twice with the same arguments): its later runs
-                // define the name once more.
-                if (traced.Count > 1)
-                    WarnDuplicateScheme(onDiagnostic, name!);
+                // The same definition runs again (a helper called twice with the same arguments): each of its
+                // later runs defines the name once more.
+                WarnDuplicateScheme(onDiagnostic, name!, traced.Count - 1, traced, context.Trace);
 
                 foreach (var (field, value) in skippedFields)
                 {
@@ -1158,6 +1158,19 @@ public static class SecuritySchemeExtractor
 
     /// <summary>A subscriber that drops what a repeated run reports again.</summary>
     private static readonly Action<ExtractionDiagnostic> Ignore = static _ => { };
+
+    /// <summary>
+    /// One <c>security.duplicate-scheme</c> per run of <paramref name="traced"/> that repeats the name
+    /// (<paramref name="runs"/> of them), as reading every run gives; when the action runs more times than the
+    /// trace holds entries, the equal warnings are given once, without repeating per run.
+    /// </summary>
+    private static void WarnDuplicateScheme(
+        Action<ExtractionDiagnostic>? onDiagnostic, string schemeName, System.Numerics.BigInteger runs, ActionRuns traced, ConfigurationTrace trace)
+    {
+        var times = runs <= 0 ? 0L : trace.IsWithinSize(traced) ? (long)runs : 1L;
+        for (var i = 0L; i < times; i++)
+            WarnDuplicateScheme(onDiagnostic, schemeName);
+    }
 
     private static void WarnDuplicateScheme(Action<ExtractionDiagnostic>? onDiagnostic, string schemeName)
         => DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic

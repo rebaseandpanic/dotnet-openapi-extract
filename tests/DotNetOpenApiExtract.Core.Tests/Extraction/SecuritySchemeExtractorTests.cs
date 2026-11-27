@@ -1,4 +1,5 @@
 using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Diagnostics;
 using DotNetOpenApiExtract.Core.Extraction;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
 using Microsoft.CodeAnalysis;
@@ -708,6 +709,51 @@ public class SecuritySchemeExtractorTests
     /// a top-level statement compilation, allowing
     /// <see cref="InvocationMatcher.FindInvocations"/> to traverse the full tree.
     /// </summary>
+    [Theory]
+    [InlineData("services.AddAuthentication().AddJwtBearer(options => { })", "Bearer")]
+    [InlineData("services.AddSwaggerGen(c => c.AddSecurityDefinition(\"Key\", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = \"X-Key\" }))", "Key")]
+    public void HelperDefiningASchemeCalledThreeTimes_WarnsOfEachLaterRun(string registration, string name)
+    {
+        // Edge case «повторный вызов читается повторно», first registration wins (Р4): the second and the
+        // third run each repeat the name — two warnings to the subscriber, as three calls in a row give.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            Setup.Add(builder.Services);
+            Setup.Add(builder.Services);
+            Setup.Add(builder.Services);
+
+            static class Setup
+            {
+                public static void Add(IServiceCollection services) => REGISTRATION;
+            }
+            """.Replace("REGISTRATION", registration);
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var result = SecuritySchemeExtractor.Extract(BuildContext(source), diagnostics.Add);
+
+        result.Schemes.Keys.Should().Equal(name);
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().HaveCount(2)
+            .And.AllSatisfy(d => d.Subjects.Should().Equal(name));
+    }
+
+    [Fact]
+    public void SchemeDefinedBeyondTheSizeOfTheTrace_IsWarnedOfOnce()
+    {
+        // Решение ведущего по Р4: ten levels each calling the next four times run the leaf 4^9 times, more than
+        // the bodies of the trace hold entries — the equal warnings are given once.
+        var levels = Enumerable.Range(1, 9).Select(i => $"void Level{i:00}() {{ Level{i + 1:00}(); Level{i + 1:00}(); Level{i + 1:00}(); Level{i + 1:00}(); }}");
+        var source = "var builder = WebApplication.CreateBuilder(args);\nLevel01();\n" + string.Join("\n", levels) + """
+
+            void Level10() => builder.Services.AddAuthentication().AddJwtBearer(options => { });
+            """;
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var result = SecuritySchemeExtractor.Extract(BuildContext(source), diagnostics.Add);
+
+        result.Schemes.Keys.Should().Equal("Bearer");
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle();
+    }
+
     private static SourceAnalysisContext BuildContext(string source)
     {
         var parseOptions = new CSharpParseOptions(LanguageVersion.Latest);

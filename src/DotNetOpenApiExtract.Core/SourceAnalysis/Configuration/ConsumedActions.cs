@@ -305,6 +305,9 @@ internal sealed class ActionRunsFold
     /// <summary>The runs of the actions of the trace, ordered by their first run.</summary>
     public IReadOnlyList<ActionRuns> Runs { get; }
 
+    /// <summary>Whether <paramref name="runs"/> runs at most as many times as the bodies of the trace hold entries all together.</summary>
+    public bool IsWithinSize(ActionRuns runs) => runs.Count <= _size;
+
     /// <summary>
     /// Every run of the actions <paramref name="select"/> takes, in the exact execution order of the whole
     /// configuration — one element per run, the same <see cref="ActionRuns"/> repeated for each run of it.
