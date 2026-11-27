@@ -57,6 +57,8 @@ internal static class ConfigurationDiagnostics
                 units[contribution.Key] = unit = new Unit(contribution.Key, contribution.Link, contribution.Field);
             if (!unit.Names.Contains(contribution.Name, StringComparer.Ordinal))
                 unit.Names.Add(contribution.Name);
+            if (contribution.Setting is { } setting)
+                unit.Settings.Add(setting);
         }
 
         var diagnostics = units.Values
@@ -88,13 +90,16 @@ internal static class ConfigurationDiagnostics
         public string? Field { get; } = field;
 
         public List<string> Names { get; } = [];
+
+        /// <summary>The settings (JSON members) the actions of the unit write.</summary>
+        public HashSet<string> Settings { get; } = new(StringComparer.Ordinal);
     }
 
     /// <summary>
     /// What one action gives: its unit (<see langword="null"/> for the aggregate of binding), the decisive
     /// link, its name and its order in the trace.
     /// </summary>
-    private sealed record Contribution(UnitKey? Key, ConfigurationLink Link, string Name, string? Field, (string File, int Position) Order);
+    private sealed record Contribution(UnitKey? Key, ConfigurationLink Link, string Name, string? Field, (string File, int Position) Order, string? Setting = null);
 
     /// <summary>The first removal of each options type after a body, from its callers.</summary>
     private sealed class After
@@ -210,7 +215,7 @@ internal static class ConfigurationDiagnostics
             }
 
             foreach (var area in action.Areas)
-                yield return new Contribution(new UnitKey(decisive.Node, Feature(area), null), decisive, action.Name, null, order);
+                yield return new Contribution(new UnitKey(decisive.Node, Feature(area), null), decisive, action.Name, null, order, action.Field);
         }
 
         private sealed class VisitKeyComparer : IEqualityComparer<(TracedBody, ConfigurationLink?, After)>
@@ -248,17 +253,35 @@ internal static class ConfigurationDiagnostics
         var precise = $"{where}:{place.GetLocation().GetLineSpan().StartLinePosition.Character + 1}";
         var names = unit.Link.Subjects is { Count: > 0 } subjects && unit.Key.Feature == null ? subjects.ToList() : unit.Names;
         var area = unit.Key.Feature is { } feature ? $" ({feature})" : string.Empty;
+        var flags = Flags(unit);
+        var remedy = flags.Count > 0
+            ? $"write the configuration so it runs at every start, or set the values with {string.Join(", ", flags)}."
+            : "write the configuration so it runs at every start.";
         return new ExtractionDiagnostic
         {
             Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotApplied,
             Message        = $"{precise}: {KindText(unit.Link)} {ReasonText(reason)}, so the configuration it leads to — {string.Join(", ", names)}{area} — " +
-                             "is not applied to the document. The tool does not run the code: write the configuration so it runs at every start, " +
-                             "or set the values with the CLI options.",
+                             $"is not applied to the document. The tool does not run the code: {remedy}",
             SourceLocation = where,
             Feature        = unit.Key.Feature,
             Subjects       = [ReasonToken(reason), .. names],
         };
     }
+
+    /// <summary>The CLI options that set the values of the area of a unit, where the tool has them.</summary>
+    private static IReadOnlyList<string> Flags(Unit unit) => unit.Key.Feature switch
+    {
+        "info" => InfoFlags,
+        "json" when unit.Settings.Any(s => s.EndsWith("PropertyNamingPolicy", StringComparison.Ordinal)) => ["--naming-policy"],
+        _ => [],
+    };
+
+    /// <summary>The CLI options of the document info.</summary>
+    private static readonly IReadOnlyList<string> InfoFlags =
+    [
+        "--title", "--version", "--description", "--summary", "--contact-name", "--contact-email", "--contact-url",
+        "--license-name", "--license-url", "--license-identifier", "--terms-of-service",
+    ];
 
     /// <summary>
     /// The warning of an <c>ApiExplorerOptions</c> field: <c>api-version.setting-conditional</c> for a

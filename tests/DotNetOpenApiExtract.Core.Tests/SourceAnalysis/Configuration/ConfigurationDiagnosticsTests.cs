@@ -452,4 +452,25 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
         diagnostics.NotApplied().Should().ContainSingle()
             .Which.Should().Match<ExtractionDiagnostic>(d => d.SourceLocation == ProgramLine(program, "// json") && d.Feature == "json" && d.Subjects[0] == "conditional");
     }
+
+    [Fact]
+    public void NotAppliedWarning_NamesTheFlagThatSetsItsValue()
+    {
+        // Observability: where a CLI option sets the value, the warning names it — --naming-policy for the
+        // JSON naming policy, the info options for the document info.
+        var program = ProgramHeader + """
+            if (flag) { // json branch
+                builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower);
+            }
+            if (flag) { // info branch
+                builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1" }));
+            }
+            builder.Build().Run();
+            """;
+
+        var notApplied = BuildWithProgram(Dll, program).NotApplied();
+
+        notApplied.At(ProgramLine(program, "// json branch")).Should().ContainSingle().Which.Message.Should().Contain("--naming-policy");
+        notApplied.At(ProgramLine(program, "// info branch")).Should().ContainSingle().Which.Message.Should().Contain("--title");
+    }
 }
