@@ -65,7 +65,25 @@ internal sealed class ConfigurationWalker
     private readonly Dictionary<SyntaxNode, TrackedObject> _created = [];
 
     /// <summary>The delegates of registrations being read: the host runs them after the configuration (ПР-7).</summary>
-    private readonly List<(AnonymousFunctionExpressionSyntax Lambda, int Frame)> _hostDelegates = [];
+    private readonly List<HostDelegate> _hostDelegates = [];
+
+    /// <summary>
+    /// A delegate of a registration being read, the body it is read in, and what it has written so far: the members of
+    /// objects and the captured variables, which a call in it after the write sees in the value the delegate gave.
+    /// </summary>
+    private sealed class HostDelegate(AnonymousFunctionExpressionSyntax lambda, int frame)
+    {
+        public AnonymousFunctionExpressionSyntax Lambda { get; } = lambda;
+
+        public int Frame { get; } = frame;
+
+        public Dictionary<(TrackedObject Object, string Member), TracedValue> Members { get; } = [];
+
+        public HashSet<VariableCell> Variables { get; } = new(ReferenceEqualityComparer.Instance);
+    }
+
+    /// <summary>The cells of members taken at a call in a delegate, by the member: a later write of the delegate makes them unknown.</summary>
+    private readonly Dictionary<(TrackedObject Object, string Member), List<VariableCell>> _pinnedMembers = [];
 
     /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
     private readonly Dictionary<VariableCell, List<VariableCell>> _cellHomes = new(ReferenceEqualityComparer.Instance);
@@ -1271,7 +1289,7 @@ internal sealed class ConfigurationWalker
             Bind(parameter, values(parameter));
 
         // The host runs the delegate when it creates the options: a variable it reads from around it is read in its last value.
-        _hostDelegates.Add((lambda, _frame.Index));
+        _hostDelegates.Add(new HostDelegate(lambda, _frame.Index));
         try
         {
             switch (lambda.Body)
@@ -1956,6 +1974,12 @@ internal sealed class ConfigurationWalker
             // A cell pinned at a call in a delegate does not see the writes that delegate makes after the call.
             if (cell.Owner == null || !_hostDelegates.Any(h => h.Lambda == cell.Owner))
                 cell.Value = value;
+            // The variable as the delegates being read wrote it: a call after the write passes this value.
+            if (cell.Owner == null)
+            {
+                foreach (var host in _hostDelegates)
+                    host.Variables.Add(cell);
+            }
         }
     }
 
@@ -1998,7 +2022,7 @@ internal sealed class ConfigurationWalker
             return value;
         // Only a variable of the body the delegate is read in, or of one around it, is captured: a parameter or a
         // local of a method the delegate calls is that method's own.
-        var (lambda, delegateFrame) = _hostDelegates[^1];
+        var (lambda, delegateFrame) = (_hostDelegates[^1].Lambda, _hostDelegates[^1].Frame);
         if (frame.Index > delegateFrame)
             return value;
         if (symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
@@ -2020,15 +2044,42 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private TracedValue AtTheCall(TracedValue value)
     {
-        if (value is not CapturedValue { Cell: var cell } || _hostDelegates.Count == 0 || !_cellHomes.TryGetValue(cell, out var cells))
+        if (_hostDelegates.Count == 0)
+            return value;
+        var host = _hostDelegates[^1];
+        if (value is DeferredMemberValue member)
+            return MemberAtTheCall(member, host);
+        if (value is not CapturedValue { Cell: var cell } || !_cellHomes.TryGetValue(cell, out var cells))
             return value;
         // A value already taken at a call in this delegate, passed on, is that same value: its identity is kept, so
         // the bodies it reaches find their summaries (ИНВ-5).
-        if (cell.Owner == _hostDelegates[^1].Lambda)
+        if (cell.Owner == host.Lambda)
             return value;
-        var pinned = new VariableCell(cell.Value) { Owner = _hostDelegates[^1].Lambda };
+        // The delegate wrote the variable before the call: it runs after the whole configuration, so that write is the
+        // last one the call can see — the value is the one it holds now, whatever the configuration writes later.
+        if (host.Variables.Contains(cell))
+            return new CapturedValue(new VariableCell(cell.Value) { Owner = host.Lambda });
+        var pinned = new VariableCell(cell.Value) { Owner = host.Lambda };
         cells.Add(pinned);
         _cellHomes[pinned] = cells;
+        return new CapturedValue(pinned);
+    }
+
+    /// <summary>
+    /// A member of a captured object an argument passes at a call in a delegate (ПР-7, US-5): the value the delegate
+    /// wrote to it before the call, if it did; else the member as the configuration leaves the object — unless the
+    /// delegate writes the member after the call, when its value at the call is not known (US-5, «отказ»).
+    /// </summary>
+    private TracedValue MemberAtTheCall(DeferredMemberValue member, HostDelegate host)
+    {
+        if (ValueStore.Deref(member.Owner) is not ReferenceValue { Object: var tracked })
+            return member;
+        if (host.Members.TryGetValue((tracked, member.Member), out var written))
+            return written;
+        var pinned = new VariableCell(member) { Owner = host.Lambda };
+        if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
+            _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
+        pinnedCells.Add(pinned);
         return new CapturedValue(pinned);
     }
 
@@ -2169,7 +2220,28 @@ internal sealed class ConfigurationWalker
         var held = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression)
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
-        Write(tracked, tracked.State.With(target.Name.Identifier.Text, held, assignment, assignment.Right));
+        var name = target.Name.Identifier.Text;
+        var previous = tracked.State.Member(name)?.Value ?? (TracedValue?)tracked.State.Failure;
+        Write(tracked, tracked.State.With(name, held, assignment, assignment.Right));
+        if (_configurationEnded || _links.Any(l => l is { Failure: not null, Foreign: true }))
+            return;
+        foreach (var host in _hostDelegates)
+            host.Members[(tracked, name)] = held;
+        // A member a call of a delegate took: the delegate writes it after the call, which the call does not see — the
+        // cell keeps the value it has now and takes only the writes of the configuration, which run before the delegate.
+        if (_pinnedMembers.TryGetValue((tracked, name), out var pinned))
+        {
+            foreach (var cell in pinned)
+            {
+                if (_hostDelegates.Any(h => h.Lambda == cell.Owner))
+                {
+                    if (cell.Value is DeferredMemberValue)
+                        cell.Value = previous ?? TracedValue.Unknown;
+                }
+                else if (cell.Value is not DeferredMemberValue)
+                    cell.Value = held;
+            }
+        }
     }
 
     /// <summary>

@@ -252,6 +252,35 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
+    public static TheoryData<string, string> MemberPassedToAMethodInTheDelegate => new()
+    {
+        // what the delegate does around the call, the name the scheme gets: the value at the call
+        { "Schemes.Define(c, info.Version!);\n    info.Version = \"After\";", "Between" },
+        { "info.Version = \"Inside\";\n    Schemes.Define(c, info.Version!);", "Inside" },
+        { "Schemes.Define(c, info.Version!);", "Between" },
+    };
+
+    [Theory]
+    [MemberData(nameof(MemberPassedToAMethodInTheDelegate))]
+    public void MemberOfACapturedObjectPassedToAMethod_IsItsValueAtTheCall(string inDelegate, string expected)
+    {
+        // ПР-7, US-5 «через метод»: the delegate runs after the configuration, so the write the configuration makes
+        // after the registration comes first; a write of the delegate before the call is seen, one after it is not.
+        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\", Version = \"Before\" };\n"
+            + "builder.Services.AddSwaggerGen(c =>\n{\n    " + inDelegate + "\n});\n"
+            + "info.Version = \"Between\";\nbuilder.Build().Run();\n" + """
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal(expected);
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
