@@ -45,6 +45,12 @@ internal sealed class ConfigurationWalker
     private readonly CSharpCompilation _compilation;
     private readonly Dictionary<SyntaxTree, SemanticModel> _models = [];
     private readonly Dictionary<SummaryKey, Summary> _summaries = [];
+
+    /// <summary>
+    /// The configuration nodes the walk reached, whatever it made of them: every call of the surface it
+    /// recognized, every listed call that failed to bind, every options class whose body it entered.
+    /// </summary>
+    private readonly HashSet<SyntaxNode> _reached = [];
     private readonly List<SyntaxNode> _stack = [];
     private readonly List<Frame> _frames = [];
     private readonly List<string> _attributedInputs = [];
@@ -75,7 +81,7 @@ internal sealed class ConfigurationWalker
 
         var walker = new ConfigurationWalker(context);
         var root = walker.WalkEntryPoint(entryPoint);
-        return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList());
+        return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList(), walker._reached);
     }
 
     // =========================================================================
@@ -867,6 +873,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void UnboundListedCall(InvocationExpressionSyntax invocation, string name, ConfigurationLink link)
     {
+        _reached.Add(invocation);
         var saved = _links;
         _links = _links.Add(link);
         try
@@ -917,6 +924,7 @@ internal sealed class ConfigurationWalker
 
     private TracedValue EvalSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
     {
+        _reached.Add(invocation);
         var saved = _links;
         try
         {
@@ -1564,6 +1572,8 @@ internal sealed class ConfigurationWalker
 
         foreach (var body in classes.Bodies)
         {
+            if (body.Method.Parent is TypeDeclarationSyntax optionsClass)
+                _reached.Add(optionsClass);
             var options = new OptionsRef(body.Options, invocation, body.Phase);
             var value = new OptionsValue(options, Provenance.Through(invocation, receiver.Provenance));
             EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, body.Method), body.Method,

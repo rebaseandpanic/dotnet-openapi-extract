@@ -3,40 +3,38 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using DotNetOpenApiExtract.Core.Diagnostics;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 
 namespace DotNetOpenApiExtract.Core.Extraction;
 
 /// <summary>
-/// Warns when the assembly uses Swashbuckle or Microsoft.AspNetCore.OpenApi but its entry point holds no
-/// configuration of them: the configuration then lives outside the entry point — an extension method, a
-/// <c>Startup</c> class, an <c>IConfigureOptions&lt;SwaggerGenOptions&gt;</c> — which the extractor does
-/// not read, and the document misses it (code <see cref="ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint"/>).
+/// Warns of configuration of the document the walk from the entry point did not reach (US-8): one
+/// <see cref="ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint"/> on each configuration node
+/// of the compiled sources that the trace of the configuration does not reach, and — as before — one when
+/// the assembly references Swashbuckle or Microsoft.AspNetCore.OpenApi while no registration of them in the
+/// sources is reached.
 /// </summary>
 /// <remarks>
-/// The warning must not fire on a project that simply has no configuration. The signals, all read from
-/// the entry point:
-/// <list type="bullet">
-///   <item>A configuration call — <c>SwaggerDoc</c>, <c>AddSecurityDefinition</c>,
-///   <c>AddSecurityRequirement</c>, <c>AddTag</c> — anywhere in it (also inside
-///   <c>Configure&lt;SwaggerGenOptions&gt;(…)</c>): the configuration is here. No warning.</item>
-///   <item><c>AddSwaggerGen</c> / <c>AddOpenApi</c> called without arguments, with a literal document
-///   name, or with a lambda that configures the options itself (<c>c =&gt; c.IncludeXmlComments(…)</c>):
-///   the registration is here and it configures nothing the document is built from. No warning.</item>
-///   <item>The registration hands the options to code elsewhere — a method group
-///   (<c>AddSwaggerGen(SwaggerSetup.Configure)</c>), a delegate variable, a lambda passing its options to
-///   another method (<c>c =&gt; SwaggerSetup.Configure(c)</c>): the configuration is in that code.
-///   Warning — unless that code is declared inside the entry point (a local function of Program.cs), which
-///   the tool reads: it is followed, and warns only when it hands the options on outside.</item>
-///   <item>The same bare registration next to an options class registered for them — a type argument
-///   naming <c>SwaggerGenOptions</c> / <c>OpenApiOptions</c> (<c>AddTransient&lt;IConfigureOptions&lt;SwaggerGenOptions&gt;, X&gt;()</c>),
-///   or <c>ConfigureOptions&lt;T&gt;()</c> with a <c>T</c> named after Swagger / OpenApi: the
-///   configuration is in that class. Warning.</item>
-///   <item>Neither <c>AddSwaggerGen</c> nor <c>AddOpenApi</c> in the entry point, while the assembly
-///   references their package: they are called from another file. Warning.</item>
-/// </list>
-/// The package reference is the gate: an assembly that uses neither library (or only
-/// <c>Swashbuckle.AspNetCore.Annotations</c>) is never warned. An assembly whose Swagger registration
-/// lives in a shared library it references is not detected — it does not reference the package itself.
+/// <para>
+/// The configuration nodes are those of the configuration surface: the listed calls (<c>SwaggerDoc</c>,
+/// <c>AddOpenApi</c>, <c>AddSecurityDefinition</c>, <c>AddSecurityRequirement</c>, <c>AddJwtBearer</c>,
+/// <c>AddSwaggerGen</c> and <c>AddApiExplorer</c> with a delegate, <c>AddJsonOptions</c>,
+/// <c>ConfigureHttpJsonOptions</c>, <c>Configure</c> / <c>PostConfigure</c> / <c>…All</c> of options of the
+/// document) recognized by their bound symbol, or without one by their name; and the options classes,
+/// recognized by the options interfaces they implement. The check reads every compiled tree, whatever
+/// packages the assembly references: a project that only configures JSON is checked too.
+/// </para>
+/// <para>
+/// A node is reached when the walk reached it, whatever it made of it: an action not applied has its own
+/// warning (ПР-9), and a registration without actions configures nothing. An options class is reached when
+/// the walk entered its <c>Configure</c> or <c>PostConfigure</c>. A deferred node — <c>…&lt;OpenApiOptions&gt;</c>,
+/// an options class of <c>OpenApiOptions</c>, an <c>IConfigureNamedOptions&lt;T&gt;</c> — is never reached:
+/// its body is not read and each one gives the warning.
+/// </para>
+/// <para>
+/// When the PDB matches several sets of files equally well, the configuration is not read at all and no
+/// tree is scanned: the warning of the ambiguity stands alone.
+/// </para>
 /// </remarks>
 internal static class EntryPointConfigurationCheck
 {
@@ -44,15 +42,143 @@ internal static class EntryPointConfigurationCheck
 
     private static readonly string[] Registrations = ["AddSwaggerGen", "AddOpenApi"];
 
-    private static readonly string[] ConfigurationCalls = ["SwaggerDoc", "AddSecurityDefinition", "AddSecurityRequirement", "AddTag"];
+    /// <summary>The listed registrations whose type argument names the options they configure.</summary>
+    private static readonly string[] TypedRegistrations = ["Configure", "PostConfigure", "ConfigureAll", "PostConfigureAll"];
 
-    private static readonly string[] OptionsTypes = ["SwaggerGenOptions", "OpenApiOptions"];
+    /// <summary>
+    /// A configuration node of the sources: its node, the name the warning gives, whether it is deferred,
+    /// and whether it configures Swashbuckle or AddOpenApi (the packages of the package check).
+    /// </summary>
+    private sealed record ConfigurationNode(SyntaxNode Node, string Name, bool Deferred, bool OfPackage);
 
-    /// <summary>Reports to <paramref name="onDiagnostic"/> when the configuration is outside the entry point.</summary>
+    /// <summary>The listed calls that configure Swashbuckle or AddOpenApi by their name.</summary>
+    private static readonly string[] PackageCalls = ["SwaggerDoc", "AddOpenApi", "AddSecurityDefinition", "AddSecurityRequirement", "AddSwaggerGen"];
+
+    private static bool IsPackageOptions(OptionsKind? kind) => kind is OptionsKind.SwaggerGen or OptionsKind.OpenApi;
+
+    /// <summary>Reports to <paramref name="onDiagnostic"/> the configuration the walk did not reach.</summary>
     public static void Check(SourceAnalysisContext context, Assembly assembly, Action<ExtractionDiagnostic> onDiagnostic)
     {
-        if (context.EntryPointNode is not { } entryPoint)
+        if (context.EntryPointNode is not { } entryPoint || !context.IsConfigurationReadable || context.CompilationResult is not { } compilation)
             return;
+
+        var trace = context.Trace;
+        var nodes = compilation.SyntaxTrees.SelectMany(tree => NodesOf(tree, compilation.Compilation)).ToList();
+        var unreached = nodes.Where(n => n.Deferred || !trace.IsReached(n.Node)).ToList();
+        foreach (var node in unreached)
+            Deliver(onDiagnostic, context, node);
+
+        PackageCheck(context, assembly, entryPoint, nodes, unreached, onDiagnostic);
+    }
+
+    // =========================================================================
+    // Configuration nodes
+    // =========================================================================
+
+    private static IEnumerable<ConfigurationNode> NodesOf(SyntaxTree tree, Microsoft.CodeAnalysis.CSharp.CSharpCompilation compilation)
+    {
+        var model = compilation.ContainsSyntaxTree(tree) ? compilation.GetSemanticModel(tree) : null;
+        foreach (var node in tree.GetRoot().DescendantNodes())
+        {
+            var found = node switch
+            {
+                InvocationExpressionSyntax invocation => CallNode(invocation, model),
+                TypeDeclarationSyntax { BaseList: not null } type => ClassNode(type, model),
+                _ => null,
+            };
+            if (found != null)
+                yield return found;
+        }
+    }
+
+    /// <summary>The configuration node <paramref name="invocation"/> is: by its bound symbol, else by its name.</summary>
+    private static ConfigurationNode? CallNode(InvocationExpressionSyntax invocation, SemanticModel? model)
+    {
+        if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name || !ConfigurationSurface.ListedCalls.Contains(name))
+            return null;
+        if (ConfigurationSurface.ListedOnlyWithDelegate.Contains(name) && invocation.ArgumentList.Arguments.Count == 0)
+            return null;
+
+        if (model?.GetSymbolInfo(invocation).Symbol is IMethodSymbol symbol)
+        {
+            // A method of the project is never a call of the surface, whatever its name.
+            if (ConfigurationSurface.IsDeclaredInSource(symbol)
+                || ConfigurationSurface.Recognize(invocation, symbol, tracedReceiver: null, tracedOptions: null) is not { } surface
+                || surface.Kind is not (SurfaceKind.ConfigurationCall or SurfaceKind.Registration or SurfaceKind.SectionBinding))
+                return null;
+            return new ConfigurationNode(invocation, name, surface.Deferred,
+                PackageCalls.Contains(name, StringComparer.Ordinal) || IsPackageOptions(surface.Options));
+        }
+
+        // Without a symbol, by the syntax: a registration of options names the options type of the document.
+        if (TypedRegistrations.Contains(name, StringComparer.Ordinal))
+        {
+            var typeArgument = invocation.Expression switch
+            {
+                MemberAccessExpressionSyntax { Name: GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } } => argument,
+                GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } => argument,
+                _ => null,
+            };
+            if (typeArgument == null || ConfigurationSurface.OptionsOfTypeSyntax(typeArgument) is not { } options)
+                return null;
+            return new ConfigurationNode(invocation, name, options == OptionsKind.OpenApi, IsPackageOptions(options));
+        }
+
+        return new ConfigurationNode(invocation, name, Deferred: false, PackageCalls.Contains(name, StringComparer.Ordinal));
+    }
+
+    /// <summary>The options class <paramref name="type"/> is: by the interfaces its symbol implements, else by its base list.</summary>
+    private static ConfigurationNode? ClassNode(TypeDeclarationSyntax type, SemanticModel? model)
+    {
+        var shapes = model?.GetDeclaredSymbol(type) is INamedTypeSymbol symbol
+            ? symbol.AllInterfaces.Select(ConfigurationSurface.OptionsInterfaceOfSymbol).ToList()
+            : type.BaseList!.Types.Select(t => ConfigurationSurface.OptionsInterfaceOf(t.Type)).ToList();
+        var found = shapes.Where(s => s != null).Select(s => s!.Value).ToList();
+        if (found.Count == 0)
+            return null;
+        return new ConfigurationNode(type, type.Identifier.Text, found.Any(s => s.Deferred), found.Any(s => IsPackageOptions(s.Options)));
+    }
+
+    // =========================================================================
+    // Warnings
+    // =========================================================================
+
+    private const string Consequence =
+        "its values are not in the document. Set them with --title, --version, --description, --summary, --contact-name, " +
+        "--contact-email, --contact-url, --license-name, --license-url, --license-identifier and --terms-of-service, or with " +
+        "--naming-policy for the JSON names.";
+
+    private static void Deliver(Action<ExtractionDiagnostic> onDiagnostic, SourceAnalysisContext context, ConfigurationNode node)
+    {
+        var place = node.Node is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } ? member.Name : node.Node;
+        var where = SourceLocations.Of(place, context);
+        var what = node.Deferred
+            ? $"{node.Name} is a form of configuration the tool does not read (options of AddOpenApi configured outside its call, " +
+              "IConfigureNamedOptions<T>), so the walk from the entry point never reaches it"
+            : $"the walk from the entry point did not reach the configuration {node.Name}: it is registered in a way the tool does not " +
+              "follow (reflection, assembly scanning, a delegate passed to a method of another assembly, a local function that is not " +
+              "called, an unsupported form of registration)";
+        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+        {
+            Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint,
+            Message        = $"{where}: {what}; {Consequence}",
+            SourceLocation = where,
+            Subjects       = [node.Name],
+        });
+    }
+
+    /// <summary>
+    /// The check of the packages, as before: the assembly references Swashbuckle or
+    /// Microsoft.AspNetCore.OpenApi and no configuration of them in the sources is reached (no registration,
+    /// no <c>SwaggerDoc</c> or security call, no options of them, no <c>AddTag</c> in the entry point) — the
+    /// configuration lives where the tool does not see it (a shared library, an extension method without a
+    /// declaration). It is not given when a registration of them already has its warning of US-8; the
+    /// configuration of JSON or of the API explorer does not count.
+    /// </summary>
+    private static void PackageCheck(
+        SourceAnalysisContext context, Assembly assembly, SyntaxNode entryPoint,
+        IReadOnlyList<ConfigurationNode> nodes, IReadOnlyList<ConfigurationNode> unreached, Action<ExtractionDiagnostic> onDiagnostic)
+    {
         var packages = assembly.GetReferencedAssemblies()
             .Select(a => a.Name)
             .Where(name => name != null && Packages.Contains(name, StringComparer.Ordinal))
@@ -61,188 +187,41 @@ internal static class EntryPointConfigurationCheck
         if (packages.Count == 0)
             return;
 
-        if (ConfigurationCalls.Any(name => InvocationMatcher.FindInvocations(context, name).Any()))
-            return;
-        var registrations = Registrations.SelectMany(name => InvocationMatcher.FindInvocations(context, name)).ToList();
-        var delegated = registrations
-            .SelectMany(r => r.ArgumentList.Arguments.Select(a => (Registration: r, Target: DelegationTarget(a.Expression, context, entryPoint, depth: 0))))
-            .FirstOrDefault(d => d.Target != null);
-        var optionsClass = OptionsClassRegistration(entryPoint);
-        if (registrations.Count > 0 && delegated.Target == null && optionsClass == null)
+        var ofPackage = nodes.Where(n => n.OfPackage).ToList();
+        if (ofPackage.Any(n => !unreached.Contains(n))
+            || ofPackage.Any(n => unreached.Contains(n) && Registrations.Contains(n.Name, StringComparer.Ordinal))
+            || ReachedBareRegistration(context)
+            || InvocationMatcher.FindInvocations(context, "AddTag").Any())
             return;
 
-        const string Consequence =
-            "the document lacks its title, description, license, security schemes and requirements. Set them with --title, --version, " +
-            "--description, --summary, --contact-name, --contact-email, --contact-url, --license-name, --license-url, " +
-            "--license-identifier and --terms-of-service.";
-        var packageNames = string.Join(", ", packages);
-
-        // The place: the call that hands the configuration elsewhere; without a registration, the first
-        // call named after Swagger / OpenApi (an extension method such as AddApiSwagger()), else the entry point.
-        SyntaxNode place;
-        string message;
-        if (delegated.Target != null)
-        {
-            place = delegated.Registration;
-            message = $"the {InvocationMatcher.GetSimpleMethodName(delegated.Registration.Expression)} options are configured by {delegated.Target}, " +
-                      $"declared outside the entry point, which the tool does not read: {Consequence}";
-        }
-        else if (optionsClass != null)
-        {
-            place = optionsClass;
-            message = $"the Swagger / OpenAPI options are configured by the class registered with {optionsClass}, which the tool does not read: {Consequence}";
-        }
-        else
-        {
-            place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
-                .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name
-                    && (name.Contains("Swagger", StringComparison.OrdinalIgnoreCase) || name.Contains("OpenApi", StringComparison.OrdinalIgnoreCase)))
-                ?? entryPoint;
-            message = $"no Swagger / OpenAPI configuration found in the entry point ({packageNames} is referenced). " +
-                      $"If it is in another file (an extension method, Startup, IConfigureOptions<SwaggerGenOptions>), the tool does not read it: {Consequence}";
-        }
-
+        // The place: the first call named after Swagger / OpenApi (an extension method such as AddApiSwagger()), else the entry point.
+        var place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name
+                && (name.Contains("Swagger", StringComparison.OrdinalIgnoreCase) || name.Contains("OpenApi", StringComparison.OrdinalIgnoreCase)))
+            ?? entryPoint;
         var where = SourceLocations.Of(place, context);
         DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
         {
             Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint,
-            Message        = $"{where}: {message}",
+            Message        = $"{where}: no Swagger / OpenAPI configuration is reached from the entry point ({string.Join(", ", packages)} is " +
+                             "referenced). If it is in code the tool does not read (a library, a method without a declaration in the " +
+                             "sources), the document lacks its title, description, license, security schemes and requirements. Set them " +
+                             "with --title, --version, --description, --summary, --contact-name, --contact-email, --contact-url, " +
+                             "--license-name, --license-url, --license-identifier and --terms-of-service.",
             SourceLocation = where,
             Subjects       = [.. packages],
         });
     }
 
     /// <summary>
-    /// The code outside the entry point a registration argument hands the configuration to, or
-    /// <see langword="null"/>: a method group or a delegate variable (<c>AddSwaggerGen(SwaggerSetup.Configure)</c>),
-    /// or a lambda that passes its options to another method (<c>c =&gt; SwaggerSetup.Configure(c)</c>). A
-    /// literal (the document name of <c>AddOpenApi("v1")</c>) and a lambda configuring the options itself do not.
+    /// Whether the walk reached <c>AddSwaggerGen()</c> / <c>AddOpenApi()</c> without arguments — not a
+    /// configuration node, but a registration of the package that configures nothing.
     /// </summary>
-    /// <remarks>
-    /// Where the target is declared is decided by its symbol, not assumed. A local function, a method or a
-    /// delegate variable declared inside the entry point is code the tool reads (its <c>SwaggerDoc</c> and
-    /// other configuration calls count as the entry point's), so it is followed in turn: it hands the
-    /// configuration elsewhere only when it passes its options on to code outside the entry point. A target
-    /// whose symbol cannot be resolved counts as outside.
-    /// </remarks>
-    private static string? DelegationTarget(ExpressionSyntax argument, SourceAnalysisContext context, SyntaxNode entryPoint, int depth)
-    {
-        // A chain of local functions in the entry point deeper than this is not followed: it counts as outside.
-        const int MaxDepth = 8;
-
-        argument = ObjectCreations.Unwrap(argument);
-        if (argument is IdentifierNameSyntax or MemberAccessExpressionSyntax)
-        {
-            if (depth >= MaxDepth || DeclarationInEntryPoint(argument, context, entryPoint) is not { } declaration)
-                return argument.ToString();
-            return declaration switch
-            {
-                LocalFunctionStatementSyntax local => PassedOn(local.ParameterList.Parameters, (SyntaxNode?)local.Body ?? local.ExpressionBody, context, entryPoint, depth),
-                MethodDeclarationSyntax method => PassedOn(method.ParameterList.Parameters, (SyntaxNode?)method.Body ?? method.ExpressionBody, context, entryPoint, depth),
-                VariableDeclaratorSyntax variable when SingleValue(variable, context, entryPoint) is { } value
-                    => DelegationTarget(value, context, entryPoint, depth + 1),
-                _ => argument.ToString(),
-            };
-        }
-
-        if (argument is not AnonymousFunctionExpressionSyntax lambda)
-            return null;
-
-        List<ParameterSyntax> parameters = lambda switch
-        {
-            SimpleLambdaExpressionSyntax simple => [simple.Parameter],
-            ParenthesizedLambdaExpressionSyntax parenthesized => [.. parenthesized.ParameterList.Parameters],
-            AnonymousMethodExpressionSyntax method => method.ParameterList is { } list ? [.. list.Parameters] : [],
-            _ => [],
-        };
-        return PassedOn(parameters, lambda.Body, context, entryPoint, depth);
-    }
-
-    /// <summary>
-    /// The target outside the entry point of the first call in <paramref name="body"/> that passes one of
-    /// <paramref name="parameters"/> on, or <see langword="null"/> when the body configures the options itself.
-    /// </summary>
-    private static string? PassedOn(
-        IEnumerable<ParameterSyntax> parameters, SyntaxNode? body, SourceAnalysisContext context, SyntaxNode entryPoint, int depth)
-    {
-        if (body == null)
-            return null;
-        var names = parameters.Select(p => p.Identifier.Text).ToHashSet(StringComparer.Ordinal);
-        return body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>()
-            .Where(invocation => invocation.ArgumentList.Arguments.Any(a => a.Expression is IdentifierNameSyntax id && names.Contains(id.Identifier.Text)))
-            .Select(invocation => DelegationTarget(invocation.Expression, context, entryPoint, depth + 1))
-            .FirstOrDefault(target => target != null);
-    }
-
-    /// <summary>
-    /// The one value a delegate variable of the entry point can hold — its initializer — when that value is a
-    /// lambda, an anonymous method or a method group and the variable is a local never written after its
-    /// declaration; otherwise <see langword="null"/>, and the variable counts as handing the configuration
-    /// outside. A reassignment (<c>=</c>, <c>+=</c>, <c>??=</c>…), a <c>ref</c> / <c>out</c> argument or a
-    /// <c>ref</c> alias can give it a value the tool does not see; an initializer computed by a call or a
-    /// conditional is not statically one target.
-    /// </summary>
-    private static ExpressionSyntax? SingleValue(VariableDeclaratorSyntax variable, SourceAnalysisContext context, SyntaxNode entryPoint)
-    {
-        if (variable.Initializer?.Value is not { } initializer
-            || context.CompilationResult?.Compilation is not { } compilation)
-            return null;
-        var value = ObjectCreations.Unwrap(initializer);
-        if (value is not (AnonymousFunctionExpressionSyntax or IdentifierNameSyntax or MemberAccessExpressionSyntax))
-            return null;
-
-        var model = compilation.GetSemanticModel(variable.SyntaxTree);
-        if (model.GetDeclaredSymbol(variable) is not ILocalSymbol local)
-            return null;
-
-        var written = entryPoint.DescendantNodes().OfType<IdentifierNameSyntax>()
-            .Where(id => id.Identifier.Text == local.Name && IsWrite(id))
-            .Any(id => SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id).Symbol, local));
-        return written ? null : value;
-    }
-
-    /// <summary>Whether <paramref name="name"/> stands where a value is stored into it or a reference to it is taken.</summary>
-    private static bool IsWrite(IdentifierNameSyntax name) => name.Parent switch
-    {
-        AssignmentExpressionSyntax assignment => assignment.Left == name,
-        ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.None)
-                                   && !argument.RefKindKeyword.IsKind(Microsoft.CodeAnalysis.CSharp.SyntaxKind.InKeyword),
-        RefExpressionSyntax => true,
-        PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax => true,
-        _ => false,
-    };
-
-    /// <summary>
-    /// The declaration of the method or variable <paramref name="name"/> refers to, when it is declared
-    /// inside <paramref name="entryPoint"/>; otherwise <see langword="null"/>.
-    /// </summary>
-    private static SyntaxNode? DeclarationInEntryPoint(ExpressionSyntax name, SourceAnalysisContext context, SyntaxNode entryPoint)
-    {
-        if (context.CompilationResult?.Compilation is not { } compilation || !compilation.ContainsSyntaxTree(name.SyntaxTree))
-            return null;
-        var info = compilation.GetSemanticModel(name.SyntaxTree).GetSymbolInfo(name);
-        var symbols = info.Symbol != null ? [info.Symbol] : info.CandidateSymbols;
-        if (symbols.Length != 1)
-            return null;
-        var references = symbols[0].DeclaringSyntaxReferences;
-        if (references.Length != 1 || references[0].SyntaxTree != entryPoint.SyntaxTree || !entryPoint.Span.Contains(references[0].Span))
-            return null;
-        return references[0].GetSyntax();
-    }
-
-    /// <summary>The call of the entry point that registers an options class for SwaggerGen or AddOpenApi, or <see langword="null"/>.</summary>
-    private static InvocationExpressionSyntax? OptionsClassRegistration(SyntaxNode entryPoint) =>
-        entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>().FirstOrDefault(invocation =>
-            invocation.Expression switch
-            {
-                MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => IsOptionsClass(generic),
-                GenericNameSyntax generic => IsOptionsClass(generic),
-                _ => false,
-            });
-
-    private static bool IsOptionsClass(GenericNameSyntax generic) =>
-        generic.TypeArgumentList.Arguments.Any(argument =>
-            OptionsTypes.Any(type => argument.ToString().Contains(type, StringComparison.Ordinal))
-            || (generic.Identifier.Text == "ConfigureOptions"
-                && (argument.ToString().Contains("Swagger", StringComparison.Ordinal) || argument.ToString().Contains("OpenApi", StringComparison.Ordinal))));
+    private static bool ReachedBareRegistration(SourceAnalysisContext context) =>
+        context.CompilationResult!.SyntaxTrees
+            .SelectMany(tree => tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+            .Any(invocation => invocation.ArgumentList.Arguments.Count == 0
+                               && ConfigurationSurface.MethodName(invocation.Expression) is { } name
+                               && Registrations.Contains(name, StringComparer.Ordinal)
+                               && context.Trace.IsReached(invocation));
 }

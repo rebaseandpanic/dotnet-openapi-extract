@@ -314,8 +314,11 @@ internal sealed class ConfigurationTrace
     private readonly Dictionary<(TracedBody, OptionsKind), ConfigurationLink?[]> _removals = new(new BodyKindComparer());
     private readonly Dictionary<ConfigurationEvent, ConfigurationLink> _eventLinks;
 
-    internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs)
+    private readonly IReadOnlySet<SyntaxNode> _reached;
+
+    internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs, IReadOnlySet<SyntaxNode>? reached = null)
     {
+        _reached = reached ?? new HashSet<SyntaxNode>();
         Root = root;
         AttributedInputs = attributedInputs;
         Events = CollectEvents(root).ToList();
@@ -346,6 +349,14 @@ internal sealed class ConfigurationTrace
     /// of it, with any verdict.
     /// </summary>
     public bool IsCovered(SyntaxNode node) => _coveredNodes.Value.Contains(node);
+
+    /// <summary>
+    /// Whether the walk from the entry point reached the configuration node <paramref name="node"/>,
+    /// whatever it made of it (US-8): a covered node, a call of the surface it recognized — a
+    /// registration without actions (<c>AddSwaggerGen()</c>, a delegate that only includes XML comments)
+    /// and one refused by ПР-9 included — or an options class whose body it entered.
+    /// </summary>
+    public bool IsReached(SyntaxNode node) => _reached.Contains(node) || IsCovered(node);
 
     /// <summary>
     /// Every action on its full path from the entry point, in execution order, with its verdict. The
