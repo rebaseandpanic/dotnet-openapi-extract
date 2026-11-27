@@ -664,6 +664,7 @@ internal sealed class ConfigurationWalker
         };
 
         var symbol = MethodOf(invocation);
+        receiver = StaticExtensionReceiver(invocation, symbol, receiver);
         var (tracedKind, tracedOptions) = Traced(receiver);
         if (ConfigurationSurface.Recognize(invocation, symbol, tracedKind, tracedOptions) is { } surface)
             return EvalSurfaceCall(invocation, surface, receiver, symbol);
@@ -672,6 +673,24 @@ internal sealed class ConfigurationWalker
             return returned;
 
         return EvalOtherCall(invocation, symbol, receiver);
+    }
+
+    /// <summary>
+    /// The receiver of an extension method called in its static form (<c>JwtBearerExtensions.AddJwtBearer(builder, …)</c>):
+    /// its first argument, as the bound symbol says, or — without a symbol — when the first argument is
+    /// a traced receiver the name is a call of the surface on.
+    /// </summary>
+    private TracedValue StaticExtensionReceiver(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver)
+    {
+        if (invocation.Expression is not MemberAccessExpressionSyntax || invocation.ArgumentList.Arguments is not [var first, ..])
+            return receiver;
+        if (symbol is { IsExtensionMethod: true, ReducedFrom: null })
+            return Peek(first.Expression) is var bound and not UnknownValue ? bound : receiver;
+        if (symbol == null && receiver is UnknownValue && Peek(first.Expression) is ReceiverValue traced
+            && InvocationMatcher.GetSimpleMethodName(invocation.Expression) is { } name
+            && ConfigurationSurface.Find(traced.Kind, name) != null)
+            return traced;
+        return receiver;
     }
 
     /// <summary>A call that is neither of the surface nor of the project: a method of another assembly, or one that does not bind.</summary>
@@ -775,7 +794,7 @@ internal sealed class ConfigurationWalker
                     _links = _links.Add(LinkProof.Conditional(LinkKind.ArgumentChoice, choice));
             }
 
-            _links = _links.Add(RegistrationLink(invocation, surface, receiver));
+            _links = _links.AddRange(RegistrationLinks(invocation, surface, receiver, symbol));
             return EvalSurfaceKind(invocation, surface, receiver, symbol);
         }
         finally
@@ -838,6 +857,13 @@ internal sealed class ConfigurationWalker
 
         var name = NameArgument(invocation);
         var options = new OptionsRef(kind, invocation, surface.Entry.Phase, name, surface.Entry.AllNames);
+        if (OptionsBinding.BindsSection(invocation, surface, symbol))
+        {
+            EvalArguments(invocation, delegates: false);
+            SectionBound(invocation, surface.Name, options);
+            return;
+        }
+
         if (surface.Entry.Area is { } area)
             Record(invocation, surface.Name, ActionKind.Call, [area], field: null, options,
                 invocation.ArgumentList.Arguments.Select(a => ObjectView.Of(a.Expression)).ToList());
@@ -1240,10 +1266,25 @@ internal sealed class ConfigurationWalker
     // Registrations and reads
     // =========================================================================
 
-    /// <summary>The link of a recognized call of the surface: proved by its symbol or by its name on a traced receiver.</summary>
-    private ConfigurationLink RegistrationLink(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver) =>
-        LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? LinkOutcome.Yes : null, LinkOutcome.Yes,
-            () => BindingInputAt(invocation, receiver));
+    /// <summary>
+    /// The links of a recognized call of the surface: the call itself, proved by its symbol or by its name
+    /// on a traced receiver; the origin of its receiver (ПР-5); the options name it registers for (ПР-5).
+    /// A proved origin or name adds no link.
+    /// </summary>
+    private IEnumerable<ConfigurationLink> RegistrationLinks(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        (bool, string?) Binding() => BindingInputAt(invocation, receiver);
+
+        yield return LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? LinkOutcome.Yes : null, LinkOutcome.Yes, Binding);
+
+        var origin = OptionsBinding.Origin(receiver);
+        if (!origin.Proved)
+            yield return LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? origin : null, origin, Binding);
+
+        if (surface.Kind is SurfaceKind.Registration or SurfaceKind.SectionBinding
+            && OptionsBinding.Name(invocation, surface, symbol, _compilation) is { Proved: false } name)
+            yield return LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? name : null, name, Binding);
+    }
 
     /// <summary>A call of the surface of another kind than a configuration call, a registration, a host registration or a filter.</summary>
     private bool OnSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
@@ -1253,13 +1294,80 @@ internal sealed class ConfigurationWalker
             case SurfaceKind.Startup:
                 EvalStartup(invocation, receiver, symbol);
                 return true;
+
+            case SurfaceKind.OptionsClassRegistration or SurfaceKind.TryAddRegistration or SurfaceKind.Removal:
+                EvalArguments(invocation, delegates: false);
+                if (surface.Deferred)
+                    return true;
+                if (OptionsBinding.Removed(surface) is { } removed && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
+                {
+                    _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Removal, removed,
+                        new ConfigurationLink(LinkKind.Removal, invocation, LinkReason.Removed))));
+                }
+
+                var saved = _links;
+                if (surface.Kind == SurfaceKind.TryAddRegistration)
+                    _links = _links.Add(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.TryAdd));
+                ReadOptionsClasses(invocation, receiver);
+                _links = saved;
+                return true;
+
+            case SurfaceKind.ServiceProviderBuild:
+                EvalArguments(invocation, delegates: false);
+                if (!_configurationEnded && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
+                {
+                    _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, null,
+                        new ConfigurationLink(LinkKind.Read, invocation, LinkReason.EarlyRead))));
+                }
+                return true;
+
+            case SurfaceKind.SectionBinding:
+                EvalArguments(invocation, delegates: false);
+                if (surface.Options is { } bound)
+                    SectionBound(invocation, surface.Name, new OptionsRef(bound, invocation, OptionsPhase.Configure));
+                return true;
+
             default:
                 return false;
         }
     }
 
-    /// <summary>A member read that is an event of the configuration, if any.</summary>
-    private TracedValue? OnMemberRead(ExpressionSyntax node, string name, TracedValue receiver) => null;
+    /// <summary>
+    /// The options classes a registration registers, each read with the registered options at the place
+    /// of the registration (Р-4): the body of its <c>Configure</c> or <c>PostConfigure</c>.
+    /// </summary>
+    private void ReadOptionsClasses(InvocationExpressionSyntax invocation, TracedValue receiver)
+    {
+        foreach (var body in OptionsBinding.ClassBodies(invocation, _compilation))
+        {
+            var options = new OptionsRef(body.Options, invocation, body.Phase);
+            var value = new OptionsValue(options, Provenance.Through(invocation, receiver.Provenance));
+            EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, body.Method), body.Method,
+                position => position == body.OptionsParameter ? value : TracedValue.Unknown);
+        }
+    }
+
+    /// <summary>Options bound to a configuration section: one action per area, not applied — the value is not static.</summary>
+    private void SectionBound(InvocationExpressionSyntax invocation, string name, OptionsRef options)
+    {
+        var link = new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.SectionBinding);
+        foreach (var area in ConfigurationSurface.AreasOf(options.Kind))
+            RecordWith(link, invocation, name, ActionKind.Registration, [area], field: null, options, []);
+    }
+
+    /// <summary>
+    /// A member read that is an early read of options (ПР-7): the event of the read, which makes the
+    /// actions of the options type not applied at its place. Never changes the value read.
+    /// </summary>
+    private TracedValue? OnMemberRead(ExpressionSyntax node, string name, TracedValue receiver)
+    {
+        if (!_configurationEnded && OptionsBinding.EarlyRead(node, name, Model(node.SyntaxTree)) is { } kind)
+        {
+            _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, kind,
+                new ConfigurationLink(LinkKind.Read, node, LinkReason.EarlyRead))));
+        }
+        return null;
+    }
 
     // =========================================================================
     // Actions
