@@ -811,6 +811,16 @@ internal sealed class ConfigurationWalker
     {
         var name = ConfigurationSurface.MethodName(invocation.Expression);
 
+        // A change of the converters of JSON options is a write of the JSON setting, in execution order.
+        if (name is "Add" or "Insert" or "Clear" or "Remove" or "RemoveAt"
+            && invocation.Expression is MemberAccessExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.Text: "Converters" } converters })
+        {
+            foreach (var argument in invocation.ArgumentList.Arguments)
+                Eval(argument.Expression);
+            RecordFieldWrite(invocation, converters, invocation.ArgumentList.Arguments.Select(a => ObjectView.Of(a.Expression)).ToList());
+            return TracedValue.Unknown;
+        }
+
         // A configuration call that does not bind on a receiver the walk did not trace is not recognized
         // by its name (ПР-8) — unless a compiler error of the binding class stands on it or its receiver
         // chain: then it is the configuration node that failed to bind, not applied for that reason.
@@ -1577,8 +1587,9 @@ internal sealed class ConfigurationWalker
     /// A write of a field the document reads: on JSON options or their serializer options, or of an
     /// <c>ApiExplorerOptions</c> setting. Other writes are not actions.
     /// </summary>
-    private void RecordFieldWrite(SyntaxNode node, ExpressionSyntax target)
+    private void RecordFieldWrite(SyntaxNode node, ExpressionSyntax target, IReadOnlyList<ObjectView>? view = null)
     {
+        view ??= [];
         var (root, path) = RootOf(target);
         var rootValue = root is IdentifierNameSyntax identifier ? Lookup(identifier) : root != null ? Eval(root) : TracedValue.Unknown;
         switch (rootValue)
@@ -1587,10 +1598,10 @@ internal sealed class ConfigurationWalker
                 Record(node, field, ActionKind.FieldWrite, [ConfigurationArea.Paths], field, options.Ref, []);
                 break;
             case OptionsValue { Ref.Kind: OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext } options when path.Count > 0:
-                Record(node, RegistrationName(options.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], string.Join('.', path), options.Ref, []);
+                Record(node, RegistrationName(options.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], string.Join('.', path), options.Ref, view);
                 break;
             case NestedOptionsValue nested when path.Count > 0:
-                Record(node, RegistrationName(nested.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], $"{nested.Member}.{string.Join('.', path)}", nested.Ref, []);
+                Record(node, RegistrationName(nested.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], $"{nested.Member}.{string.Join('.', path)}", nested.Ref, view);
                 break;
         }
     }

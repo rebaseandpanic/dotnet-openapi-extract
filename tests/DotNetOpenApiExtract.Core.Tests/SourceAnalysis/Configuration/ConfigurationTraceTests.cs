@@ -45,4 +45,36 @@ public class ConfigurationTraceTests
         writes.Select(w => w.Registration!.Registration).Should().AllSatisfy(r => r.Should().BeSameAs(registration));
         writes.Select(w => w.Registration!.CallPath.Single()).Should().Equal(calls[0], calls[1]);
     }
+
+    [Fact]
+    public void ConverterChanges_AreJsonWritesInExecutionOrder_AConditionalOneNotApplied()
+    {
+        // Table of consumers: converters are added in execution order; a conditional one is not applied (ПР-3).
+        const string source = """
+            var builder = WebApplication.CreateBuilder(args);
+            var flag = args.Length > 0;
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                o.JsonSerializerOptions.Converters.Add(new FirstConverter());
+                o.JsonSerializerOptions.Converters.Insert(0, new SecondConverter());
+                if (flag) { o.JsonSerializerOptions.Converters.Add(new ThirdConverter()); }
+            });
+            """;
+        var context = InMemory(source);
+
+        var writes = context.Trace.Actions.Where(a => a.Action.Kind == ActionKind.FieldWrite).ToList();
+
+        writes.Select(w => (w.Action.Field, w.Action.View.Last().Expression.ToString(), w.Verdict.Kind)).Should().Equal(
+            ("JsonSerializerOptions.Converters", "new FirstConverter()", VerdictKind.Applied),
+            ("JsonSerializerOptions.Converters", "new SecondConverter()", VerdictKind.Applied),
+            ("JsonSerializerOptions.Converters", "new ThirdConverter()", VerdictKind.NotApplied));
+        writes[2].Verdict.Reason.Should().Be(LinkReason.Conditional);
+    }
+
+    private static SourceAnalysisContext InMemory(string source)
+    {
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        return new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+    }
 }
