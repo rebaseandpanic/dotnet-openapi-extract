@@ -101,7 +101,7 @@ internal sealed class ConfigurationWalker
             MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
             _ => entryPoint,
         };
-        var frame = new Frame(body ?? entryPoint, 0) { FirstSerial = _objects.Count };
+        var frame = new Frame(body ?? entryPoint, 0);
         _stack.Add(frame.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -159,6 +159,12 @@ internal sealed class ConfigurationWalker
         var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(bound.Concat(captured)));
         if (!_summaries.TryGetValue(key, out var summary) || summary.Entered.Any(_stack.Contains))
             summary = Summarize(key, parameters);
+        else
+        {
+            // A replay makes the writes the body makes into the objects it was given, as a walk would (US-5).
+            foreach (var (tracked, state) in summary.Effects)
+                Write(tracked, state);
+        }
 
         foreach (var entered in summary.Entered)
             _frame.Entered.Add(entered);
@@ -175,7 +181,8 @@ internal sealed class ConfigurationWalker
         var callerReceiver = _conditionalReceiver;
         var callerEnded = _configurationEnded;
 
-        var frame = new Frame(key.Body, _stack.Count) { FirstSerial = _objects.Count };
+        var frame = new Frame(key.Body, _stack.Count);
+        var before = Snapshot();
         _stack.Add(key.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -201,11 +208,13 @@ internal sealed class ConfigurationWalker
         _configurationEnded = callerEnded;
         caller.LowestGuard = Math.Min(caller.LowestGuard, frame.LowestGuard);
 
-        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended);
+        // The effect of the body on the objects created before it: the state each one it changed is left in. With
+        // the state those objects had in the key, a replay gives them the same states.
+        var effects = before.Where(b => !ReferenceEquals(b.Object.State, b.State)).Select(b => (b.Object, b.Object.State)).ToImmutableArray();
+        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended, effects);
         // A body that entered a body on the path above it reads differently on another path; a local
-        // function that writes a local it captures, or a body that writes into an object it receives, changes
-        // its caller, which a replay would not do.
-        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes && !frame.HasEffects)
+        // function that writes a local it captures changes its caller, which a replay would not do.
+        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
             _summaries[key] = summary;
         return summary;
     }
@@ -2002,7 +2011,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private ReferenceValue Create(BaseObjectCreationExpressionSyntax creation)
     {
-        var tracked = new TrackedObject(creation, _objects.Count);
+        var tracked = new TrackedObject(creation);
         _objects.Add(tracked);
         var state = ObjectState.Empty;
         foreach (var expression in creation.Initializer?.Expressions ?? [])
@@ -2038,19 +2047,13 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// Gives <paramref name="tracked"/> the state <paramref name="state"/>: a write, unless the configuration has
-    /// ended (the document reads the options as the configuration leaves them). A body that writes into an
-    /// object created before it has an effect a replay would not repeat.
+    /// ended (the document reads the options as the configuration leaves them).
     /// </summary>
     private void Write(TrackedObject tracked, ObjectState state)
     {
         if (_configurationEnded)
             return;
         tracked.State = state;
-        foreach (var frame in _frames)
-        {
-            if (tracked.Serial < frame.FirstSerial)
-                frame.HasEffects = true;
-        }
     }
 
     /// <summary>A write of a member of an object the walk follows: <c>info.Version = …</c>, <c>info.License.Name = …</c>, through any alias.</summary>
@@ -2241,20 +2244,20 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
         public Dictionary<object, VariableCell> Cells { get; } = new(KeyComparer.Instance);
-
-        /// <summary>The serial of the first object created in this body: an object below it was created before the body.</summary>
-        public long FirstSerial { get; init; }
-
-        /// <summary>Whether the body wrote into an object created before it: a replay would not make that write.</summary>
-        public bool HasEffects { get; set; }
     }
 
-    private sealed record Summary(TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration);
+    /// <summary>
+    /// A summary of a body: its trace, the bodies it entered, whether it ends the configuration, and its effect on
+    /// the objects created before it — the state it leaves each one it changed in (US-5).
+    /// </summary>
+    private sealed record Summary(
+        TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration, ImmutableArray<(TrackedObject Object, ObjectState State)> Effects);
 
     /// <summary>
     /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
     /// from the body that declares it (a local function), whether the configuration has ended, and the
-    /// fingerprint of the state it can read — every object those values reach, in the state it has (US-5).
+    /// fingerprint of the state it can read — every object those values reach, by identity, with the state it has,
+    /// compared by value: a body that writes the same values again finds its summary (US-5, ИНВ-5).
     /// </summary>
     private sealed record SummaryKey(
         SyntaxNode Body, ImmutableArray<TracedValue> Arguments, ImmutableArray<TracedValue> Captured, bool ConfigurationEnded, ImmutableArray<object> State)
@@ -2262,7 +2265,7 @@ internal sealed class ConfigurationWalker
         public bool Equals(SummaryKey? other) =>
             other != null && Body == other.Body && ConfigurationEnded == other.ConfigurationEnded
             && Arguments.SequenceEqual(other.Arguments) && Captured.SequenceEqual(other.Captured)
-            && State.SequenceEqual(other.State, ReferenceEqualityComparer.Instance);
+            && State.SequenceEqual(other.State);
 
         public override int GetHashCode()
         {
@@ -2274,7 +2277,7 @@ internal sealed class ConfigurationWalker
             foreach (var value in Captured)
                 hash.Add(value);
             foreach (var part in State)
-                hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(part));
+                hash.Add(part);
             return hash.ToHashCode();
         }
     }

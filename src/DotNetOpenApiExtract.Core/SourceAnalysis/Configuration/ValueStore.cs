@@ -54,7 +54,8 @@ internal sealed class VariableCell(TracedValue value)
 /// <summary>
 /// The state of a <see cref="TrackedObject"/> at one moment: the value of each member written, in the order of the
 /// first write; the entries of a dictionary; and, when the object went to code the tool does not read, where —
-/// every member not written after that is unknown. A state is never changed: a write makes a new one.
+/// every member not written after that is unknown. A state is never changed: a write makes a new one. Two states
+/// are equal when they hold the same values written at the same places.
 /// </summary>
 internal sealed class ObjectState
 {
@@ -81,6 +82,26 @@ internal sealed class ObjectState
 
     /// <summary>Where the entries stopped being known: a change of the dictionary the tool does not follow.</summary>
     public FailedValue? EntriesFailure { get; }
+
+    /// <summary>Whether <paramref name="obj"/> is a state with the same members, entries and failures, in the same order.</summary>
+    public override bool Equals(object? obj) =>
+        obj is ObjectState other
+        && (ReferenceEquals(this, other)
+            || Members.SequenceEqual(other.Members) && Entries.SequenceEqual(other.Entries)
+               && Equals(Failure, other.Failure) && Equals(EntriesFailure, other.EntriesFailure));
+
+    /// <inheritdoc/>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        foreach (var member in Members)
+            hash.Add(member);
+        foreach (var entry in Entries)
+            hash.Add(entry);
+        hash.Add(Failure);
+        hash.Add(EntriesFailure);
+        return hash.ToHashCode();
+    }
 
     /// <summary>The value of the member <paramref name="name"/>, or <see langword="null"/> when it was not written.</summary>
     public ObjectMember? Member(string name) => Members.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.Ordinal));
@@ -145,13 +166,10 @@ internal sealed record ObjectEntry(TracedValue Key, TracedValue Value, SyntaxNod
 /// members are read in their state at the end of the configuration (ПР-7). A variable that names it, an alias,
 /// a parameter of a method of the project are the same object.
 /// </summary>
-internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation, long serial)
+internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation)
 {
     /// <summary>The creation, or <see langword="null"/> for an object the tool knows the type holds without one.</summary>
     public BaseObjectCreationExpressionSyntax? Creation { get; } = creation;
-
-    /// <summary>The order of the creation in the walk: an object created inside a body has a higher one than any created before it.</summary>
-    public long Serial { get; } = serial;
 
     /// <summary>The current state. A write replaces it; a state already read stays as it was.</summary>
     public ObjectState State { get; set; } = ObjectState.Empty;

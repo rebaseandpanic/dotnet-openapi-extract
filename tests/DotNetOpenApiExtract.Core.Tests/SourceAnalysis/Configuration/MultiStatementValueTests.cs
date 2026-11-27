@@ -406,6 +406,28 @@ public class MultiStatementValueTests
     }
 
     // =========================================================================
+    // ИНВ-5 · a graph of repeated calls whose leaf writes into the object it is given
+    // =========================================================================
+
+    [Fact]
+    public void GraphOfRepeatedCallsWritingIntoItsObject_IsWalkedInFiniteTime_WithTheValueOfTheWrite()
+    {
+        // Each level calls the next one twice with the same object, the leaf writes into it: 2^40 paths, one write.
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "Graph" };
+            c.SwaggerDoc("v1", info);
+            Graph.L0(info);
+            """, "static class Graph\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info) => info.Version = \"deep\";\n}}\n");
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/version").Should().Be("deep");
+    }
+
+    // =========================================================================
     // Harness
     // =========================================================================
 
