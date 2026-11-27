@@ -71,7 +71,7 @@ internal enum LinkReason
     /// <summary>A virtual or interface call on a receiver of unknown exact type (ПР-4).</summary>
     UnknownReceiver,
 
-    /// <summary>Several declarations of the project fit a call that does not bind (ПР-8, ПР-4).</summary>
+    /// <summary>Not exactly one declaration of the project fits a call that does not bind — several or none (ПР-8, ПР-4).</summary>
     AmbiguousDeclarations,
 
     /// <summary>The delegate of a registration is not one the tool reads (ПР-4).</summary>

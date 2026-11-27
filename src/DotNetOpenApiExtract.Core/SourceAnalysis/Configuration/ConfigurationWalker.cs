@@ -1266,12 +1266,24 @@ internal sealed class ConfigurationWalker
             // declares outside the compilation (ПР-2); else, with an error of the binding class at the call,
             // a call not applied for binding and named in the aggregate (ПР-8). A call whose result is the
             // receiver of the next one leaves it to that call, which the binding explains.
+            // Binding explains only a call that is handed the configuration as an argument: a method on traced
+            // options or on a collection that does not bind is a method of the framework.
             var outside = _targets.LeadsOutsideCompilation(invocation);
-            var (attributed, input) = outside || invocation.Parent is MemberAccessExpressionSyntax { Expression: var chained } && chained == invocation
+            var handsOn = invocation.ArgumentList.Arguments.Any(a => IsConfigurationValue(Peek(a.Expression)));
+            var (attributed, input) = outside || !handsOn || invocation.Parent is MemberAccessExpressionSyntax { Expression: var chained } && chained == invocation
                 ? (false, null)
                 : BindingInputAt(invocation, receiver);
             if (!attributed && !outside)
-                return false;
+            {
+                // Declarations of the project have its name and form, but none fits its arguments: the call is
+                // not proved (ПР-8), and no body is read.
+                if (!handsOn || !_targets.HasDeclarationOfItsForm(invocation.Expression))
+                    return false;
+                EvalArguments(invocation, delegates: false);
+                RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.AmbiguousDeclarations), invocation, name,
+                    ActionKind.Registration, [], field: null, options: null, []);
+                return true;
+            }
 
             var handed = invocation.ArgumentList.Arguments.Select(a => Peek(a.Expression)).Select(OptionsOf).FirstOrDefault(o => o != null);
             EvalArguments(invocation, delegates: false);

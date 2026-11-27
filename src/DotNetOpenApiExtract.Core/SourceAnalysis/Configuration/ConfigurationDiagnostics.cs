@@ -369,7 +369,7 @@ internal static class ConfigurationDiagnostics
         LinkReason.Binding                   => "cannot be proved without the missing inputs of binding",
         LinkReason.NotCompiled               => "leads into code that is not in the compilation of the sources",
         LinkReason.UnknownReceiver           => "is a virtual call on a receiver whose exact type is not known",
-        LinkReason.AmbiguousDeclarations     => "matches several declarations of the project",
+        LinkReason.AmbiguousDeclarations     => "does not bind, and not exactly one declaration of the project fits it",
         LinkReason.UnreadableDelegate        => "passes a delegate the tool does not read",
         LinkReason.StartupEnvironmentMethods => "names a startup type whose services method the host chooses by the environment",
         LinkReason.StartupByName             => "names the startup type by a string, found at run time",

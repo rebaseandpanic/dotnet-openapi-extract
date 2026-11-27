@@ -220,6 +220,27 @@ internal sealed class CallTargets
     /// parameter takes the receiver), a static method of the type named by <c>T.M(…)</c>, a method or a
     /// local function for <c>M(…)</c>.
     /// </summary>
+    /// <summary>
+    /// Whether a declaration of the project has the name and the form of the call <paramref name="expression"/>
+    /// whatever its parameters (an extension or a static method of the receiver type for <c>x.M(…)</c>, any
+    /// method or local function for <c>M(…)</c>): a call that none of them fits is a call of the project that
+    /// is not proved (ПР-8), not a call of another assembly.
+    /// </summary>
+    public bool HasDeclarationOfItsForm(ExpressionSyntax expression)
+    {
+        // The widest arity no declaration exceeds: only the form and the name are compared.
+        _ = MatchingDeclarations(expression, 0).Any();
+        var name = ConfigurationSurface.MethodName(expression);
+        return name != null && _declarationsByName![name].Any(declaration => expression switch
+        {
+            MemberBindingExpressionSyntax => declaration is MethodDeclarationSyntax bound && IsExtension(bound),
+            MemberAccessExpressionSyntax member =>
+                declaration is MethodDeclarationSyntax method
+                && (IsExtension(method) || IsStatic(method) && Receiver(member.Expression) == ContainingTypeName(method)),
+            _ => true,
+        });
+    }
+
     public IEnumerable<SyntaxNode> MatchingDeclarations(ExpressionSyntax expression, int arguments)
     {
         var name = ConfigurationSurface.MethodName(expression);
