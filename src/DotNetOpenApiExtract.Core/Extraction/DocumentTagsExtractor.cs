@@ -308,6 +308,13 @@ public static class DocumentTagsExtractor
                             // An unapplied registration whose writes are not seen may declare a document and set any field.
                             || a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen or OptionsKind.OpenApi }, Verdict.Kind: VerdictKind.NotApplied }))
             .ToList();
+        // The views of the arguments of each declaration, by its call: SwaggerDoc, AddOpenApi.
+        var viewsOf = new Dictionary<SyntaxNode, IReadOnlyList<ObjectView>>();
+        foreach (var traced in context.Trace.ConsumedActions)
+        {
+            if (traced.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" })
+                viewsOf.TryAdd(traced.Action.Node, traced.Action.View);
+        }
         var ordered = actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
             .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
             .ToList();
@@ -323,7 +330,17 @@ public static class DocumentTagsExtractor
                 : (InvocationExpressionSyntax)traced.Action.Node;
             if (declaration == null)
                 return null;
-            return DocumentKey(declaration, compilation)
+            // The name as the walk computed it at the declaration: a variable in its value, a captured one in its
+            // last value (ПР-7), a member of an object it follows; a name written at the call as written.
+            var views = viewsOf.GetValueOrDefault(declaration) ?? [];
+            string? Name(ExpressionSyntax argument)
+            {
+                var stripped = ObjectView.Strip(argument);
+                if (views.FirstOrDefault(v => v.Version == ObjectViewVersion.AccumulatedWrites && v.Expression == stripped) is { } computed)
+                    return computed.Failure == null ? InvocationMatcher.GetStringValue(computed.Value, compilation) : null;
+                return InvocationMatcher.GetStringValue(argument, compilation);
+            }
+            return DocumentKey(declaration, compilation, Name)
                    ?? UnnamedDocumentPrefix + declaration.ArgumentList.SpanStart.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
@@ -1011,12 +1028,12 @@ public static class DocumentTagsExtractor
     /// <summary>
     /// The key of the document a <c>SwaggerDoc(name, info)</c> / <c>AddOpenApi(documentName, …)</c> call
     /// declares, or <see langword="null"/> when its name is not a constant. The name is the argument named
-    /// <c>name:</c> / <c>documentName:</c>, else the first positional one, read as a literal or an in-project
-    /// constant. <c>AddOpenApi</c> without a name — no argument, or only the options (a lambda, a method group,
+    /// <c>name:</c> / <c>documentName:</c>, else the first positional one, read by <paramref name="name"/>: as the
+    /// walk computed it, or as a literal or an in-project constant. <c>AddOpenApi</c> without a name — no argument, or only the options (a lambda, a method group,
     /// a delegate) — declares <c>v1</c>, and its names are compared in lower case, as ASP.NET Core registers
     /// them; Swashbuckle compares its names as they are.
     /// </summary>
-    private static string? DocumentKey(InvocationExpressionSyntax invocation, CSharpCompilation? compilation)
+    private static string? DocumentKey(InvocationExpressionSyntax invocation, CSharpCompilation? compilation, Func<ExpressionSyntax, string?> name)
     {
         var isSwaggerDoc = InvocationMatcher.GetSimpleMethodName(invocation.Expression) == "SwaggerDoc";
         var (named, positional) = Arguments(invocation, compilation);
@@ -1027,12 +1044,12 @@ public static class DocumentTagsExtractor
 
         if (isSwaggerDoc)
         {
-            var swaggerDocName = argument == null ? null : InvocationMatcher.GetStringValue(argument.Expression, compilation);
+            var swaggerDocName = argument == null ? null : name(argument.Expression);
             return swaggerDocName == null ? null : "SwaggerDoc:" + swaggerDocName;
         }
 
-        var name = argument == null ? DefaultOpenApiDocumentName : InvocationMatcher.GetStringValue(argument.Expression, compilation);
-        return name == null ? null : "AddOpenApi:" + name.ToLowerInvariant();
+        var documentName = argument == null ? DefaultOpenApiDocumentName : name(argument.Expression);
+        return documentName == null ? null : "AddOpenApi:" + documentName.ToLowerInvariant();
     }
 
     /// <summary>

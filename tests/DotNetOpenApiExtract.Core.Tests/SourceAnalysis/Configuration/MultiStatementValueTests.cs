@@ -179,6 +179,28 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void CapturedNameOfTheDocument_IsItsLastValue_AndTheDeclarationsOfOneNameMakeOneDocument()
+    {
+        // ПР-7: the delegate runs after the configuration, when the name is "v1": both declarations name "v1", the
+        // first sets the title, the second the version.
+        var program = ProgramHeader + """
+            var name = "other";
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc(name, new OpenApiInfo { Title = "A" });
+                c.SwaggerDoc("v1", new OpenApiInfo { Version = "2" });
+            });
+            name = "v1";
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+        TraceBuild.Text(document, "/info/version").Should().Be("2");
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
