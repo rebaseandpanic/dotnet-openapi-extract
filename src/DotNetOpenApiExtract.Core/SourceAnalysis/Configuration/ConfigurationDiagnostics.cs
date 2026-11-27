@@ -231,7 +231,8 @@ internal static class ConfigurationDiagnostics
 
     private static ExtractionDiagnostic Diagnostic(Unit unit, SourceAnalysisContext context)
     {
-        var place = unit.Key.Place;
+        // A call is shown at its name: a call ending a fluent chain starts lines before it.
+        var place = unit.Key.Place is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } ? member.Name : unit.Key.Place;
         var where = SourceLocations.Of(place, context);
         var reason = unit.Link.Failure!.Value;
 
