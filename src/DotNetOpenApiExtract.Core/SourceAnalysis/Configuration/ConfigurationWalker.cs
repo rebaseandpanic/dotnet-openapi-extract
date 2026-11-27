@@ -218,6 +218,7 @@ internal sealed class ConfigurationWalker
 
         var frame = new Frame(key.Body, _stack.Count);
         var before = Snapshot();
+        var createdBefore = _objects.Count;
         _stack.Add(key.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -249,8 +250,13 @@ internal sealed class ConfigurationWalker
         var effects = before.Where(b => !ReferenceEquals(b.Object.State, b.State)).Select(b => (b.Object, b.Object.State)).ToImmutableArray();
         var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended, effects);
         // A body that entered a body on the path above it reads differently on another path; a local
-        // function that writes a local it captures changes its caller, which a replay would not do.
-        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
+        // function that writes a local it captures changes its caller, which a replay would not do; a body that hands
+        // an object it creates to an object of its caller would hand the same object again on a replay, where a walk
+        // creates a new one.
+        var created = new HashSet<TrackedObject>(_objects.Skip(createdBefore), ReferenceEqualityComparer.Instance);
+        var handsOut = created.Count > 0 && ValueStore.Reached(effects.SelectMany(e =>
+            e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value)))).Any(created.Contains);
+        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes && !handsOut)
             _summaries[key] = summary;
         return summary;
     }

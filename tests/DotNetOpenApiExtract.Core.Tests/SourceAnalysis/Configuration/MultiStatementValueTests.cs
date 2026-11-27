@@ -812,6 +812,33 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/title").Should().Be("Host");
     }
 
+    [Fact]
+    public void MethodCalledTwiceInOneStateCreatingAnObject_GivesTwoObjects()
+    {
+        // US-5: each call creates its own contact; a write through the alias of the first one leaves the second as it is.
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "T", Version = "1" };
+            var original = new OpenApiContact { Name = "Original" };
+            Docs.Restore(info, original);
+            Docs.Replace(info);
+            var alias = info.Contact;
+            Docs.Restore(info, original);
+            Docs.Replace(info);
+            alias!.Name = "Old";
+            c.SwaggerDoc("v1", info);
+            """, """
+            static class Docs
+            {
+                public static void Restore(OpenApiInfo info, OpenApiContact contact) => info.Contact = contact;
+                public static void Replace(OpenApiInfo info) => info.Contact = new OpenApiContact { Name = "Fresh" };
+            }
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh");
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================
