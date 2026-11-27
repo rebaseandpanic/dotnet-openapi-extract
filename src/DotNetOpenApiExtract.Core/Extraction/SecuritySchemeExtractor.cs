@@ -58,6 +58,13 @@ public sealed class SecuritySchemeExtractionResult
     public IReadOnlyList<string> OmittedSchemes { get; init; } = [];
 
     /// <summary>
+    /// For each of <see cref="OmittedSchemes"/>, the flags of the CLI that would set the addresses it does not
+    /// compute (US-6): the warning names them. Empty for a scheme omitted for another value.
+    /// </summary>
+    internal IReadOnlyDictionary<string, IReadOnlyList<string>> OmittedSchemeFlags { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+
+    /// <summary>
     /// <c>AddSecurityDefinition</c> declarations omitted because a URL given as a literal or constant
     /// is not a URI reference: scheme name → the text.
     /// </summary>
@@ -153,45 +160,121 @@ public static class SecuritySchemeExtractor
         if (!context.IsAvailable || context.EntryPointNode == null)
             return new SecuritySchemeExtractionResult();
 
-        var reached = context.Trace.ConsumedActions.Where(a => a.Verdict.Kind != VerdictKind.Foreign).ToList();
-        var calls = reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax }).ToList();
-        // The definitions, and the unapplied registrations of SwaggerGenOptions whose writes are not seen (a
-        // delegate the tool does not read, a section binding): such a registration may define any name.
-        var definitions = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition")
-            .Concat(reached.Where(a => a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen }, Verdict.Kind: VerdictKind.NotApplied })));
-        // The requirements are written in the exact order of their runs: the array of the document keeps it.
-        var requirements = context.Trace.InExecutionOrder(a => a is { Action: { Kind: ActionKind.Call, Name: "AddSecurityRequirement" }, Verdict.Kind: VerdictKind.Applied });
+        return SecurityDrafts.Collect(context).Finalize(onDiagnostic);
+    }
 
-        // The first name decides the scheme; null: the name is unknown, an unapplied definition came first.
-        var decided = new Dictionary<string, OpenApiSecurityScheme?>(StringComparer.Ordinal);
-        var globalRequirements = new List<IReadOnlyList<SecurityRequirementEntry>>();
-        var omitted = new List<string>();
-        var invalidUris = new Dictionary<string, string>(StringComparer.Ordinal);
-        var compilation = context.CompilationResult?.Compilation;
+    /// <summary>
+    /// The intermediate result of the security (US-6): for every scheme name the competing definitions in the
+    /// order of the consumer — the registrations of <c>AddJwtBearer</c>, then the explicit definitions in the
+    /// order the options apply them — each with the draft of its scheme, whose errors are not raised yet; and the
+    /// requirements. <see cref="Finalize"/> is the one place the schemes are decided.
+    /// </summary>
+    internal sealed class SecurityDrafts
+    {
+        private readonly SourceAnalysisContext _context;
+        private readonly IReadOnlyList<ActionRuns> _reached;
+        private readonly IReadOnlyList<(ActionRuns Traced, string Name, bool NameUnknown)> _jwt;
+        private readonly IReadOnlyList<(ActionRuns Traced, string? Name, SchemeDraft? Draft)> _definitions;
+        private readonly ExecutionOrder _requirements;
 
-        // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
-        var anyNameUnknown = false;
+        private SecurityDrafts(
+            SourceAnalysisContext context, IReadOnlyList<ActionRuns> reached,
+            IReadOnlyList<(ActionRuns, string, bool)> jwt, IReadOnlyList<(ActionRuns, string?, SchemeDraft?)> definitions, ExecutionOrder requirements)
+        {
+            _context = context;
+            _reached = reached;
+            _jwt = jwt;
+            _definitions = definitions;
+            _requirements = requirements;
+        }
+
+        /// <summary>The names the candidates define, each once, in the order of the consumer.</summary>
+        public IReadOnlyList<string> Names =>
+            _jwt.Select(j => j.Name).Concat(_definitions.Select(d => d.Name).OfType<string>()).Distinct(StringComparer.Ordinal).ToList();
+
+        /// <summary>The drafts of the candidate definitions of <paramref name="name"/> that a flag may fill, in the order of the consumer.</summary>
+        internal IEnumerable<SchemeDraft> DraftsOf(string name) =>
+            _definitions.Where(d => string.Equals(d.Name, name, StringComparison.Ordinal) && d.Draft != null).Select(d => d.Draft!);
+
+        /// <summary>Reads every candidate of <paramref name="context"/> into its draft; nothing is decided and nothing is reported.</summary>
+        public static SecurityDrafts Collect(SourceAnalysisContext context)
+        {
+            var reached = context.Trace.ConsumedActions.Where(a => a.Verdict.Kind != VerdictKind.Foreign).ToList();
+            var calls = reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax }).ToList();
+            var compilation = context.CompilationResult?.Compilation;
+
+            var jwt = new List<(ActionRuns, string, bool)>();
+            foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
+            {
+                // The overloads: AddJwtBearer(), AddJwtBearer(configure) — the name "Bearer" — and
+                // AddJwtBearer(authenticationScheme, [displayName,] configure): a call with one argument passes the
+                // delegate (a lambda, a method group, a variable), one with more passes the name first (or by name).
+                var invocation = (InvocationExpressionSyntax)traced.Action.Node;
+                var args = invocation.ArgumentList.Arguments;
+                var nameArgument = args.Count < 2
+                    ? null
+                    : (args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "authenticationScheme")
+                       ?? (args[0].NameColon == null ? args[0] : null))?.Expression;
+                // A parameter of a helper is the argument of its call on the path of this registration.
+                var givenName = nameArgument == null ? null : InvocationMatcher.GetStringValue(ArgumentValues.Resolve(nameArgument, traced.CallPath), compilation);
+                jwt.Add((traced, string.IsNullOrWhiteSpace(givenName) ? "Bearer" : givenName!, nameArgument != null && string.IsNullOrWhiteSpace(givenName)));
+            }
+
+            // The definitions, and the unapplied registrations of SwaggerGenOptions whose writes are not seen (a
+            // delegate the tool does not read, a section binding): such a registration may define any name.
+            var definitions = new List<(ActionRuns, string?, SchemeDraft?)>();
+            foreach (var traced in InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition")
+                         .Concat(reached.Where(a => a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen }, Verdict.Kind: VerdictKind.NotApplied }))))
+            {
+                if (traced.Action.Kind == ActionKind.Registration)
+                {
+                    definitions.Add((traced, null, null));
+                    continue;
+                }
+
+                // A parameter of a helper is the argument of its call on the path of this definition.
+                var view = traced.Action.View.Select(v => v.On(traced.CallPath)).ToList();
+                var name = view.Count > 0 && view[0].Failure == null ? InvocationMatcher.GetStringValue(view[0].Value, compilation) : null;
+                var draft = traced.Verdict.Kind == VerdictKind.Applied && !string.IsNullOrWhiteSpace(name)
+                    ? DraftOf(view, compilation, e => ArgumentValues.Resolve(e, traced.CallPath))
+                    : null;
+                definitions.Add((traced, string.IsNullOrWhiteSpace(name) ? null : name, draft));
+            }
+
+            // The requirements are written in the exact order of their runs: the array of the document keeps it.
+            var requirements = context.Trace.InExecutionOrder(a => a is { Action: { Kind: ActionKind.Call, Name: "AddSecurityRequirement" }, Verdict.Kind: VerdictKind.Applied });
+            return new SecurityDrafts(context, reached, jwt, definitions, requirements);
+        }
+
+        /// <summary>
+        /// Decides the schemes and the requirements: by each name the candidates in order — a candidate not computed
+        /// or with an invalid URI is passed over into the omitted ones, as before; the first one written wins; a
+        /// repetition after it gives <c>security.duplicate-scheme</c>; an error no document can hold is raised when
+        /// its candidate is reached, a winner written before or not.
+        /// </summary>
+        public SecuritySchemeExtractionResult Finalize(Action<ExtractionDiagnostic>? onDiagnostic)
+        {
+            var context = _context;
+            var reached = _reached;
+            var requirements = _requirements;
+
+            // The first name decides the scheme; null: the name is unknown, an unapplied definition came first.
+            var decided = new Dictionary<string, OpenApiSecurityScheme?>(StringComparer.Ordinal);
+            var globalRequirements = new List<IReadOnlyList<SecurityRequirementEntry>>();
+            var omitted = new List<string>();
+            var omittedFlags = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            var invalidUris = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
+            var anyNameUnknown = false;
 
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
-        foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
+        foreach (var (traced, schemeName, nameUnknown) in _jwt)
         {
-            // The overloads: AddJwtBearer(), AddJwtBearer(configure) — the name "Bearer" — and
-            // AddJwtBearer(authenticationScheme, [displayName,] configure): a call with one argument passes the
-            // delegate (a lambda, a method group, a variable), one with more passes the name first (or by name).
-            var invocation = (InvocationExpressionSyntax)traced.Action.Node;
-            var args = invocation.ArgumentList.Arguments;
-            var nameArgument = args.Count < 2
-                ? null
-                : (args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "authenticationScheme")
-                   ?? (args[0].NameColon == null ? args[0] : null))?.Expression;
-            // A parameter of a helper is the argument of its call on the path of this registration.
-            var givenName = nameArgument == null ? null : InvocationMatcher.GetStringValue(ArgumentValues.Resolve(nameArgument, traced.CallPath), compilation);
-            string schemeName = string.IsNullOrWhiteSpace(givenName) ? "Bearer" : givenName!;
-
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
                 // A name that is not a constant may be any name: every name not decided before it is unknown.
-                if (nameArgument != null && string.IsNullOrWhiteSpace(givenName))
+                if (nameUnknown)
                     anyNameUnknown = true;
                 else
                     decided.TryAdd(schemeName, null);
@@ -225,7 +308,7 @@ public static class SecuritySchemeExtractor
 
         // ── 2. AddSecurityDefinition registrations ────────────────────────────
         var locations = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var traced in definitions)
+        foreach (var (traced, name, draft) in _definitions)
         {
             if (traced.Action.Kind == ActionKind.Registration)
             {
@@ -234,9 +317,6 @@ public static class SecuritySchemeExtractor
             }
 
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
-            // A parameter of a helper is the argument of its call on the path of this definition.
-            var view = traced.Action.View.Select(v => v.On(traced.CallPath)).ToList();
-            var name = view.Count > 0 && view[0].Failure == null ? InvocationMatcher.GetStringValue(view[0].Value, compilation) : null;
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
                 // It may run: a name it defines before the first applied definition is unknown; a name that is
@@ -272,28 +352,32 @@ public static class SecuritySchemeExtractor
                 continue;
 
             locations.TryAdd(name!, where);
-            var scheme = TryParseSecurityScheme(view, name!, compilation, e => ArgumentValues.Resolve(e, traced.CallPath),
-                out var notStatic, out var invalidUri, out var skippedFields, out var notComputedAt);
+            var outcome = Evaluate(draft, name!);
 
-            if (notStatic)
+            if (outcome.NotStatic)
             {
                 if (!decided.ContainsKey(name!) && !omitted.Contains(name!))
                 {
                     omitted.Add(name!);
+                    omittedFlags[name!] = outcome.NotStaticFlags ?? [];
                     // A value the walk did not compute is reported where it stopped being known (US-5).
-                    if (notComputedAt != null)
-                        locations[name!] = SourceLocations.Of(notComputedAt, context);
+                    if (outcome.NotComputedAt != null)
+                        locations[name!] = SourceLocations.Of(outcome.NotComputedAt, context);
                 }
                 continue;
             }
 
-            if (invalidUri != null)
+            if (outcome.InvalidUri != null)
             {
-                invalidUris.TryAdd(name!, invalidUri);
+                invalidUris.TryAdd(name!, outcome.InvalidUri);
                 continue;
             }
 
-            if (scheme != null)
+            // An error no OpenAPI document can hold stops the extraction, even after a scheme of the name is written.
+            if (outcome.Fatal != null)
+                throw outcome.Fatal;
+
+            if (outcome.Scheme is { } scheme)
             {
                 if (!decided.TryAdd(name!, scheme))
                 {
@@ -305,7 +389,7 @@ public static class SecuritySchemeExtractor
                 // later runs defines the name once more.
                 WarnDuplicateScheme(onDiagnostic, name!, traced.Count - 1, traced, context.Trace);
 
-                foreach (var (field, value, place) in skippedFields)
+                foreach (var (field, value, place) in outcome.SkippedFields ?? [])
                 {
                     var valueWhere = SourceLocations.Of(place, context);
                     var pointer = $"{Validation.JsonPointerHelper.ForSecurityScheme(name!)}/{JsonFieldName(field)}";
@@ -370,10 +454,12 @@ public static class SecuritySchemeExtractor
             Schemes = schemes,
             GlobalRequirementEntries = globalRequirements,
             OmittedSchemes = omitted.Where(n => !decided.ContainsKey(n)).ToList(),
+            OmittedSchemeFlags = omittedFlags.Where(e => !decided.ContainsKey(e.Key)).ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal),
             SchemesWithInvalidUri = invalidUris.Where(e => !decided.ContainsKey(e.Key))
                 .ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal),
             DefinitionLocations = locations,
         };
+    }
     }
 
     /// <summary>
@@ -467,22 +553,15 @@ public static class SecuritySchemeExtractor
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Attempts to parse an <c>OpenApiSecurityScheme</c> from the view of the arguments of an
+    /// The draft of an <c>OpenApiSecurityScheme</c> from the view of the arguments of an
     /// <c>AddSecurityDefinition("Name", scheme)</c> call, in either version of the view: the creation written
-    /// at the call, or the object several statements built (US-5).
-    /// Returns null if the second argument is not a recognisable object, or with <paramref name="notStatic"/>
-    /// set when a value the scheme needs cannot be resolved statically — <paramref name="notComputedAt"/> then
-    /// holds where the walk stopped computing it, when that is the reason.
+    /// at the call, or the object several statements built (US-5). Reading never throws: what the scheme lacks
+    /// is kept in the draft and decided when it is evaluated. <see langword="null"/> when the second argument
+    /// is not a scheme at all (no argument, a creation of another type).
     /// </summary>
-    private static OpenApiSecurityScheme? TryParseSecurityScheme(
-        IReadOnlyList<ObjectView> args, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
-        out bool notStatic, out string? invalidUri,
-        out IReadOnlyList<SkippedField> skippedFields, out SyntaxNode? notComputedAt)
+    private static SchemeDraft? DraftOf(
+        IReadOnlyList<ObjectView> args, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve)
     {
-        notStatic = false;
-        invalidUri = null;
-        skippedFields = [];
-        notComputedAt = null;
         if (args.Count < 2)
             return null;
 
@@ -490,29 +569,22 @@ public static class SecuritySchemeExtractor
         // that went to code the tool does not read — keeps the scheme out, at the place it stopped being known.
         var view = args[1];
         if ((view.Failure ?? view.UnwrittenFailure) is { } failure)
-        {
-            notStatic = true;
-            notComputedAt = failure.Place;
-            return null;
-        }
+            return SchemeDraft.NotComputed(failure.Place);
 
         // The second argument is new OpenApiSecurityScheme { … }, the target-typed new() { … } (the parameter is
         // an OpenApiSecurityScheme), or the object a variable holds; loose type check on the explicit form.
         // Anything else (a call) cannot be read: the scheme is omitted with a warning.
         if (view.Creation is not { } objCreation)
-        {
-            notStatic = true;
-            return null;
-        }
+            return SchemeDraft.NotComputed(null);
 
         if (!ObjectCreations.Creates(objCreation, name => name.Contains("SecurityScheme", StringComparison.Ordinal)))
             return null;
 
-        return ParseObjectInitializer(view, schemeName, compilation, resolve, out notStatic, out invalidUri, out skippedFields, out notComputedAt);
+        return ParseObjectInitializer(view, compilation, resolve);
     }
 
     /// <summary>A descriptive field left out of a scheme: its name, the value as written, and the place of the warning.</summary>
-    private sealed record SkippedField(string Field, ExpressionSyntax Value, SyntaxNode Place);
+    internal sealed record SkippedField(string Field, ExpressionSyntax Value, SyntaxNode Place);
 
     /// <summary>The members of a scheme whose value decides what the scheme is, or that OpenAPI needs: one not known keeps the scheme out.</summary>
     private static readonly HashSet<string> RequiredMembers = new(StringComparer.Ordinal)
@@ -521,35 +593,28 @@ public static class SecuritySchemeExtractor
     };
 
     /// <summary>
-    /// Parses the members of an <c>OpenApiSecurityScheme</c>: those of its initializer, or those several
-    /// statements wrote. Descriptive values that are not literals are skipped. The values an OAuth2 or OpenID
-    /// Connect scheme needs — <c>Flows</c> (every flow, its URLs and scopes), <c>OpenIdConnectUrl</c> — and
-    /// <c>OAuth2MetadataUrl</c> / <c>Deprecated</c> must be resolved statically: otherwise
-    /// <paramref name="notStatic"/> is set and the scheme is omitted. A fully literal OAuth2 declaration
-    /// without flows, or OpenID Connect declaration without its URL, is an extraction error: no OpenAPI
-    /// document can hold it.
+    /// Reads the members of an <c>OpenApiSecurityScheme</c> into a draft: those of its initializer, or those
+    /// several statements wrote. Descriptive values that are not literals are skipped. The values an OAuth2 or
+    /// OpenID Connect scheme needs — <c>Flows</c> (every flow, its URLs and scopes), <c>OpenIdConnectUrl</c> —
+    /// and <c>OAuth2MetadataUrl</c> / <c>Deprecated</c> must be resolved statically; each address a flag can set
+    /// (<c>authorizationUrl</c>, <c>tokenUrl</c>, <c>refreshUrl</c>, <c>openIdConnectUrl</c>) is kept as a slot
+    /// with its state, so a flag can replace it before the draft is evaluated.
     /// </summary>
-    private static OpenApiSecurityScheme? ParseObjectInitializer(
-        ObjectView view, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
-        out bool notStatic, out string? invalidUri,
-        out IReadOnlyList<SkippedField> skippedFields, out SyntaxNode? notComputedAt)
+    private static SchemeDraft? ParseObjectInitializer(ObjectView view, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve)
     {
-        notStatic = false;
-        invalidUri = null;
-        skippedFields = [];
-        notComputedAt = null;
         if (view.Version == ObjectViewVersion.Initializer && view.Creation?.Initializer == null)
             return null;
 
         var scheme = new OpenApiSecurityScheme();
-        var issues = new ParseIssues { Resolve = resolve };
+        var issues = new ParseIssues { Resolve = resolve, Compilation = compilation };
+        UrlSlot? openIdConnect = null;
 
         foreach (var member in view.Members)
         {
             var propName = member.Name;
             // A field the walk did not compute (written under a condition, US-5): a descriptive one is left out,
-            // any other keeps the scheme out.
-            if (member.Value.Failure is { } failed)
+            // the address a flag can set is a slot not computed, any other keeps the scheme out.
+            if (member.Value.Failure is { } failed && propName != "OpenIdConnectUrl")
             {
                 if (propName is "BearerFormat" or "Description")
                     issues.SkippedFields.Add(new SkippedField(propName, member.Value.Expression, failed.Place));
@@ -599,7 +664,8 @@ public static class SecuritySchemeExtractor
                     break;
 
                 case "OpenIdConnectUrl":
-                    scheme.OpenIdConnectUrl = ParseUri(member.Value, compilation, issues);
+                    issues.Forget(s => s.Flow == null);
+                    openIdConnect = ParseSlot(member.Value, OpenIdConnectUrlFlag, flow: null, propName, issues);
                     break;
 
                 case "OAuth2MetadataUrl":
@@ -618,25 +684,156 @@ public static class SecuritySchemeExtractor
             }
         }
 
-        if (issues.Unresolved)
+        // The address of OpenID Connect is a slot whether the declaration writes it or not: a flag may give it.
+        if (openIdConnect == null)
+            issues.Slots.Add(new UrlSlot(OpenIdConnectUrlFlag, null, "OpenIdConnectUrl"));
+
+        return new SchemeDraft(scheme, issues.Unresolved, issues.NotComputedAt, issues.Slots, issues.Invalids, issues.SkippedFields);
+    }
+
+    /// <summary>The flag of the CLI that sets the address of an OpenID Connect scheme.</summary>
+    internal const string OpenIdConnectUrlFlag = "--openid-connect-url";
+
+    /// <summary>The flag of the CLI that sets <paramref name="member"/> of every OAuth2 flow that has it.</summary>
+    internal static string? OAuthUrlFlag(string member) => member switch
+    {
+        "AuthorizationUrl" => "--oauth-authorization-url",
+        "TokenUrl"         => "--oauth-token-url",
+        "RefreshUrl"       => "--oauth-refresh-url",
+        _                  => null,
+    };
+
+    /// <summary>The addresses each OAuth2 flow has by OpenAPI that a flag can set, by the member of the flows.</summary>
+    internal static readonly IReadOnlyDictionary<string, string[]> FlowUrlMembers = new Dictionary<string, string[]>(StringComparer.Ordinal)
+    {
+        ["Implicit"]            = ["AuthorizationUrl", "RefreshUrl"],
+        ["Password"]            = ["TokenUrl", "RefreshUrl"],
+        ["ClientCredentials"]   = ["TokenUrl", "RefreshUrl"],
+        ["AuthorizationCode"]   = ["AuthorizationUrl", "TokenUrl", "RefreshUrl"],
+        ["DeviceAuthorization"] = ["TokenUrl", "RefreshUrl"],
+    };
+
+    /// <summary>What an address of a scheme a flag can set holds in the code.</summary>
+    internal enum UrlState
+    {
+        /// <summary>The code does not write it (or writes <c>null</c>).</summary>
+        Absent,
+
+        /// <summary>A literal or constant URI reference.</summary>
+        Computed,
+
+        /// <summary>A value that cannot be resolved statically.</summary>
+        NotComputed,
+
+        /// <summary>A literal or constant that is not a URI reference.</summary>
+        Invalid,
+    }
+
+    /// <summary>
+    /// An address of a scheme a flag of the CLI can set (US-6): the <c>authorizationUrl</c>, <c>tokenUrl</c> or
+    /// <c>refreshUrl</c> of one flow, or the <c>openIdConnectUrl</c>, with what the code holds for it.
+    /// </summary>
+    internal sealed class UrlSlot(string flag, OpenApiOAuthFlow? flow, string member)
+    {
+        /// <summary>The flag that sets it.</summary>
+        public string Flag { get; } = flag;
+
+        /// <summary>The flow it belongs to; <see langword="null"/> for the address of OpenID Connect.</summary>
+        public OpenApiOAuthFlow? Flow { get; } = flow;
+
+        /// <summary>The member: <c>AuthorizationUrl</c>, <c>TokenUrl</c>, <c>RefreshUrl</c>, <c>OpenIdConnectUrl</c>.</summary>
+        public string Member { get; } = member;
+
+        /// <summary>What the code holds.</summary>
+        public UrlState State { get; set; }
+
+        /// <summary>The address when <see cref="UrlState.Computed"/>.</summary>
+        public Uri? Value { get; set; }
+
+        /// <summary>The text when <see cref="UrlState.Invalid"/>.</summary>
+        public string? Text { get; set; }
+
+        /// <summary>Where the walk stopped computing it, when <see cref="UrlState.NotComputed"/> for that reason.</summary>
+        public SyntaxNode? Place { get; set; }
+    }
+
+    /// <summary>
+    /// A scheme as its definition gives it, before it is decided: the members read, whether a value it needs is not
+    /// computed (and where), the addresses a flag can set, the literal addresses that are not URI references in
+    /// the order they are read, and the descriptive fields left out.
+    /// </summary>
+    internal sealed record SchemeDraft(
+        OpenApiSecurityScheme? Scheme, bool Unresolved, SyntaxNode? NotComputedAt,
+        IReadOnlyList<UrlSlot> Slots, IReadOnlyList<object> Invalids, IReadOnlyList<SkippedField> SkippedFields)
+    {
+        /// <summary>A draft whose value is not computed at all: the scheme is omitted.</summary>
+        public static SchemeDraft NotComputed(SyntaxNode? place) => new(null, true, place, [], [], []);
+    }
+
+    /// <summary>What a draft gives once evaluated: a scheme to write, an omitted one, one with an invalid URI, an error, or nothing.</summary>
+    private sealed record DraftOutcome(
+        OpenApiSecurityScheme? Scheme = null, bool NotStatic = false, IReadOnlyList<string>? NotStaticFlags = null, SyntaxNode? NotComputedAt = null,
+        string? InvalidUri = null, OpenApiExtractionException? Fatal = null, IReadOnlyList<SkippedField>? SkippedFields = null)
+    {
+        public static DraftOutcome Nothing { get; } = new();
+    }
+
+    /// <summary>
+    /// Decides a draft, as reading the definition decided it before drafts existed: a value it needs that is not
+    /// computed — an address included — omits it, naming the flag of each address not computed; a scheme without
+    /// a type is nothing; a literal that is not a URI reference omits it; then the errors no OpenAPI document can
+    /// hold (OAuth2 without flows, a flow without the address OpenAPI requires, OpenID Connect without its URL).
+    /// The addresses of the slots are written into the scheme first.
+    /// </summary>
+    private static DraftOutcome Evaluate(SchemeDraft? draft, string schemeName)
+    {
+        if (draft == null)
+            return DraftOutcome.Nothing;
+
+        foreach (var slot in draft.Slots)
         {
-            notStatic = true;
-            notComputedAt = issues.NotComputedAt;
-            return null;
+            var value = slot.State == UrlState.Computed ? slot.Value : null;
+            if (slot.Flow is { } flow)
+            {
+                switch (slot.Member)
+                {
+                    case "AuthorizationUrl": flow.AuthorizationUrl = value; break;
+                    case "TokenUrl":         flow.TokenUrl = value; break;
+                    case "RefreshUrl":       flow.RefreshUrl = value; break;
+                }
+            }
+            else if (draft.Scheme != null)
+                draft.Scheme.OpenIdConnectUrl = value;
         }
+
+        var notComputed = draft.Slots.Where(s => s.State == UrlState.NotComputed).ToList();
+        if (draft.Unresolved || notComputed.Count > 0)
+            return new DraftOutcome(NotStatic: true, NotStaticFlags: [.. notComputed.Select(s => s.Flag).Distinct(StringComparer.Ordinal)],
+                NotComputedAt: draft.NotComputedAt ?? notComputed.Select(s => s.Place).FirstOrDefault(p => p != null));
 
         // A scheme without a Type is not useful — skip it.
-        if (scheme.Type == null)
-            return null;
+        if (draft.Scheme is not { Type: not null } scheme)
+            return DraftOutcome.Nothing;
 
-        skippedFields = issues.SkippedFields;
+        if (draft.Invalids.Select(i => i switch { string text => text, UrlSlot { State: UrlState.Invalid } slot => slot.Text, _ => null })
+                .FirstOrDefault(t => t != null) is { } invalid)
+            return new DraftOutcome(InvalidUri: invalid);
 
-        if (issues.InvalidUri != null)
+        try
         {
-            invalidUri = issues.InvalidUri;
-            return null;
+            RequireAddresses(scheme, schemeName);
+        }
+        catch (OpenApiExtractionException fatal)
+        {
+            return new DraftOutcome(Fatal: fatal);
         }
 
+        return new DraftOutcome(Scheme: scheme, SkippedFields: draft.SkippedFields);
+    }
+
+    /// <summary>The values OpenAPI requires of a fully known scheme: the flows of OAuth2 and their addresses, the URL of OpenID Connect.</summary>
+    private static void RequireAddresses(OpenApiSecurityScheme scheme, string schemeName)
+    {
         if (scheme.Type == SecuritySchemeType.OAuth2
             && scheme.Flows is not { Implicit: not null } and not { Password: not null } and not { ClientCredentials: not null }
                 and not { AuthorizationCode: not null } and not { DeviceAuthorization: not null })
@@ -657,8 +854,6 @@ public static class SecuritySchemeExtractor
                 "requires 'openIdConnectUrl' for an openIdConnect scheme.",
                 "Microsoft.OpenApi.OpenApiSecurityScheme", "OpenIdConnectUrl");
         }
-
-        return scheme;
     }
 
     /// <summary>
@@ -714,8 +909,24 @@ public static class SecuritySchemeExtractor
         /// <summary>The first literal or constant URL that is not a URI reference.</summary>
         public string? InvalidUri { get; set; }
 
+        /// <summary>The compilation the constants are folded through.</summary>
+        public CSharpCompilation? Compilation { get; init; }
+
         /// <summary>Descriptive fields left out because their value cannot be resolved statically.</summary>
         public List<SkippedField> SkippedFields { get; } = [];
+
+        /// <summary>The addresses a flag can set, as the code holds them.</summary>
+        public List<UrlSlot> Slots { get; } = [];
+
+        /// <summary>The literal addresses that are not URI references, in the order they are read: a text, or a slot.</summary>
+        public List<object> Invalids { get; } = [];
+
+        /// <summary>Drops the slots <paramref name="written"/> selects: a later write of the same address replaces them.</summary>
+        public void Forget(Predicate<UrlSlot> written)
+        {
+            Slots.RemoveAll(written);
+            Invalids.RemoveAll(i => i is UrlSlot slot && written(slot));
+        }
 
         /// <summary>Where the walk stopped computing the first value the scheme needs (US-5), if that is why it is unresolved.</summary>
         public SyntaxNode? NotComputedAt { get; private set; }
@@ -820,11 +1031,11 @@ public static class SecuritySchemeExtractor
         {
             switch (member.Name)
             {
-                case "Implicit":            flows.Implicit = ParseFlow(member.Value, compilation, issues); break;
-                case "Password":            flows.Password = ParseFlow(member.Value, compilation, issues); break;
-                case "ClientCredentials":   flows.ClientCredentials = ParseFlow(member.Value, compilation, issues); break;
-                case "AuthorizationCode":   flows.AuthorizationCode = ParseFlow(member.Value, compilation, issues); break;
-                case "DeviceAuthorization": flows.DeviceAuthorization = ParseFlow(member.Value, compilation, issues); break;
+                case "Implicit":            flows.Implicit = ParseFlow(member.Value, member.Name, compilation, issues); break;
+                case "Password":            flows.Password = ParseFlow(member.Value, member.Name, compilation, issues); break;
+                case "ClientCredentials":   flows.ClientCredentials = ParseFlow(member.Value, member.Name, compilation, issues); break;
+                case "AuthorizationCode":   flows.AuthorizationCode = ParseFlow(member.Value, member.Name, compilation, issues); break;
+                case "DeviceAuthorization": flows.DeviceAuthorization = ParseFlow(member.Value, member.Name, compilation, issues); break;
             }
         }
 
@@ -836,7 +1047,7 @@ public static class SecuritySchemeExtractor
     /// the object several statements built; a value that is not a literal (or an in-project constant) marks
     /// <paramref name="issues"/> unresolved.
     /// </summary>
-    private static OpenApiOAuthFlow? ParseFlow(ObjectView view, CSharpCompilation? compilation, ParseIssues issues)
+    private static OpenApiOAuthFlow? ParseFlow(ObjectView view, string flowName, CSharpCompilation? compilation, ParseIssues issues)
     {
         if (!issues.Computed(view, out var resolved))
             return null;
@@ -849,9 +1060,18 @@ public static class SecuritySchemeExtractor
             return null;
         }
 
+        // The addresses OpenAPI gives this flow are slots a flag can set, written or not; any other is read as it is.
         var flow = new OpenApiOAuthFlow();
+        var slotted = FlowUrlMembers.TryGetValue(flowName, out var members) ? members : [];
         foreach (var member in resolved.Members)
         {
+            if (slotted.Contains(member.Name, StringComparer.Ordinal))
+            {
+                issues.Forget(s => s.Flow == flow && s.Member == member.Name);
+                ParseSlot(member.Value, OAuthUrlFlag(member.Name)!, flow, member.Name, issues);
+                continue;
+            }
+
             switch (member.Name)
             {
                 case "AuthorizationUrl":       flow.AuthorizationUrl = ParseUri(member.Value, compilation, issues); break;
@@ -860,6 +1080,12 @@ public static class SecuritySchemeExtractor
                 case "DeviceAuthorizationUrl": flow.DeviceAuthorizationUrl = ParseUri(member.Value, compilation, issues); break;
                 case "Scopes":                 flow.Scopes = ParseScopes(member.Value, compilation, issues); break;
             }
+        }
+
+        foreach (var member in slotted)
+        {
+            if (!issues.Slots.Any(s => s.Flow == flow && s.Member == member))
+                issues.Slots.Add(new UrlSlot(OAuthUrlFlag(member)!, flow, member));
         }
 
         // OpenAPI requires the scopes map; a flow that names none has an empty one.
@@ -890,10 +1116,52 @@ public static class SecuritySchemeExtractor
         if (!Versioning.DocumentMetadata.IsUriReference(text) || !Uri.TryCreate(text, UriKind.RelativeOrAbsolute, out var uri))
         {
             issues.InvalidUri ??= text;
+            issues.Invalids.Add(text);
             return null;
         }
 
         return uri;
+    }
+
+    /// <summary>
+    /// An address a flag can set, read as <see cref="ParseUri"/> reads one but kept as a slot with its state
+    /// instead of deciding the scheme: absent, computed, not computed (and where), or a literal that is not a
+    /// URI reference.
+    /// </summary>
+    private static UrlSlot ParseSlot(ObjectView view, string flag, OpenApiOAuthFlow? flow, string member, ParseIssues issues)
+    {
+        var slot = new UrlSlot(flag, flow, member);
+        issues.Slots.Add(slot);
+        var resolved = view.Version == ObjectViewVersion.Initializer ? ObjectView.Of(issues.Resolve(view.Expression)) : view;
+        if ((resolved.Failure ?? resolved.UnwrittenFailure) is { } failure)
+        {
+            slot.State = UrlState.NotComputed;
+            slot.Place = failure.Place;
+            return slot;
+        }
+
+        var value = resolved.Value;
+        if (IsNoValue(value))
+            return slot; // known: no URL
+
+        if (Creation(value) is not { ArgumentList.Arguments: [var first, ..] }
+            || InvocationMatcher.GetStringValue(issues.Resolve(first.Expression), compilation: issues.Compilation) is not { } text)
+        {
+            slot.State = UrlState.NotComputed;
+            return slot;
+        }
+
+        if (!Versioning.DocumentMetadata.IsUriReference(text) || !Uri.TryCreate(text, UriKind.RelativeOrAbsolute, out var uri))
+        {
+            slot.State = UrlState.Invalid;
+            slot.Text = text;
+            issues.Invalids.Add(slot);
+            return slot;
+        }
+
+        slot.State = UrlState.Computed;
+        slot.Value = uri;
+        return slot;
     }
 
     /// <summary>
