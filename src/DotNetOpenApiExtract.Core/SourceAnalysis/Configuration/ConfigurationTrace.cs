@@ -1,0 +1,435 @@
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+
+namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
+
+/// <summary>What a link of the path of an action is: the kind of the node the warning of ПР-9 names.</summary>
+internal enum LinkKind
+{
+    /// <summary>The statement of an <c>if</c>.</summary>
+    IfBranch,
+
+    /// <summary>The <c>else</c> of an <c>if</c>.</summary>
+    ElseBranch,
+
+    /// <summary>A section of a <c>switch</c> statement.</summary>
+    CaseLabel,
+
+    /// <summary>An arm of a <c>switch</c> expression.</summary>
+    SwitchArm,
+
+    /// <summary>An arm of the conditional operator <c>?:</c>.</summary>
+    ConditionalArm,
+
+    /// <summary>The body of a loop.</summary>
+    LoopBody,
+
+    /// <summary>A <c>catch</c> block.</summary>
+    Catch,
+
+    /// <summary>The right operand of <c>&amp;&amp;</c> or <c>||</c>.</summary>
+    LogicalRight,
+
+    /// <summary>The right operand of <c>??</c> or <c>??=</c>.</summary>
+    CoalesceRight,
+
+    /// <summary>The part of a conditional access <c>?.</c> after the operator.</summary>
+    ConditionalAccess,
+
+    /// <summary>The code after a conditional <c>return</c>, <c>throw</c>, <c>break</c>, <c>continue</c> or <c>goto</c>.</summary>
+    AfterExit,
+
+    /// <summary>An argument of a registration chosen by <c>?:</c>, a <c>switch</c> expression, <c>??</c> or <c>?.</c>.</summary>
+    ArgumentChoice,
+
+    /// <summary>A call: of a method of the project, of a delegate, of <c>UseStartup</c>.</summary>
+    Call,
+
+    /// <summary>A registration: of options, of a delegate, of an options class.</summary>
+    Registration,
+
+    /// <summary>A read of options during the configuration.</summary>
+    Read,
+
+    /// <summary>A removal or a replacement of the registrations of an options type.</summary>
+    Removal,
+}
+
+/// <summary>Why a link is not proved (ПР-1…ПР-9).</summary>
+internal enum LinkReason
+{
+    /// <summary>The link runs only under a condition (ПР-3).</summary>
+    Conditional,
+
+    /// <summary>The link cannot be proved without binding, and an input of binding is missing (ПР-8).</summary>
+    Binding,
+
+    /// <summary>The body the call leads to is not in the compilation (ПР-2).</summary>
+    NotCompiled,
+
+    /// <summary>A virtual or interface call on a receiver of unknown exact type (ПР-4).</summary>
+    UnknownReceiver,
+
+    /// <summary>Several declarations of the project fit a call that does not bind (ПР-8, ПР-4).</summary>
+    AmbiguousDeclarations,
+
+    /// <summary>The delegate of a registration is not one the tool reads (ПР-4).</summary>
+    UnreadableDelegate,
+
+    /// <summary>The startup type has <c>Configure{Environment}Services</c>: the host chooses by the environment (ПР-4).</summary>
+    StartupEnvironmentMethods,
+
+    /// <summary><c>UseStartup(assemblyName)</c>: the type is found at run time (ПР-4).</summary>
+    StartupByName,
+
+    /// <summary>The registration is on a collection that is not the host's (ПР-5).</summary>
+    ForeignCollection,
+
+    /// <summary>The registration is on another name of the options (ПР-5).</summary>
+    ForeignName,
+
+    /// <summary>Whether the registration reaches the options of the document is not known (ПР-5).</summary>
+    UnknownApplicability,
+
+    /// <summary>The registrations of the options type are removed or replaced after it (ПР-5).</summary>
+    Removed,
+
+    /// <summary>A <c>TryAdd…</c> registration: applied only when nothing is registered yet (ПР-5).</summary>
+    TryAdd,
+
+    /// <summary>The options are bound to a configuration section: the value is not static.</summary>
+    SectionBinding,
+
+    /// <summary>A form of a transformer the tool does not read.</summary>
+    UnreadableTransformer,
+
+    /// <summary>The options are read during the configuration: the moment they are observed is unknown (ПР-7).</summary>
+    EarlyRead,
+}
+
+/// <summary>A link of the path of an action, with the reason it is not proved, if it is not.</summary>
+/// <param name="Kind">What the link is.</param>
+/// <param name="Node">Its node: the place of a warning it decides.</param>
+/// <param name="Failure">Why it is not proved; <see langword="null"/> for a proved link.</param>
+/// <param name="Foreign">
+/// The link is proved to lead elsewhere (ПР-5): the action is not the document's and does not affect the
+/// winner. Only with a <see cref="Failure"/>.
+/// </param>
+/// <param name="Input">For <see cref="LinkReason.Binding"/>: the input the error at the link names, if any.</param>
+/// <param name="Subjects">Names the warning gives instead of the names of the affected calls, if any.</param>
+internal sealed record ConfigurationLink(
+    LinkKind Kind,
+    SyntaxNode Node,
+    LinkReason? Failure = null,
+    bool Foreign = false,
+    string? Input = null,
+    IReadOnlyList<string>? Subjects = null)
+{
+    /// <summary>Whether the link is proved.</summary>
+    public bool IsProved => Failure == null;
+}
+
+/// <summary>How an action ended: applied, proved to belong elsewhere, or not applied.</summary>
+internal enum VerdictKind
+{
+    /// <summary>Every link is proved: the action runs at every start in every environment.</summary>
+    Applied,
+
+    /// <summary>A link proves the action belongs elsewhere (ПР-5): it does not take part in the winner.</summary>
+    Foreign,
+
+    /// <summary>A link is not proved: the action may run, and its value is unknown (ПР-6).</summary>
+    NotApplied,
+}
+
+/// <summary>The verdict of an action: its kind and the decisive link (ПР-9).</summary>
+internal sealed record ConfigurationVerdict(VerdictKind Kind, ConfigurationLink? Link)
+{
+    /// <summary>The applied verdict.</summary>
+    public static ConfigurationVerdict Applied { get; } = new(VerdictKind.Applied, null);
+
+    /// <summary>The reason of the decisive link; <see langword="null"/> when applied.</summary>
+    public LinkReason? Reason => Link?.Failure;
+}
+
+/// <summary>What a configuration action is.</summary>
+internal enum ActionKind
+{
+    /// <summary>A configuration call of the list (<c>SwaggerDoc</c>, <c>AddSecurityDefinition</c>, …) or the declaration of a document by <c>AddOpenApi</c>.</summary>
+    Call,
+
+    /// <summary>A write of a field the document reads: a JSON setting, a converter, an <c>ApiExplorerOptions</c> setting.</summary>
+    FieldWrite,
+
+    /// <summary>A transformer of <c>AddOpenApi</c>: the built-in assignment of <c>document.Info</c>, or a form that is not read.</summary>
+    Transformer,
+
+    /// <summary>A registration whose effect is not one of the calls above: an unread delegate, a section binding, a <c>UseStartup</c> that is not walked.</summary>
+    Registration,
+
+    /// <summary>A filter or a transformer registration, for the consumers; it gives no warning of its own.</summary>
+    Filter,
+}
+
+/// <summary>A reference to the options an action configures: which type, which registration, which phase.</summary>
+/// <param name="Kind">The options type.</param>
+/// <param name="Registration">The registration the options come from.</param>
+/// <param name="Phase">The phase of the registration.</param>
+/// <param name="Name">The name the registration keys: the document of <c>AddOpenApi</c>, the options name; <see langword="null"/> for the default.</param>
+/// <param name="AllNames">The registration applies to every name (<c>…All</c>).</param>
+internal sealed record OptionsRef(OptionsKind Kind, SyntaxNode Registration, OptionsPhase Phase, string? Name = null, bool AllNames = false);
+
+/// <summary>
+/// A configuration action as its body sees it: the node, what it is and sets, and the links from the
+/// start of the body that holds it. The links before the body are the links of the calls that lead to it.
+/// </summary>
+/// <param name="Node">The configuration node: the call, the assignment, the registration.</param>
+/// <param name="Name">The name the warning gives for it: the call, or the registration a field write belongs to.</param>
+/// <param name="Kind">What the action is.</param>
+/// <param name="Areas">The areas it sets; empty for an action without an area (<c>UseStartup(assemblyName)</c>).</param>
+/// <param name="Field">The field of an <c>ApiExplorerOptions</c> write, the unit of its warnings.</param>
+/// <param name="Options">The options it configures, if any.</param>
+/// <param name="View">The objects its arguments create, as written at the call.</param>
+/// <param name="Links">The links from the start of its body to it, in path order.</param>
+internal sealed record ConfigurationAction(
+    SyntaxNode Node,
+    string Name,
+    ActionKind Kind,
+    IReadOnlyList<ConfigurationArea> Areas,
+    string? Field,
+    OptionsRef? Options,
+    IReadOnlyList<ObjectView> View,
+    ImmutableList<ConfigurationLink> Links)
+{
+    /// <summary>The phase of the registration the action belongs to.</summary>
+    public OptionsPhase Phase => Options?.Phase ?? OptionsPhase.Configure;
+}
+
+/// <summary>An event of the configuration that affects the actions of an options type wherever they are.</summary>
+/// <param name="Kind">A removal (<see cref="LinkKind.Removal"/>) or a read during the configuration (<see cref="LinkKind.Read"/>).</param>
+/// <param name="Options">The options type it affects; <see langword="null"/> for every type (<c>BuildServiceProvider()</c>).</param>
+/// <param name="Link">The link the affected actions get.</param>
+internal sealed record ConfigurationEvent(LinkKind Kind, OptionsKind? Options, ConfigurationLink Link);
+
+/// <summary>An entry of a traced body, in execution order.</summary>
+internal abstract record TraceEntry;
+
+/// <summary>An action of the body.</summary>
+internal sealed record ActionEntry(ConfigurationAction Action) : TraceEntry;
+
+/// <summary>
+/// A call whose body was read in its place: the links at the call (the conditions of the caller and the
+/// call link itself) and the traced body of the callee.
+/// </summary>
+internal sealed record CallEntry(SyntaxNode Call, ImmutableList<ConfigurationLink> Links, TracedBody Body) : TraceEntry;
+
+/// <summary>An event of the body: a removal or an early read of options.</summary>
+internal sealed record EventEntry(ConfigurationEvent Event) : TraceEntry;
+
+/// <summary>
+/// A body read once for a key (its node, the abstract binding of its parameters, the state it reads) and
+/// replayed at each call with that key: the entries are relative to the body, the paths and identities of
+/// the actions are bound to the place of each call when the trace is expanded.
+/// </summary>
+internal sealed class TracedBody
+{
+    internal TracedBody(SyntaxNode node, IReadOnlyList<TraceEntry> entries)
+    {
+        Node = node;
+        Entries = entries;
+        OptionsKinds = entries.SelectMany(KindsOf).ToHashSet();
+        HasEvents = entries.Any(e => e is EventEntry || e is CallEntry { Body.HasEvents: true });
+    }
+
+    /// <summary>The body node: a method body, an expression body, a compilation unit of top-level statements.</summary>
+    public SyntaxNode Node { get; }
+
+    /// <summary>The entries in execution order.</summary>
+    public IReadOnlyList<TraceEntry> Entries { get; }
+
+    /// <summary>The options types its actions configure, transitively.</summary>
+    public IReadOnlySet<OptionsKind> OptionsKinds { get; }
+
+    /// <summary>Whether a removal or an early read happens in it, transitively.</summary>
+    public bool HasEvents { get; }
+
+    private static IEnumerable<OptionsKind> KindsOf(TraceEntry entry) => entry switch
+    {
+        ActionEntry { Action.Options: { } options } => [options.Kind],
+        CallEntry call => call.Body.OptionsKinds,
+        _ => [],
+    };
+}
+
+/// <summary>An action on its full path from the entry point.</summary>
+/// <param name="Action">The action.</param>
+/// <param name="CallPath">The calls from the entry point to its body, in path order: with the node, its identity.</param>
+/// <param name="Links">Every link of its path from the entry point, in path order.</param>
+/// <param name="Verdict">Its verdict.</param>
+internal sealed record TracedAction(
+    ConfigurationAction Action,
+    IReadOnlyList<SyntaxNode> CallPath,
+    IReadOnlyList<ConfigurationLink> Links,
+    ConfigurationVerdict Verdict);
+
+/// <summary>
+/// The configuration the walk from the entry point reached: the traced bodies in execution order, the
+/// events that affect actions of an options type wherever they stand, and the compiler errors of the
+/// binding class the walk attributed to configuration nodes. Built once per source analysis context and
+/// read by every consumer (Р-2, ИНВ-6).
+/// </summary>
+internal sealed class ConfigurationTrace
+{
+    private readonly Lazy<IReadOnlySet<SyntaxNode>> _coveredNodes;
+
+    internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs)
+    {
+        Root = root;
+        AttributedInputs = attributedInputs;
+        Events = CollectEvents(root).ToList();
+        _coveredNodes = new Lazy<IReadOnlySet<SyntaxNode>>(() => CollectNodes(root, []), LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    /// <summary>The trace of a context the configuration is not read from.</summary>
+    public static ConfigurationTrace Empty { get; } = new(new TracedBody(Microsoft.CodeAnalysis.CSharp.SyntaxFactory.CompilationUnit(), []), []);
+
+    /// <summary>The body of the entry point.</summary>
+    public TracedBody Root { get; }
+
+    /// <summary>
+    /// The events of the configuration in execution order, each once per body (a body replayed at several
+    /// calls holds its events once: their link is the same node).
+    /// </summary>
+    public IReadOnlyList<ConfigurationEvent> Events { get; }
+
+    /// <summary>
+    /// The names of the compiler errors of the binding class the walk attributed to links it could not
+    /// prove: an input of binding, in the order the walk met them.
+    /// </summary>
+    public IReadOnlyList<string> AttributedInputs { get; }
+
+    /// <summary>
+    /// Whether <paramref name="node"/> is a covered configuration node: the trace holds at least one action
+    /// of it, with any verdict.
+    /// </summary>
+    public bool IsCovered(SyntaxNode node) => _coveredNodes.Value.Contains(node);
+
+    /// <summary>
+    /// Every action on its full path from the entry point, in execution order, with its verdict. The
+    /// expansion replays each body at each of its calls; on a call graph that calls a body many times the
+    /// sequence is as long as the number of actions the code runs.
+    /// </summary>
+    public IEnumerable<TracedAction> Actions =>
+        Expand(Root, [], ImmutableList<ConfigurationLink>.Empty, static _ => null);
+
+    /// <summary>
+    /// The actions of <paramref name="body"/> on their full paths. <paramref name="removalAfterBody"/>
+    /// gives, for an options type, the first removal that runs after the body in its callers.
+    /// </summary>
+    private IEnumerable<TracedAction> Expand(
+        TracedBody body,
+        ImmutableList<SyntaxNode> callPath,
+        ImmutableList<ConfigurationLink> prefix,
+        Func<OptionsKind, ConfigurationLink?> removalAfterBody)
+    {
+        for (var i = 0; i < body.Entries.Count; i++)
+        {
+            var index = i;
+            ConfigurationLink? RemovalAfterEntry(OptionsKind kind) => RemovalAfter(body, index, kind) ?? removalAfterBody(kind);
+
+            switch (body.Entries[i])
+            {
+                case ActionEntry { Action: var action }:
+                    var links = prefix.AddRange(action.Links);
+                    var removal = action.Options is { } options ? RemovalAfterEntry(options.Kind) : null;
+                    yield return new TracedAction(action, callPath, links, LinkProof.VerdictOf(links, removal, EarlyReadOf(action)));
+                    break;
+
+                case CallEntry call:
+                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), prefix.AddRange(call.Links), RemovalAfterEntry))
+                        yield return inner;
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The first early read of the options of <paramref name="action"/>, if any (ПР-7).</summary>
+    internal ConfigurationLink? EarlyReadOf(ConfigurationAction action) =>
+        action.Options is { } options
+            ? Events.FirstOrDefault(e => e.Kind == LinkKind.Read && (e.Options == null || e.Options == options.Kind))?.Link
+            : null;
+
+    /// <summary>
+    /// The first removal of <paramref name="kind"/> after entry <paramref name="index"/> of <paramref name="body"/>,
+    /// in this body and the bodies it calls after that entry; removals after the body come from its callers.
+    /// </summary>
+    internal static ConfigurationLink? RemovalAfter(TracedBody body, int index, OptionsKind kind)
+    {
+        for (var j = index + 1; j < body.Entries.Count; j++)
+        {
+            if (FirstRemoval(body.Entries[j], kind) is { } link)
+                return link;
+        }
+        return null;
+    }
+
+    internal static ConfigurationLink? FirstRemoval(TraceEntry entry, OptionsKind kind) => entry switch
+    {
+        EventEntry { Event: { Kind: LinkKind.Removal } removal } when removal.Options == kind => removal.Link,
+        CallEntry { Body: { HasEvents: true } callee } => callee.Entries.Select(e => FirstRemoval(e, kind)).FirstOrDefault(l => l != null),
+        _ => null,
+    };
+
+    private static IEnumerable<ConfigurationEvent> CollectEvents(TracedBody root)
+    {
+        var seen = new HashSet<ConfigurationEvent>();
+        var visited = new HashSet<TracedBody>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<IEnumerator<TraceEntry>>();
+        stack.Push(root.Entries.GetEnumerator());
+        visited.Add(root);
+        while (stack.Count > 0)
+        {
+            var entries = stack.Peek();
+            if (!entries.MoveNext())
+            {
+                stack.Pop();
+                continue;
+            }
+
+            switch (entries.Current)
+            {
+                case EventEntry { Event: var e } when seen.Add(e):
+                    yield return e;
+                    break;
+                case CallEntry { Body: { HasEvents: true } callee } when visited.Add(callee):
+                    stack.Push(callee.Entries.GetEnumerator());
+                    break;
+            }
+        }
+    }
+
+    private static HashSet<SyntaxNode> CollectNodes(TracedBody root, HashSet<TracedBody> visited)
+    {
+        var nodes = new HashSet<SyntaxNode>();
+        var pending = new Stack<TracedBody>();
+        pending.Push(root);
+        visited.Add(root);
+        while (pending.Count > 0)
+        {
+            foreach (var entry in pending.Pop().Entries)
+            {
+                switch (entry)
+                {
+                    case ActionEntry { Action: var action }:
+                        nodes.Add(action.Node);
+                        break;
+                    case CallEntry { Body: var callee } when visited.Add(callee):
+                        pending.Push(callee);
+                        break;
+                }
+            }
+        }
+
+        return nodes;
+    }
+}

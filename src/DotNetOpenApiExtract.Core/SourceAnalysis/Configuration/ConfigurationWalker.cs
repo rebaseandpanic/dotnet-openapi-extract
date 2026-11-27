@@ -1,0 +1,1354 @@
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
+
+/// <summary>
+/// The one walk of the configuration from the entry point (Р-2): it reads the code the entry point runs
+/// in the order it runs it, a called method of the project in the place of its call, the delegate of a
+/// known registration where the registration stands, and records every configuration action it reaches
+/// with the links of its path and the values its receivers carry. Every consumer reads the trace it
+/// builds instead of walking on its own.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The order is the order of execution of the source: the receiver of a call before its arguments, the
+/// arguments before the call, the statements of a body in source order. A called method of the project
+/// is read at each of its calls; a recursive call does not enter a body already on the current path, and
+/// the walk goes on after it (ИНВ-5). A local function, a lambda or a method is read where it is called or
+/// registered, never because it is declared.
+/// </para>
+/// <para>
+/// A branch of <c>if</c>/<c>else</c>, a section of <c>switch</c>, an arm of a <c>switch</c> expression or
+/// of <c>?:</c>, the body of <c>for</c>, <c>foreach</c> and <c>while</c>, a <c>catch</c>, the right operand of
+/// <c>&amp;&amp;</c>, <c>||</c>, <c>??</c> and <c>??=</c>, the part after <c>?.</c>, and the code after a
+/// conditional <c>return</c>, <c>throw</c>, <c>break</c>, <c>continue</c> or <c>goto</c> are conditional
+/// links (ПР-3); a called body inherits the links of its call. The body of <c>do</c> runs at least once and
+/// is not conditional by itself. An argument of a registration chosen by <c>?:</c>, a <c>switch</c>
+/// expression, <c>??</c> or <c>?.</c> (under parentheses and casts) makes the whole registration
+/// conditional, its link being the node of the choice.
+/// </para>
+/// <para>
+/// A body is read once per key — its node, the abstract values of its parameters, whether the
+/// configuration has ended — and the traced body is replayed at every call with that key, the paths and
+/// identities being bound to each call when the trace is expanded. A body whose walk entered a body on
+/// the path above it (a recursive component) is not reused, and a reused body is never replayed under a
+/// call path that holds a body it entered: the replay gives the same actions, identities and links as a
+/// walk without reuse, in time linear in the number of distinct keys.
+/// </para>
+/// </remarks>
+internal sealed class ConfigurationWalker
+{
+    private readonly SourceAnalysisContext _context;
+    private readonly CSharpCompilation _compilation;
+    private readonly Dictionary<SyntaxTree, SemanticModel> _models = [];
+    private readonly Dictionary<SummaryKey, Summary> _summaries = [];
+    private readonly List<SyntaxNode> _stack = [];
+    private readonly List<Frame> _frames = [];
+    private readonly List<string> _attributedInputs = [];
+    private IReadOnlyList<BindingError>? _bindingErrors;
+
+    private Frame _frame = null!;
+    private ImmutableList<ConfigurationLink> _links = ImmutableList<ConfigurationLink>.Empty;
+    private TracedValue _conditionalReceiver = TracedValue.Unknown;
+    private bool _configurationEnded;
+
+    private ConfigurationWalker(SourceAnalysisContext context)
+    {
+        _context = context;
+        _compilation = context.CompilationResult!.Compilation;
+    }
+
+    /// <summary>
+    /// The trace of <paramref name="context"/>: empty when the configuration is not read from it (no
+    /// compilation, no entry point, an ambiguous match of the PDB).
+    /// </summary>
+    public static ConfigurationTrace Walk(SourceAnalysisContext context)
+    {
+        if (!context.IsAvailable || !context.IsConfigurationReadable || context.EntryPointNode is not { } entryPoint)
+            return ConfigurationTrace.Empty;
+
+        var walker = new ConfigurationWalker(context);
+        var root = walker.WalkEntryPoint(entryPoint);
+        return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList());
+    }
+
+    // =========================================================================
+    // Bodies
+    // =========================================================================
+
+    private TracedBody WalkEntryPoint(SyntaxNode entryPoint)
+    {
+        var body = entryPoint switch
+        {
+            MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
+            _ => entryPoint,
+        };
+        var frame = new Frame(body ?? entryPoint, 0);
+        _stack.Add(frame.Body);
+        _frames.Add(frame);
+        _frame = frame;
+        if (entryPoint is MethodDeclarationSyntax main)
+            BindParameters(main.ParameterList.Parameters, static _ => TracedValue.Unknown);
+        WalkBodyNode(frame.Body);
+        _stack.RemoveAt(_stack.Count - 1);
+        _frames.RemoveAt(_frames.Count - 1);
+        return new TracedBody(frame.Body, frame.Entries);
+    }
+
+    /// <summary>Walks a body node: a block, an arrow clause, or the global statements of a compilation unit.</summary>
+    private void WalkBodyNode(SyntaxNode body)
+    {
+        switch (body)
+        {
+            case BlockSyntax block:
+                WalkStatements(block.Statements);
+                break;
+            case ArrowExpressionClauseSyntax arrow:
+                Return(Eval(arrow.Expression));
+                break;
+            case CompilationUnitSyntax unit:
+                WalkStatements(unit.Members.OfType<GlobalStatementSyntax>().Select(g => g.Statement));
+                break;
+            case ExpressionSyntax expression:
+                Return(Eval(expression));
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Reads <paramref name="body"/> as called at <paramref name="call"/> with <paramref name="arguments"/>
+    /// bound to its parameters, adds the call to the current body and returns the value it returns. A body
+    /// on the current path is not entered (recursion), and the call gives nothing.
+    /// </summary>
+    private TracedValue EnterBody(
+        SyntaxNode call,
+        ConfigurationLink callLink,
+        SyntaxNode body,
+        SeparatedSyntaxList<ParameterSyntax> parameters,
+        Func<ParameterSyntax, TracedValue> arguments)
+    {
+        var onPath = _stack.IndexOf(body);
+        if (onPath >= 0)
+        {
+            _frame.LowestGuard = Math.Min(_frame.LowestGuard, onPath);
+            return TracedValue.Unknown;
+        }
+
+        var bound = parameters.Select(arguments).ToImmutableArray();
+        var key = new SummaryKey(body, bound, _configurationEnded);
+        if (!_summaries.TryGetValue(key, out var summary) || summary.Entered.Any(_stack.Contains))
+            summary = Summarize(key, parameters);
+
+        foreach (var entered in summary.Entered)
+            _frame.Entered.Add(entered);
+        _frame.Entries.Add(new CallEntry(call, _links.Add(callLink), summary.Body));
+        if (summary.EndsConfiguration)
+            _configurationEnded = true;
+        return summary.Return;
+    }
+
+    private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters)
+    {
+        var caller = _frame;
+        var callerLinks = _links;
+        var callerReceiver = _conditionalReceiver;
+        var callerEnded = _configurationEnded;
+
+        var frame = new Frame(key.Body, _stack.Count);
+        _stack.Add(key.Body);
+        _frames.Add(frame);
+        _frame = frame;
+        _links = ImmutableList<ConfigurationLink>.Empty;
+        _conditionalReceiver = TracedValue.Unknown;
+        try
+        {
+            for (var i = 0; i < parameters.Count; i++)
+                Bind(parameters[i], key.Arguments[i]);
+            WalkBodyNode(key.Body);
+        }
+        finally
+        {
+            _stack.RemoveAt(_stack.Count - 1);
+            _frames.RemoveAt(_frames.Count - 1);
+            _frame = caller;
+            _links = callerLinks;
+            _conditionalReceiver = callerReceiver;
+        }
+
+        frame.Entered.Add(key.Body);
+        var ended = _configurationEnded && !callerEnded;
+        _configurationEnded = callerEnded;
+        caller.LowestGuard = Math.Min(caller.LowestGuard, frame.LowestGuard);
+
+        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.ReturnValue(), frame.Entered.ToImmutableHashSet(), ended);
+        // A body that entered a body on the path above it reads differently on another path; a local
+        // function reads the locals of its caller, which its key does not hold.
+        if (frame.LowestGuard > frame.Index && key.Body.Parent is not LocalFunctionStatementSyntax)
+            _summaries[key] = summary;
+        return summary;
+    }
+
+    private void BindParameters(SeparatedSyntaxList<ParameterSyntax> parameters, Func<ParameterSyntax, TracedValue> values)
+    {
+        foreach (var parameter in parameters)
+            Bind(parameter, values(parameter));
+    }
+
+    private void Bind(ParameterSyntax parameter, TracedValue value)
+    {
+        var symbol = Model(parameter.SyntaxTree)?.GetDeclaredSymbol(parameter);
+        _frame.Env[KeyOf(symbol, parameter.Identifier.Text)] = Typed(value, symbol?.Type, parameter);
+    }
+
+    private void Return(TracedValue value) => _frame.Returns.Add(value);
+
+    // =========================================================================
+    // Statements
+    // =========================================================================
+
+    /// <summary>An exit from a statement that leaves the code after it: <c>return</c>, <c>throw</c>, <c>break</c>, <c>continue</c>, <c>goto</c>.</summary>
+    private sealed record Exit(SyntaxKind Kind, StatementSyntax Node, bool Conditional, string? Label);
+
+    /// <summary>
+    /// Walks <paramref name="statements"/> in order. After a statement that may exit under a condition,
+    /// the rest of the list is conditional (its link is the exit); after an exit taken always, the rest is
+    /// not reached. A <c>goto</c> ends its link at its label. Returns the exits that leave the list.
+    /// </summary>
+    private List<Exit> WalkStatements(IEnumerable<StatementSyntax> statements)
+    {
+        var exits = new List<Exit>();
+        var saved = _links;
+        var gotoLinks = new Dictionary<string, ConfigurationLink>(StringComparer.Ordinal);
+        foreach (var statement in statements)
+        {
+            if (statement is LabeledStatementSyntax labeled && gotoLinks.Remove(labeled.Identifier.Text, out var gotoLink))
+                _links = _links.Remove(gotoLink);
+
+            var leaving = WalkStatement(statement);
+            var reachable = true;
+            foreach (var exit in leaving)
+            {
+                exits.Add(exit);
+                if (!exit.Conditional)
+                {
+                    reachable = exit.Kind == SyntaxKind.GotoStatement;
+                    continue;
+                }
+
+                var link = LinkProof.Conditional(LinkKind.AfterExit, exit.Node);
+                _links = _links.Add(link);
+                if (exit.Kind == SyntaxKind.GotoStatement && exit.Label != null)
+                    gotoLinks.TryAdd(exit.Label, link);
+            }
+
+            if (!reachable)
+                break;
+        }
+
+        _links = saved;
+        return exits;
+    }
+
+    private List<Exit> WalkStatement(StatementSyntax statement)
+    {
+        switch (statement)
+        {
+            case BlockSyntax block:
+                return WalkStatements(block.Statements);
+
+            case LocalFunctionStatementSyntax:
+                // A local function runs where it is called.
+                return [];
+
+            case LocalDeclarationStatementSyntax declaration:
+                Declare(declaration.Declaration);
+                return [];
+
+            case ExpressionStatementSyntax expression:
+                Eval(expression.Expression);
+                return [];
+
+            case ReturnStatementSyntax ret:
+                Return(ret.Expression is { } value ? Eval(value) : TracedValue.Unknown);
+                return [new Exit(SyntaxKind.ReturnStatement, ret, Conditional: false, null)];
+
+            case ThrowStatementSyntax thrown:
+                if (thrown.Expression != null)
+                    Eval(thrown.Expression);
+                return [new Exit(SyntaxKind.ThrowStatement, thrown, Conditional: false, null)];
+
+            case BreakStatementSyntax brk:
+                return [new Exit(SyntaxKind.BreakStatement, brk, Conditional: false, null)];
+
+            case ContinueStatementSyntax cont:
+                return [new Exit(SyntaxKind.ContinueStatement, cont, Conditional: false, null)];
+
+            case GotoStatementSyntax jump:
+                return [new Exit(
+                    jump.IsKind(SyntaxKind.GotoStatement) ? SyntaxKind.GotoStatement : SyntaxKind.GotoCaseStatement,
+                    jump, Conditional: false, (jump.Expression as IdentifierNameSyntax)?.Identifier.Text)];
+
+            case LabeledStatementSyntax labeled:
+                return WalkStatement(labeled.Statement);
+
+            case IfStatementSyntax ifStatement:
+            {
+                Eval(ifStatement.Condition);
+                var exits = Conditionally(LinkKind.IfBranch, ifStatement.Statement, () => WalkStatement(ifStatement.Statement));
+                if (ifStatement.Else is { } elseClause)
+                    exits.AddRange(Conditionally(LinkKind.ElseBranch, elseClause, () => WalkStatement(elseClause.Statement)));
+                return AsConditional(exits);
+            }
+
+            case SwitchStatementSyntax switchStatement:
+            {
+                Eval(switchStatement.Expression);
+                var exits = new List<Exit>();
+                foreach (var section in switchStatement.Sections)
+                    exits.AddRange(Conditionally(LinkKind.CaseLabel, section, () => WalkStatements(section.Statements)));
+                // break and goto case end at the switch; the rest leave it under the condition of its section.
+                return AsConditional(exits.Where(e => e.Kind is not (SyntaxKind.BreakStatement or SyntaxKind.GotoCaseStatement)));
+            }
+
+            case WhileStatementSyntax loop:
+                Eval(loop.Condition);
+                return Loop(loop.Statement, () => WalkStatement(loop.Statement));
+
+            case ForStatementSyntax loop:
+                if (loop.Declaration != null)
+                    Declare(loop.Declaration);
+                foreach (var initializer in loop.Initializers)
+                    Eval(initializer);
+                if (loop.Condition != null)
+                    Eval(loop.Condition);
+                return Loop(loop.Statement, () =>
+                {
+                    var inner = WalkStatement(loop.Statement);
+                    foreach (var incrementor in loop.Incrementors)
+                        Eval(incrementor);
+                    return inner;
+                });
+
+            case CommonForEachStatementSyntax loop:
+                Eval(loop.Expression);
+                return Loop(loop.Statement, () => WalkStatement(loop.Statement));
+
+            case DoStatementSyntax loop:
+            {
+                // The body runs at least once; a break or continue ends at the loop.
+                var exits = WalkStatement(loop.Statement);
+                Eval(loop.Condition);
+                return exits.Where(e => e.Kind is not (SyntaxKind.BreakStatement or SyntaxKind.ContinueStatement)).ToList();
+            }
+
+            case TryStatementSyntax tryStatement:
+            {
+                var exits = WalkStatements(tryStatement.Block.Statements);
+                foreach (var catchClause in tryStatement.Catches)
+                {
+                    exits.AddRange(AsConditional(Conditionally(LinkKind.Catch, catchClause, () =>
+                    {
+                        if (catchClause.Filter != null)
+                            Eval(catchClause.Filter.FilterExpression);
+                        return WalkStatements(catchClause.Block.Statements);
+                    })));
+                }
+
+                if (tryStatement.Finally != null)
+                    exits.AddRange(WalkStatements(tryStatement.Finally.Block.Statements));
+                return exits;
+            }
+
+            case UsingStatementSyntax usingStatement:
+                if (usingStatement.Declaration != null)
+                    Declare(usingStatement.Declaration);
+                if (usingStatement.Expression != null)
+                    Eval(usingStatement.Expression);
+                return WalkStatement(usingStatement.Statement);
+
+            case LockStatementSyntax lockStatement:
+                Eval(lockStatement.Expression);
+                return WalkStatement(lockStatement.Statement);
+
+            case CheckedStatementSyntax checkedStatement:
+                return WalkStatements(checkedStatement.Block.Statements);
+
+            case UnsafeStatementSyntax unsafeStatement:
+                return WalkStatements(unsafeStatement.Block.Statements);
+
+            case FixedStatementSyntax fixedStatement:
+                Declare(fixedStatement.Declaration);
+                return WalkStatement(fixedStatement.Statement);
+
+            case YieldStatementSyntax yield:
+                if (yield.Expression != null)
+                    Eval(yield.Expression);
+                return [];
+
+            default:
+                foreach (var expression in statement.ChildNodes().OfType<ExpressionSyntax>())
+                    Eval(expression);
+                return [];
+        }
+    }
+
+    /// <summary>The body of a loop: conditional; a break or continue ends at the loop.</summary>
+    private List<Exit> Loop(StatementSyntax body, Func<List<Exit>> walk) =>
+        AsConditional(Conditionally(LinkKind.LoopBody, body, walk)
+            .Where(e => e.Kind is not (SyntaxKind.BreakStatement or SyntaxKind.ContinueStatement)));
+
+    private static List<Exit> AsConditional(IEnumerable<Exit> exits) =>
+        exits.Select(e => e with { Conditional = true }).ToList();
+
+    private void Declare(VariableDeclarationSyntax declaration)
+    {
+        foreach (var variable in declaration.Variables)
+        {
+            var value = variable.Initializer is { } initializer ? Eval(initializer.Value) : TracedValue.Unknown;
+            var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
+            _frame.Env[KeyOf(symbol, variable.Identifier.Text)] = Typed(value, symbol?.Type, variable);
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="walk"/> under a conditional link of <paramref name="kind"/> at
+    /// <paramref name="node"/>. A local the conditional code assigns is unknown after it: the assignment
+    /// may not have run.
+    /// </summary>
+    private T Conditionally<T>(LinkKind kind, SyntaxNode node, Func<T> walk)
+    {
+        var savedLinks = _links;
+        var before = new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
+        _links = _links.Add(LinkProof.Conditional(kind, node));
+        try
+        {
+            return walk();
+        }
+        finally
+        {
+            _links = savedLinks;
+            foreach (var (key, value) in _frame.Env.ToList())
+            {
+                if (!before.TryGetValue(key, out var previous) || !Equals(previous, value))
+                    _frame.Env[key] = TracedValue.Unknown;
+            }
+        }
+    }
+
+    private void Conditionally(LinkKind kind, SyntaxNode node, Action walk) =>
+        Conditionally(kind, node, () =>
+        {
+            walk();
+            return 0;
+        });
+
+    // =========================================================================
+    // Expressions
+    // =========================================================================
+
+    private TracedValue Eval(ExpressionSyntax expression)
+    {
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax paren:
+                return Eval(paren.Expression);
+
+            case CastExpressionSyntax cast:
+                return Eval(cast.Expression);
+
+            case PostfixUnaryExpressionSyntax bang when bang.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                return Eval(bang.Operand);
+
+            case AnonymousFunctionExpressionSyntax:
+                // A lambda runs where it is called or registered.
+                return TracedValue.Unknown;
+
+            case IdentifierNameSyntax identifier:
+                return Lookup(identifier);
+
+            case InvocationExpressionSyntax invocation:
+                return EvalInvocation(invocation);
+
+            case MemberAccessExpressionSyntax member:
+                return EvalMemberAccess(member, Eval(member.Expression));
+
+            case MemberBindingExpressionSyntax binding:
+                return EvalMember(binding, binding.Name.Identifier.Text, _conditionalReceiver);
+
+            case ConditionalAccessExpressionSyntax access:
+            {
+                var receiver = Eval(access.Expression);
+                var savedReceiver = _conditionalReceiver;
+                Conditionally(LinkKind.ConditionalAccess, access.WhenNotNull, () =>
+                {
+                    _conditionalReceiver = receiver;
+                    Eval(access.WhenNotNull);
+                });
+                _conditionalReceiver = savedReceiver;
+                return TracedValue.Unknown;
+            }
+
+            case ConditionalExpressionSyntax ternary:
+            {
+                Eval(ternary.Condition);
+                var whenTrue = Conditionally(LinkKind.ConditionalArm, ternary.WhenTrue, () => Eval(ternary.WhenTrue));
+                var whenFalse = Conditionally(LinkKind.ConditionalArm, ternary.WhenFalse, () => Eval(ternary.WhenFalse));
+                return Equals(whenTrue, whenFalse) ? whenTrue : TracedValue.Unknown;
+            }
+
+            case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.LogicalAndExpression) || binary.IsKind(SyntaxKind.LogicalOrExpression):
+                Eval(binary.Left);
+                Conditionally(LinkKind.LogicalRight, binary.Right, () => Eval(binary.Right));
+                return TracedValue.Unknown;
+
+            case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.CoalesceExpression):
+                Eval(binary.Left);
+                Conditionally(LinkKind.CoalesceRight, binary.Right, () => Eval(binary.Right));
+                return TracedValue.Unknown;
+
+            case SwitchExpressionSyntax switchExpression:
+            {
+                Eval(switchExpression.GoverningExpression);
+                foreach (var arm in switchExpression.Arms)
+                {
+                    Conditionally(LinkKind.SwitchArm, arm, () =>
+                    {
+                        if (arm.WhenClause != null)
+                            Eval(arm.WhenClause.Condition);
+                        Eval(arm.Expression);
+                    });
+                }
+                return TracedValue.Unknown;
+            }
+
+            case AssignmentExpressionSyntax assignment:
+                return EvalAssignment(assignment);
+
+            case BaseObjectCreationExpressionSyntax creation:
+                return EvalCreation(creation);
+
+            case ThisExpressionSyntax:
+                return TracedValue.Unknown;
+
+            default:
+                foreach (var child in expression.ChildNodes())
+                {
+                    switch (child)
+                    {
+                        case ExpressionSyntax inner:
+                            Eval(inner);
+                            break;
+                        case ArgumentListSyntax or BracketedArgumentListSyntax or ArgumentSyntax:
+                            foreach (var nested in child.DescendantNodes(n => n is not ExpressionSyntax).OfType<ExpressionSyntax>())
+                                Eval(nested);
+                            break;
+                    }
+                }
+                return TracedValue.Unknown;
+        }
+    }
+
+    private TracedValue EvalAssignment(AssignmentExpressionSyntax assignment)
+    {
+        if (assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression))
+        {
+            Conditionally(LinkKind.CoalesceRight, assignment.Right, () => Eval(assignment.Right));
+            if (LocalKey(assignment.Left) is { } coalesced)
+                _frame.Env[coalesced] = TracedValue.Unknown;
+            return TracedValue.Unknown;
+        }
+
+        var value = Eval(assignment.Right);
+        if (LocalKey(assignment.Left) is { } key)
+        {
+            _frame.Env[key] = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) ? value : TracedValue.Unknown;
+            return value;
+        }
+
+        if (assignment.Left is MemberAccessExpressionSyntax)
+            RecordFieldWrite(assignment, assignment.Left);
+        else if (assignment.Left is not IdentifierNameSyntax)
+            Eval(assignment.Left);
+        return value;
+    }
+
+    private TracedValue EvalCreation(BaseObjectCreationExpressionSyntax creation)
+    {
+        if (creation.ArgumentList != null)
+        {
+            foreach (var argument in creation.ArgumentList.Arguments)
+                Eval(argument.Expression);
+        }
+
+        if (creation.Initializer != null)
+        {
+            foreach (var expression in creation.Initializer.Expressions)
+                Eval(expression is AssignmentExpressionSyntax member ? member.Right : expression);
+        }
+
+        var type = Model(creation.SyntaxTree)?.GetTypeInfo(creation).Type as INamedTypeSymbol;
+        var name = type is { TypeKind: not TypeKind.Error }
+            ? type.Name
+            : creation is ObjectCreationExpressionSyntax explicitCreation ? TypeSyntaxHelper.GetUnqualifiedTypeName(explicitCreation.Type) : string.Empty;
+        if (name is "ServiceCollection")
+            return new ReceiverValue(ReceiverKind.Services, new Origin(OriginKind.Foreign, creation), Provenance.Through(creation, null));
+        if (type is { TypeKind: TypeKind.Class } && ConfigurationSurface.IsDeclaredInSource(type))
+            return new ObjectValue(type, type.Name, creation);
+        return TracedValue.Unknown;
+    }
+
+    private TracedValue Lookup(IdentifierNameSyntax identifier)
+    {
+        var symbol = Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier).Symbol;
+        if (_frame.Env.TryGetValue(KeyOf(symbol, identifier.Identifier.Text), out var value))
+            return value;
+
+        // A Program.cs given without the declaration of its builder still names the host's.
+        if (symbol == null && identifier.Identifier.Text == ConfigurationSurface.ConventionalBuilderName)
+            return new ReceiverValue(ReceiverKind.ApplicationBuilder, Origin.Host, Provenance.Through(identifier, null));
+
+        // A local function reads the locals of the body it is declared in.
+        if (symbol is ILocalSymbol or IParameterSymbol)
+        {
+            for (var i = _frames.Count - 2; i >= 0; i--)
+            {
+                if (_frames[i].Env.TryGetValue(symbol, out var captured))
+                    return captured;
+            }
+        }
+
+        return Typed(TracedValue.Unknown, TypeOf(symbol), identifier);
+    }
+
+    private TracedValue EvalMemberAccess(MemberAccessExpressionSyntax member, TracedValue receiver) =>
+        EvalMember(member, member.Name.Identifier.Text, receiver);
+
+    /// <summary>The value of the member <paramref name="name"/> of <paramref name="receiver"/> at <paramref name="node"/>.</summary>
+    private TracedValue EvalMember(ExpressionSyntax node, string name, TracedValue receiver)
+    {
+        switch (receiver)
+        {
+            case ReceiverValue { Kind: ReceiverKind.ApplicationBuilder } builder
+                when ConfigurationSurface.ApplicationBuilderMembers.TryGetValue(name, out var kind):
+                return new ReceiverValue(kind, builder.Origin, Provenance.Through(node, builder.From));
+
+            case OptionsValue options when ConfigurationSurface.JsonSerializerMembers.Contains(name)
+                                           && options.Ref.Kind is OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext:
+                return new NestedOptionsValue(options.Ref, name, Provenance.Through(node, options.From));
+        }
+
+        if (OnMemberRead(node, name, receiver) is { } read)
+            return read;
+
+        var symbol = Model(node.SyntaxTree)?.GetSymbolInfo(node).Symbol;
+        return Typed(TracedValue.Unknown, TypeOf(symbol), node);
+    }
+
+    // =========================================================================
+    // Invocations
+    // =========================================================================
+
+    private TracedValue EvalInvocation(InvocationExpressionSyntax invocation)
+    {
+        var receiver = invocation.Expression switch
+        {
+            MemberAccessExpressionSyntax member => Eval(member.Expression),
+            MemberBindingExpressionSyntax => _conditionalReceiver,
+            _ => TracedValue.Unknown,
+        };
+
+        var symbol = MethodOf(invocation);
+        var (tracedKind, tracedOptions) = Traced(receiver);
+        if (ConfigurationSurface.Recognize(invocation, symbol, tracedKind, tracedOptions) is { } surface)
+            return EvalSurfaceCall(invocation, surface, receiver, symbol);
+
+        if (TryProjectCall(invocation, symbol, receiver, out var returned))
+            return returned;
+
+        return EvalOtherCall(invocation, symbol, receiver);
+    }
+
+    /// <summary>A call that is neither of the surface nor of the project: a method of another assembly, or one that does not bind.</summary>
+    private TracedValue EvalOtherCall(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver)
+    {
+        var name = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
+
+        // A configuration call that does not bind on a receiver the walk did not trace is not recognized
+        // by its name (ПР-8) — unless a compiler error of the binding class stands on it or its receiver
+        // chain: then it is the configuration node that failed to bind, not applied for that reason.
+        if (symbol == null && name != null && ConfigurationSurface.IsSurfaceName(name)
+            && ConfigurationSurface.ListedCalls.Contains(name)
+            && BindingInputAt(invocation, receiver) is { Attributed: true } binding)
+        {
+            var link = new ConfigurationLink(LinkKind.Call, invocation, LinkReason.Binding, Input: binding.Input);
+            UnboundListedCall(invocation, name, link);
+            return TracedValue.Unknown;
+        }
+
+        foreach (var argument in invocation.ArgumentList.Arguments)
+            Eval(argument.Expression);
+
+        if (name == ConfigurationSurface.BuildMethodName
+            && receiver is ReceiverValue { Kind: ReceiverKind.ApplicationBuilder or ReceiverKind.HostBuilder or ReceiverKind.WebHostBuilder })
+            _configurationEnded = true;
+
+        if (BuilderFactory(invocation, symbol) is { } factory)
+            return new ReceiverValue(factory, Origin.Host, Provenance.Through(invocation, null));
+
+        // A method of another assembly on a collection returns the same collection by convention.
+        if (receiver is ReceiverValue { Kind: ReceiverKind.Services } services
+            && symbol?.ReturnType is { } returnType && ConfigurationSurface.KindOfType(returnType) == ReceiverKind.Services)
+            return services with { From = Provenance.Through(invocation, services.From) };
+
+        return Typed(TracedValue.Unknown, symbol?.ReturnType, invocation);
+    }
+
+    /// <summary>
+    /// A listed configuration call that failed to bind: an action not applied for the binding reason, with
+    /// the delegates of a registration read under the same link so their calls are named.
+    /// </summary>
+    private void UnboundListedCall(InvocationExpressionSyntax invocation, string name, ConfigurationLink link)
+    {
+        var saved = _links;
+        _links = _links.Add(link);
+        try
+        {
+            var implied = ConfigurationSurface.Find(ReceiverKind.Services, name)?.ImpliedOptions
+                          ?? ConfigurationSurface.Find(ReceiverKind.MvcBuilder, name)?.ImpliedOptions
+                          ?? ConfigurationSurface.Find(ReceiverKind.ApiVersioningBuilder, name)?.ImpliedOptions;
+            var areas = ConfigurationSurface.AreaOfName(name) is { } area ? [area] : implied is { } kind ? ConfigurationSurface.AreasOf(kind) : [];
+            var options = implied is { } impliedKind ? new OptionsRef(impliedKind, invocation, OptionsPhase.Configure) : null;
+            if (ConfigurationSurface.AreaOfName(name) != null || options == null)
+                Record(invocation, name, ActionKind.Call, areas, field: null, options, invocation.ArgumentList.Arguments.Select(a => ObjectView.Of(a.Expression)).ToList());
+
+            foreach (var argument in invocation.ArgumentList.Arguments)
+            {
+                if (options != null && ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax lambda)
+                    WalkDelegateBody(lambda, new OptionsValue(options, Provenance.Through(invocation, null)));
+                else
+                    Eval(argument.Expression);
+            }
+        }
+        finally
+        {
+            _links = saved;
+        }
+    }
+
+    /// <summary>The kind of host builder a static factory call creates (<c>WebApplication.CreateBuilder(args)</c>), or <see langword="null"/>.</summary>
+    private static ReceiverKind? BuilderFactory(InvocationExpressionSyntax invocation, IMethodSymbol? symbol)
+    {
+        string? name = symbol is { IsStatic: true, ContainingType: { } type }
+            ? $"{type.Name}.{symbol.Name}"
+            : invocation.Expression is MemberAccessExpressionSyntax member
+                ? $"{LastName(member.Expression)}.{member.Name.Identifier.Text}"
+                : null;
+        return name != null && ConfigurationSurface.BuilderFactories.TryGetValue(name, out var kind) ? kind : null;
+    }
+
+    private static string? LastName(ExpressionSyntax expression) => expression switch
+    {
+        IdentifierNameSyntax id => id.Identifier.Text,
+        MemberAccessExpressionSyntax member => member.Name.Identifier.Text,
+        _ => null,
+    };
+
+    // =========================================================================
+    // The surface
+    // =========================================================================
+
+    private TracedValue EvalSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        var saved = _links;
+        try
+        {
+            // An argument chosen by a condition makes the whole registration conditional: its link is the choice.
+            foreach (var argument in invocation.ArgumentList.Arguments)
+            {
+                if (IsChoice(ObjectView.Strip(argument.Expression)) is { } choice)
+                    _links = _links.Add(LinkProof.Conditional(LinkKind.ArgumentChoice, choice));
+            }
+
+            _links = _links.Add(RegistrationLink(invocation, surface, receiver));
+            return EvalSurfaceKind(invocation, surface, receiver, symbol);
+        }
+        finally
+        {
+            _links = saved;
+        }
+    }
+
+    private TracedValue EvalSurfaceKind(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        var provenance = Provenance.Through(invocation, receiver.Provenance);
+        switch (surface.Kind)
+        {
+            case SurfaceKind.ConfigurationCall:
+            {
+                var options = (receiver as OptionsValue)?.Ref;
+                EvalArguments(invocation, delegates: false);
+                Record(invocation, surface.Name, ActionKind.Call, [surface.Entry.Area!.Value], field: null, options,
+                    invocation.ArgumentList.Arguments.Select(a => ObjectView.Of(a.Expression)).ToList());
+                break;
+            }
+
+            case SurfaceKind.Registration:
+                EvalRegistration(invocation, surface, receiver, symbol, provenance);
+                break;
+
+            case SurfaceKind.HostRegistration:
+                EvalHostRegistration(invocation, surface, receiver, symbol);
+                break;
+
+            case SurfaceKind.FilterOrTransformer:
+                EvalArguments(invocation, delegates: false);
+                Record(invocation, surface.Name, ActionKind.Filter, [], field: null, (receiver as OptionsValue)?.Ref, []);
+                break;
+
+            default:
+                if (!OnSurfaceCall(invocation, surface, receiver, symbol))
+                    EvalArguments(invocation, delegates: false);
+                break;
+        }
+
+        return surface.Entry.Result is { } result && receiver is ReceiverValue owner
+            ? new ReceiverValue(result, owner.Origin, provenance, surface.Kind == SurfaceKind.Builder ? surface.Options : owner.Options)
+            : surface.Entry.Result == ReceiverKind.ServiceProvider ? new ServiceProviderValue(provenance) : TracedValue.Unknown;
+    }
+
+    /// <summary>
+    /// A known registration: the action of the declaration it is (<c>AddOpenApi</c>), then each delegate it
+    /// receives read where it stands, its options parameter being the registered options (Р-3, Р-4).
+    /// </summary>
+    private void EvalRegistration(
+        InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol, Provenance provenance)
+    {
+        if (surface.Deferred || surface.Options is not { } kind)
+        {
+            // A deferred node gives no action: its body is not read (US-8 reports it).
+            EvalArguments(invocation, delegates: false);
+            return;
+        }
+
+        var name = NameArgument(invocation);
+        var options = new OptionsRef(kind, invocation, surface.Entry.Phase, name, surface.Entry.AllNames);
+        if (surface.Entry.Area is { } area)
+            Record(invocation, surface.Name, ActionKind.Call, [area], field: null, options,
+                invocation.ArgumentList.Arguments.Select(a => ObjectView.Of(a.Expression)).ToList());
+
+        var optionsValue = new OptionsValue(options, provenance);
+        foreach (var (argument, index) in invocation.ArgumentList.Arguments.Select((a, i) => (a, i)))
+        {
+            var parameter = ParameterOf(symbol, argument, index);
+            if (IsDelegateArgument(argument.Expression, parameter))
+                ReadDelegate(invocation, surface.Name, argument.Expression, optionsValue);
+            else
+                Eval(argument.Expression);
+        }
+    }
+
+    /// <summary>A registration of the host builder: its delegate reads the web host builder or the host collection.</summary>
+    private void EvalHostRegistration(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        var origin = (receiver as ReceiverValue)?.Origin ?? new Origin(OriginKind.Unknown, invocation);
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            if (ObjectView.Strip(argument.Expression) is not AnonymousFunctionExpressionSyntax lambda)
+            {
+                Eval(argument.Expression);
+                continue;
+            }
+
+            var parameters = ParametersOf(lambda);
+            var provenance = Provenance.Through(invocation, receiver.Provenance);
+            WalkLambda(lambda, parameter =>
+            {
+                var type = (Model(parameter.SyntaxTree)?.GetDeclaredSymbol(parameter) as IParameterSymbol)?.Type;
+                var kind = type != null ? ConfigurationSurface.KindOfType(type) : null;
+                var isLast = parameter == parameters[^1];
+                return surface.Name == "ConfigureServices"
+                    ? kind == ReceiverKind.Services || (kind == null && isLast)
+                        ? new ReceiverValue(ReceiverKind.Services, origin, provenance)
+                        : TracedValue.Unknown
+                    : kind == ReceiverKind.WebHostBuilder || (kind == null && isLast)
+                        ? new ReceiverValue(ReceiverKind.WebHostBuilder, origin, provenance)
+                        : TracedValue.Unknown;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Reads a delegate a registration receives: a lambda or an anonymous method where it stands; an
+    /// argument chosen by a condition, each candidate under the link of the choice. A delegate of another
+    /// form is read by the call targets.
+    /// </summary>
+    private void ReadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, OptionsValue options)
+    {
+        var value = ObjectView.Strip(argument);
+        if (IsChoice(value) != null)
+        {
+            foreach (var candidate in Candidates(value))
+                ReadDelegate(registration, name, candidate, options);
+            return;
+        }
+
+        if (value is AnonymousFunctionExpressionSyntax lambda)
+        {
+            WalkDelegateBody(lambda, options);
+            return;
+        }
+
+        ReadOtherDelegate(registration, name, value, options);
+    }
+
+    /// <summary>Walks the body of <paramref name="lambda"/> with its first parameter bound to <paramref name="options"/>.</summary>
+    private void WalkDelegateBody(AnonymousFunctionExpressionSyntax lambda, TracedValue options)
+    {
+        var first = ParametersOf(lambda).FirstOrDefault();
+        WalkLambda(lambda, parameter => parameter == first ? options : TracedValue.Unknown);
+    }
+
+    /// <summary>
+    /// Walks the body of <paramref name="lambda"/> in the current body, its parameters bound by
+    /// <paramref name="values"/>; a <c>return</c> in it ends the lambda only.
+    /// </summary>
+    private void WalkLambda(AnonymousFunctionExpressionSyntax lambda, Func<ParameterSyntax, TracedValue> values)
+    {
+        foreach (var parameter in ParametersOf(lambda))
+            Bind(parameter, values(parameter));
+
+        var savedReturns = _frame.Returns.Count;
+        switch (lambda.Body)
+        {
+            case BlockSyntax block:
+                WalkStatements(block.Statements);
+                break;
+            case ExpressionSyntax expression:
+                Eval(expression);
+                break;
+        }
+
+        _frame.Returns.RemoveRange(savedReturns, _frame.Returns.Count - savedReturns);
+    }
+
+    private static IReadOnlyList<ParameterSyntax> ParametersOf(AnonymousFunctionExpressionSyntax lambda) => lambda switch
+    {
+        SimpleLambdaExpressionSyntax simple => [simple.Parameter],
+        ParenthesizedLambdaExpressionSyntax parenthesized => [.. parenthesized.ParameterList.Parameters],
+        AnonymousMethodExpressionSyntax method => method.ParameterList is { } list ? [.. list.Parameters] : [],
+        _ => [],
+    };
+
+    /// <summary>Evaluates the arguments of <paramref name="invocation"/>; a lambda is not read unless <paramref name="delegates"/>.</summary>
+    private void EvalArguments(InvocationExpressionSyntax invocation, bool delegates)
+    {
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            if (!delegates && ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax)
+                continue;
+            Eval(argument.Expression);
+        }
+    }
+
+    /// <summary>The node of the choice when <paramref name="value"/> is chosen by a condition: <c>?:</c>, a <c>switch</c> expression, <c>??</c>, <c>?.</c>.</summary>
+    private static ExpressionSyntax? IsChoice(ExpressionSyntax value) => value switch
+    {
+        ConditionalExpressionSyntax or SwitchExpressionSyntax or ConditionalAccessExpressionSyntax => value,
+        BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.CoalesceExpression) => value,
+        _ => null,
+    };
+
+    /// <summary>The values a choice can give, each without parentheses and casts.</summary>
+    private static IEnumerable<ExpressionSyntax> Candidates(ExpressionSyntax choice)
+    {
+        IEnumerable<ExpressionSyntax> arms = choice switch
+        {
+            ConditionalExpressionSyntax ternary => [ternary.WhenTrue, ternary.WhenFalse],
+            SwitchExpressionSyntax switchExpression => switchExpression.Arms.Select(a => a.Expression),
+            BinaryExpressionSyntax binary => [binary.Left, binary.Right],
+            _ => [],
+        };
+        foreach (var arm in arms.Select(ObjectView.Strip))
+        {
+            if (IsChoice(arm) != null)
+            {
+                foreach (var nested in Candidates(arm))
+                    yield return nested;
+            }
+            else
+            {
+                yield return arm;
+            }
+        }
+    }
+
+    private static bool IsDelegateArgument(ExpressionSyntax argument, IParameterSymbol? parameter)
+    {
+        if (parameter?.Type is INamedTypeSymbol { TypeKind: TypeKind.Delegate })
+            return true;
+        var value = ObjectView.Strip(argument);
+        return value is AnonymousFunctionExpressionSyntax
+               || IsChoice(value) != null && Candidates(value).Any(c => c is AnonymousFunctionExpressionSyntax or IdentifierNameSyntax or MemberAccessExpressionSyntax)
+               || parameter == null && value is IdentifierNameSyntax or MemberAccessExpressionSyntax;
+    }
+
+    /// <summary>The string the first argument names when it is a constant string: the document or options name.</summary>
+    private string? NameArgument(InvocationExpressionSyntax invocation) =>
+        invocation.ArgumentList.Arguments is [var first, ..] && ObjectView.Strip(first.Expression) is not AnonymousFunctionExpressionSyntax
+            ? InvocationMatcher.GetStringValue(first.Expression, _compilation)
+            : null;
+
+    // =========================================================================
+    // Calls of the project
+    // =========================================================================
+
+    /// <summary>
+    /// A call of a method of the project: its body is read in the place of the call with the arguments
+    /// bound to its parameters, and the call returns the value the body returns.
+    /// </summary>
+    private bool TryProjectCall(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver, out TracedValue value)
+    {
+        value = TracedValue.Unknown;
+        if (symbol == null || !ConfigurationSurface.IsDeclaredInSource(symbol))
+            return false;
+
+        var method = symbol.ReducedFrom ?? symbol;
+        if (method.IsVirtual || method.IsAbstract || method.IsOverride || method.ContainingType?.TypeKind == TypeKind.Interface)
+            return false;
+        if (BodyOf(method) is not { } declaration)
+            return false;
+
+        var arguments = ArgumentValues(invocation, symbol, receiver);
+        value = EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, invocation), declaration, arguments);
+        return true;
+    }
+
+    /// <summary>The declaration of <paramref name="method"/> that has a body, if it has exactly one.</summary>
+    private static SyntaxNode? BodyOf(IMethodSymbol method)
+    {
+        var bodies = method.DeclaringSyntaxReferences
+            .Select(r => r.GetSyntax())
+            .Where(d => d is MethodDeclarationSyntax { Body: not null } or MethodDeclarationSyntax { ExpressionBody: not null }
+                        or LocalFunctionStatementSyntax { Body: not null } or LocalFunctionStatementSyntax { ExpressionBody: not null })
+            .ToList();
+        return bodies.Count == 1 ? bodies[0] : null;
+    }
+
+    /// <summary>
+    /// Reads the body of <paramref name="declaration"/> (a method or a local function) as called at
+    /// <paramref name="call"/>; <paramref name="arguments"/> gives the value of each parameter by position.
+    /// </summary>
+    private TracedValue EnterDeclaration(SyntaxNode call, ConfigurationLink link, SyntaxNode declaration, Func<int, TracedValue> arguments)
+    {
+        var (body, parameters) = declaration switch
+        {
+            MethodDeclarationSyntax method => ((SyntaxNode?)method.Body ?? method.ExpressionBody, method.ParameterList.Parameters),
+            LocalFunctionStatementSyntax function => ((SyntaxNode?)function.Body ?? function.ExpressionBody, function.ParameterList.Parameters),
+            _ => (null, default(SeparatedSyntaxList<ParameterSyntax>)),
+        };
+        if (body == null)
+            return TracedValue.Unknown;
+        return EnterBody(call, link, body, parameters, parameter => arguments(parameters.IndexOf(parameter)));
+    }
+
+    /// <summary>
+    /// The values of the arguments of <paramref name="invocation"/> by the position of the parameter of
+    /// <paramref name="method"/> they bind to: the receiver of an extension call for its <c>this</c>
+    /// parameter, a named argument by its name, the others in order; a parameter without an argument is not
+    /// traced. The arguments are evaluated here, in order.
+    /// </summary>
+    private Func<int, TracedValue> ArgumentValues(InvocationExpressionSyntax invocation, IMethodSymbol method, TracedValue receiver)
+    {
+        var definition = method.ReducedFrom ?? method;
+        var reduced = method.ReducedFrom != null;
+        var values = new TracedValue[definition.Parameters.Length];
+        Array.Fill(values, TracedValue.Unknown);
+        if (reduced && values.Length > 0)
+            values[0] = receiver;
+
+        var arguments = invocation.ArgumentList.Arguments;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var argument = arguments[i];
+            var value = ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : Eval(argument.Expression);
+            var position = argument.NameColon is { } named
+                ? definition.Parameters.IndexOf(definition.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text)!)
+                : i + (reduced ? 1 : 0);
+            if (position >= 0 && position < values.Length && !definition.Parameters[position].IsParams)
+                values[position] = value;
+        }
+
+        return position => position >= 0 && position < values.Length ? values[position] : TracedValue.Unknown;
+    }
+
+    /// <summary>
+    /// A delegate of a registration that is not a lambda: a method group of a non-virtual method of the
+    /// project is read like a call with the options as its argument; any other form is not read, and the
+    /// registration is not applied for each area its options set.
+    /// </summary>
+    private void ReadOtherDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options)
+    {
+        if (Model(value.SyntaxTree)?.GetSymbolInfo(value).Symbol is IMethodSymbol group
+            && ConfigurationSurface.IsDeclaredInSource(group)
+            && !(group.IsVirtual || group.IsAbstract || group.IsOverride || group.ContainingType?.TypeKind == TypeKind.Interface)
+            && BodyOf(group.ReducedFrom ?? group) is { } declaration)
+        {
+            var parameterOffset = group.ReducedFrom != null ? 1 : 0;
+            EnterDeclaration(value, LinkProof.Proved(LinkKind.Call, value), declaration,
+                position => position == parameterOffset ? options : TracedValue.Unknown);
+            return;
+        }
+
+        Eval(value);
+        UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: true);
+    }
+
+    /// <summary>
+    /// A delegate that is not read: the registration gives one action per area of its options, not applied
+    /// for <paramref name="outcome"/> at the delegate.
+    /// </summary>
+    private void UnreadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options, LinkOutcome outcome, bool bound)
+    {
+        var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, options));
+        var saved = _links;
+        _links = _links.Add(link);
+        foreach (var area in ConfigurationSurface.AreasOf(options.Ref.Kind))
+            Record(value, name, ActionKind.Registration, [area], field: null, options.Ref, []);
+        _links = saved;
+    }
+
+    // =========================================================================
+    // Registrations and reads
+    // =========================================================================
+
+    /// <summary>The link of a recognized call of the surface: proved by its symbol or by its name on a traced receiver.</summary>
+    private ConfigurationLink RegistrationLink(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver) =>
+        LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? LinkOutcome.Yes : null, LinkOutcome.Yes,
+            () => BindingInputAt(invocation, receiver));
+
+    /// <summary>A call of the surface of another kind than a configuration call, a registration, a host registration or a filter.</summary>
+    private bool OnSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol) => false;
+
+    /// <summary>A member read that is an event of the configuration, if any.</summary>
+    private TracedValue? OnMemberRead(ExpressionSyntax node, string name, TracedValue receiver) => null;
+
+    // =========================================================================
+    // Actions
+    // =========================================================================
+
+    private void Record(
+        SyntaxNode node, string name, ActionKind kind, IReadOnlyList<ConfigurationArea> areas, string? field, OptionsRef? options, IReadOnlyList<ObjectView> view)
+    {
+        _frame.Entries.Add(new ActionEntry(new ConfigurationAction(node, name, kind, areas, field, options, view, _links)));
+    }
+
+    /// <summary>
+    /// A write of a field the document reads: on JSON options or their serializer options, or of an
+    /// <c>ApiExplorerOptions</c> setting. Other writes are not actions.
+    /// </summary>
+    private void RecordFieldWrite(SyntaxNode node, ExpressionSyntax target)
+    {
+        var (root, path) = RootOf(target);
+        var rootValue = root is IdentifierNameSyntax identifier ? Lookup(identifier) : root != null ? Eval(root) : TracedValue.Unknown;
+        switch (rootValue)
+        {
+            case OptionsValue { Ref.Kind: OptionsKind.ApiExplorer } options when path is [var field] && ConfigurationSurface.ApiExplorerFields.Contains(field):
+                Record(node, field, ActionKind.FieldWrite, [ConfigurationArea.Paths], field, options.Ref, []);
+                break;
+            case OptionsValue { Ref.Kind: OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext } options when path.Count > 0:
+                Record(node, RegistrationName(options.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], string.Join('.', path), options.Ref, []);
+                break;
+            case NestedOptionsValue nested when path.Count > 0:
+                Record(node, RegistrationName(nested.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], $"{nested.Member}.{string.Join('.', path)}", nested.Ref, []);
+                break;
+        }
+    }
+
+    private static string RegistrationName(OptionsRef options) =>
+        InvocationMatcher.GetSimpleMethodName(((InvocationExpressionSyntax)options.Registration).Expression) ?? string.Empty;
+
+    /// <summary>The root expression of a member chain and the member names from it (<c>o.A.B</c> → <c>o</c>, [A, B]).</summary>
+    private static (ExpressionSyntax? Root, List<string> Path) RootOf(ExpressionSyntax target)
+    {
+        var path = new List<string>();
+        var current = target;
+        while (true)
+        {
+            switch (current)
+            {
+                case MemberAccessExpressionSyntax member:
+                    path.Insert(0, member.Name.Identifier.Text);
+                    current = member.Expression;
+                    continue;
+                case ElementAccessExpressionSyntax element:
+                    current = element.Expression;
+                    continue;
+                case ParenthesizedExpressionSyntax paren:
+                    current = paren.Expression;
+                    continue;
+                default:
+                    return (current, path);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Links
+    // =========================================================================
+
+    /// <summary>
+    /// Whether an input of binding is attributed to the place of a link at <paramref name="invocation"/>
+    /// on <paramref name="receiver"/>: a compiler error of the binding class on the call's name and
+    /// receiver chain, or on a node the receiver came through; or the compilation with the full references
+    /// was not built. The name of the input is that of the error, if any.
+    /// </summary>
+    private (bool Attributed, string? Input) BindingInputAt(InvocationExpressionSyntax invocation, TracedValue receiver)
+    {
+        var places = new List<SyntaxNode> { invocation.Expression };
+        if (receiver.Provenance is { } provenance)
+            places.AddRange(provenance.Nodes.Select(n => n is InvocationExpressionSyntax call ? call.Expression : n));
+
+        foreach (var error in BindingErrors)
+        {
+            var location = error.Location;
+            if (places.Any(p => p.SyntaxTree == location.SourceTree && p.Span.Contains(location.SourceSpan)))
+            {
+                _attributedInputs.Add(error.InputName);
+                return (true, error.InputName);
+            }
+        }
+
+        return _context.Binding.Inputs.Any(i => i.Kind == BindingInputKind.CompilationNotBuilt)
+            ? (true, null)
+            : (false, null);
+    }
+
+    private IReadOnlyList<BindingError> BindingErrors => _bindingErrors ??= _context.Binding.BindingErrors;
+
+    // =========================================================================
+    // Symbols and values
+    // =========================================================================
+
+    private SemanticModel? Model(SyntaxTree tree)
+    {
+        if (_models.TryGetValue(tree, out var model))
+            return model;
+        model = _compilation.ContainsSyntaxTree(tree) ? _compilation.GetSemanticModel(tree) : null;
+        if (model != null)
+            _models[tree] = model;
+        return model;
+    }
+
+    private IMethodSymbol? MethodOf(InvocationExpressionSyntax invocation) =>
+        Model(invocation.SyntaxTree)?.GetSymbolInfo(invocation).Symbol as IMethodSymbol;
+
+    private static ITypeSymbol? TypeOf(ISymbol? symbol) => symbol switch
+    {
+        ILocalSymbol local => local.Type,
+        IParameterSymbol parameter => parameter.Type,
+        IFieldSymbol field => field.Type,
+        IPropertySymbol property => property.Type,
+        _ => null,
+    };
+
+    /// <summary>
+    /// <paramref name="value"/>, or — when the walk does not trace it and <paramref name="type"/> is a
+    /// receiver of the surface — a receiver of that kind whose origin is not known.
+    /// </summary>
+    private static TracedValue Typed(TracedValue value, ITypeSymbol? type, SyntaxNode node)
+    {
+        if (value is not UnknownValue || type == null || ConfigurationSurface.KindOfType(type) is not { } kind)
+            return value;
+        return new ReceiverValue(kind, new Origin(OriginKind.Unknown, node), Provenance.Through(node, null),
+            kind == ReceiverKind.Options ? ConfigurationSurface.OptionsOfType(type) : null);
+    }
+
+    private static (ReceiverKind? Kind, OptionsKind? Options) Traced(TracedValue receiver) => receiver switch
+    {
+        ReceiverValue value => (value.Kind, value.Options),
+        OptionsValue options => (ReceiverKind.Options, options.Ref.Kind),
+        ServiceProviderValue => (ReceiverKind.ServiceProvider, null),
+        _ => (null, null),
+    };
+
+    private static object KeyOf(ISymbol? symbol, string name) => symbol is ILocalSymbol or IParameterSymbol ? symbol : name;
+
+    private object? LocalKey(ExpressionSyntax expression)
+    {
+        if (expression is not IdentifierNameSyntax identifier)
+            return null;
+        var symbol = Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier).Symbol;
+        var key = KeyOf(symbol, identifier.Identifier.Text);
+        return symbol is ILocalSymbol or IParameterSymbol || _frame.Env.ContainsKey(key) ? key : null;
+    }
+
+    private static IParameterSymbol? ParameterOf(IMethodSymbol? method, ArgumentSyntax argument, int index)
+    {
+        if (method == null)
+            return null;
+        if (argument.NameColon is { } named)
+            return method.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text);
+        return index < method.Parameters.Length ? method.Parameters[index] : method.Parameters.LastOrDefault(p => p.IsParams);
+    }
+
+    // =========================================================================
+    // State
+    // =========================================================================
+
+    /// <summary>The state of the walk of one body.</summary>
+    private sealed class Frame(SyntaxNode body, int index)
+    {
+        public SyntaxNode Body { get; } = body;
+
+        /// <summary>The position of the body on the path.</summary>
+        public int Index { get; } = index;
+
+        public Dictionary<object, TracedValue> Env { get; } = new(KeyComparer.Instance);
+
+        public List<TraceEntry> Entries { get; } = [];
+
+        public List<TracedValue> Returns { get; } = [];
+
+        /// <summary>The bodies the walk of this one entered, itself included.</summary>
+        public HashSet<SyntaxNode> Entered { get; } = [];
+
+        /// <summary>The lowest position on the path of a body a call inside this one did not enter (recursion).</summary>
+        public int LowestGuard { get; set; } = int.MaxValue;
+
+        public TracedValue ReturnValue() =>
+            Returns.Count > 0 && Returns.All(r => Equals(r, Returns[0])) ? Returns[0] : TracedValue.Unknown;
+    }
+
+    private sealed record Summary(TracedBody Body, TracedValue Return, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration);
+
+    private sealed record SummaryKey(SyntaxNode Body, ImmutableArray<TracedValue> Arguments, bool ConfigurationEnded)
+    {
+        public bool Equals(SummaryKey? other) =>
+            other != null && Body == other.Body && ConfigurationEnded == other.ConfigurationEnded
+            && Arguments.SequenceEqual(other.Arguments);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(Body);
+            hash.Add(ConfigurationEnded);
+            foreach (var argument in Arguments)
+                hash.Add(argument);
+            return hash.ToHashCode();
+        }
+    }
+
+    /// <summary>Keys of locals and parameters: by symbol when bound, by name otherwise.</summary>
+    private sealed class KeyComparer : IEqualityComparer<object>
+    {
+        public static KeyComparer Instance { get; } = new();
+
+        public new bool Equals(object? x, object? y) =>
+            x is ISymbol a && y is ISymbol b ? SymbolEqualityComparer.Default.Equals(a, b) : object.Equals(x, y);
+
+        public int GetHashCode(object obj) => obj is ISymbol symbol ? SymbolEqualityComparer.Default.GetHashCode(symbol) : obj.GetHashCode();
+    }
+}

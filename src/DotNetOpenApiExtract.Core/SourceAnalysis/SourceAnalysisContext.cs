@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Linq;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 
 namespace DotNetOpenApiExtract.Core.SourceAnalysis;
 
@@ -61,6 +62,13 @@ public sealed class SourceAnalysisContext
     internal bool IsConfigurationReadable { get; }
 
     private ILookup<string, InvocationExpressionSyntax>? _invocationIndex;
+    private readonly Lazy<ConfigurationTrace> _trace;
+
+    /// <summary>
+    /// The configuration the walk from the entry point reached, built on first use and once per context:
+    /// every consumer of the configuration reads this one trace. Empty when the configuration is not read.
+    /// </summary>
+    internal ConfigurationTrace Trace => _trace.Value;
 
     /// <summary>
     /// Lazy-built lookup of all invocations under <see cref="EntryPointNode"/>,
@@ -112,6 +120,7 @@ public sealed class SourceAnalysisContext
         EntryPointNode = entryPointNode;
         BuildRecord = buildRecord;
         IsConfigurationReadable = configurationReadable;
+        _trace = new Lazy<ConfigurationTrace>(() => ConfigurationWalker.Walk(this), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     /// <summary>
@@ -123,6 +132,7 @@ public sealed class SourceAnalysisContext
         EntryPointNode = null;
         BuildRecord = null;
         IsConfigurationReadable = false;
+        _trace = new Lazy<ConfigurationTrace>(() => ConfigurationTrace.Empty);
     }
 
     /// <summary>
