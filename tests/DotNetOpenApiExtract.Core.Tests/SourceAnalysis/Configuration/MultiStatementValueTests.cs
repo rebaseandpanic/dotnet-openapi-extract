@@ -85,6 +85,18 @@ public class MultiStatementValueTests
             "/info/title", "A"
         },
         {
+            "conditional goto, a write it skips, then a write after its label",
+            """
+            var info = new OpenApiInfo { Title = "T" };
+            c.SwaggerDoc("v1", info);
+            if (flag) goto done;
+            info.Version = "2";
+            done:
+            info.Version = "3";
+            """,
+            "/info/version", "3"
+        },
+        {
             "conditional write, then an unconditional one",
             """
             var info = new OpenApiInfo { Title = "T" };

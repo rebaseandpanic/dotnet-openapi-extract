@@ -254,7 +254,7 @@ internal sealed class ConfigurationWalker
         var exits = new List<Exit>();
         var saved = _links;
         var resolvedBefore = _frame.ResolvedLabels.ToHashSet(StringComparer.Ordinal);
-        var pushed = new List<(ConfigurationLink Link, string Label)>();
+        var pushed = new List<(ConfigurationLink Link, string Label, List<(TrackedObject Object, ObjectState State)> States, Dictionary<object, TracedValue> Locals)>();
         string? skipUntil = null;
         // The values before the first conditional exit: what the code after it writes may not be written (US-5).
         List<(TrackedObject Object, ObjectState State)>? beforeExit = null;
@@ -267,6 +267,13 @@ internal sealed class ConfigurationWalker
                 if (skipUntil == label)
                     skipUntil = null;
                 ReachLabel(label);
+                // The paths of the gotos to it meet here: what was written between a goto and the label may not have
+                // been written; what follows the label is written on every path (US-5).
+                foreach (var entry in pushed.Where(p => p.Label == label).ToList())
+                {
+                    ConditionalizeSince(entry.States, entry.Locals);
+                    pushed.Remove(entry);
+                }
             }
 
             // After an unconditional forward goto, the statements before its label are not reached.
@@ -279,6 +286,7 @@ internal sealed class ConfigurationWalker
             foreach (var entry in pushed.Where(p => _frame.ResolvedLabels.Contains(p.Label)).ToList())
             {
                 _links = _links.Remove(entry.Link);
+                ConditionalizeSince(entry.States, entry.Locals);
                 pushed.Remove(entry);
             }
 
@@ -298,14 +306,17 @@ internal sealed class ConfigurationWalker
 
                 var link = LinkProof.Conditional(LinkKind.AfterExit, exit.Node);
                 _links = _links.Add(link);
-                beforeExit ??= Snapshot();
-                localsBeforeExit ??= new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
                 if (forward)
                 {
                     if (!_frame.PendingGotos.TryGetValue(exit.Label!, out var links))
                         _frame.PendingGotos[exit.Label!] = links = [];
                     links.Add(link);
-                    pushed.Add((link, exit.Label!));
+                    pushed.Add((link, exit.Label!, Snapshot(), new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer)));
+                }
+                else
+                {
+                    beforeExit ??= Snapshot();
+                    localsBeforeExit ??= new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
                 }
             }
 
@@ -317,17 +328,27 @@ internal sealed class ConfigurationWalker
         exits.RemoveAll(e => e.Kind == SyntaxKind.GotoStatement && e.Label != null
                              && _frame.ResolvedLabels.Contains(e.Label) && !resolvedBefore.Contains(e.Label));
         _links = saved;
+        // A goto whose label this list does not reach, and an exit, leave the rest of the list conditional.
+        foreach (var entry in pushed)
+            ConditionalizeSince(entry.States, entry.Locals);
         if (beforeExit != null)
-        {
-            Conditionalize(beforeExit);
-            foreach (var (key, value) in _frame.Env.ToList())
-            {
-                if (localsBeforeExit!.TryGetValue(key, out var previous) && !Equals(previous, value)
-                    && (ValueStore.IsStored(previous) || ValueStore.IsStored(value)))
-                    SetLocal(_frame, key, ConditionalValue(key, previous, value), place: null);
-            }
-        }
+            ConditionalizeSince(beforeExit, localsBeforeExit!);
         return exits;
+    }
+
+    /// <summary>
+    /// What was written since <paramref name="states"/> and <paramref name="locals"/> were taken may not have been
+    /// written: the objects and the locals of the store it changed are conditional from there (US-5).
+    /// </summary>
+    private void ConditionalizeSince(List<(TrackedObject Object, ObjectState State)> states, Dictionary<object, TracedValue> locals)
+    {
+        Conditionalize(states);
+        foreach (var (key, value) in _frame.Env.ToList())
+        {
+            if (locals.TryGetValue(key, out var previous) && !Equals(previous, value)
+                && (ValueStore.IsStored(previous) || ValueStore.IsStored(value)))
+                SetLocal(_frame, key, ConditionalValue(key, previous, value), place: null);
+        }
     }
 
     /// <summary>A label is reached: the links of the conditional gotos to it end here.</summary>
