@@ -1,3 +1,4 @@
+using DotNetOpenApiExtract.Core.Loading;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -93,6 +94,64 @@ public static class SourceCompiler
                 nullableContextOptions: NullableContextOptions.Enable));
 
         return new SourceCompilationResult(sourceRoot, compilation, syntaxTrees);
+    }
+
+    /// <summary>
+    /// Compiles the files of <paramref name="record"/> as the build of the target assembly compiled them:
+    /// parsed with the build's preprocessor symbols and language version, referencing the assemblies of
+    /// <paramref name="resolution"/> without the target assembly itself (with the target in the
+    /// references, calls of project methods would be ambiguous, CS0121). An assembly with an entry point
+    /// is compiled as a console application, so top-level statements give no CS8805.
+    /// </summary>
+    /// <remarks>
+    /// Unknown symbols compile with an empty set, unknown language version with the latest one, as the
+    /// public forms do. When the compilation with the full reference set cannot be built, the files are
+    /// compiled against the core library only, as by the public forms, and the binding status says so.
+    /// </remarks>
+    /// <param name="sourceRoot">The root directory of the project.</param>
+    /// <param name="record">The build record giving the files and the parse options.</param>
+    /// <param name="resolution">The assemblies the reflection reader resolved for the target.</param>
+    /// <param name="hasEntryPoint">Whether the target assembly has an entry point.</param>
+    internal static SourceCompilationResult Compile(
+        string sourceRoot,
+        BuildRecord record,
+        AssemblyResolution resolution,
+        bool hasEntryPoint)
+    {
+        if (string.IsNullOrWhiteSpace(sourceRoot))
+            throw new ArgumentException("sourceRoot must not be null or empty.", nameof(sourceRoot));
+        if (!Directory.Exists(sourceRoot))
+            throw new ArgumentException($"Source root directory does not exist: {sourceRoot}", nameof(sourceRoot));
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentNullException.ThrowIfNull(resolution);
+
+        var parseOptions = new CSharpParseOptions(
+            record.LanguageVersion ?? LanguageVersion.Latest,
+            preprocessorSymbols: record.PreprocessorSymbols ?? []);
+        var syntaxTrees = record.Files
+            .Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, path: file))
+            .ToList();
+        var options = new CSharpCompilationOptions(
+            hasEntryPoint ? OutputKind.ConsoleApplication : OutputKind.DynamicallyLinkedLibrary,
+            nullableContextOptions: NullableContextOptions.Enable);
+
+        CSharpCompilation compilation;
+        var fullCompilationBuilt = true;
+        try
+        {
+            var references = resolution.ReferencePaths
+                .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
+                .ToList();
+            compilation = CSharpCompilation.Create(Path.GetFileName(sourceRoot), syntaxTrees, references, options);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or ArgumentException)
+        {
+            fullCompilationBuilt = false;
+            compilation = CSharpCompilation.Create(Path.GetFileName(sourceRoot), syntaxTrees, BuildMinimalReferences(), options);
+        }
+
+        var binding = BindingStatus.Of(resolution, record, fullCompilationBuilt, compilation);
+        return new SourceCompilationResult(sourceRoot, compilation, syntaxTrees, binding);
     }
 
     /// <summary>

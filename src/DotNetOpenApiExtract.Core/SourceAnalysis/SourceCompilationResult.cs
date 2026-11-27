@@ -14,10 +14,10 @@ public sealed class SourceCompilationResult
     public string SourceRoot { get; }
 
     /// <summary>
-    /// The Roslyn compilation built from all <c>.cs</c> files in <see cref="SourceRoot"/>.
-    /// Note: the compilation intentionally omits most framework/ASP.NET Core references,
-    /// so semantic resolution of external types will be partial.
-    /// Use this for syntax-level analysis and literal extraction.
+    /// The Roslyn compilation built from the <c>.cs</c> files of <see cref="SourceRoot"/>.
+    /// Note: the public <see cref="SourceCompiler"/> forms omit most framework/ASP.NET Core references,
+    /// so semantic resolution of external types is partial there; use them for syntax-level analysis and
+    /// literal extraction.
     /// </summary>
     public CSharpCompilation Compilation { get; }
 
@@ -27,13 +27,22 @@ public sealed class SourceCompilationResult
     /// </summary>
     public IReadOnlyList<SyntaxTree> SyntaxTrees { get; }
 
+    /// <summary>
+    /// Whether the compilation has every input configuration binding needs. <see cref="BindingStatus.NotBound"/>
+    /// for the public <see cref="SourceCompiler.Compile(string)"/> forms, which do not reference the
+    /// application's assemblies.
+    /// </summary>
+    internal BindingStatus Binding { get; }
+
     internal SourceCompilationResult(
         string sourceRoot,
         CSharpCompilation compilation,
-        IReadOnlyList<SyntaxTree> syntaxTrees)
+        IReadOnlyList<SyntaxTree> syntaxTrees,
+        BindingStatus? binding = null)
     {
         SourceRoot = sourceRoot;
         Compilation = compilation;
         SyntaxTrees = syntaxTrees;
+        Binding = binding ?? BindingStatus.NotBound;
     }
 }
