@@ -231,7 +231,8 @@ public static class SecuritySchemeExtractor
             }
 
             locations.TryAdd(name!, where);
-            var scheme = TryParseSecurityScheme(view, name!, compilation, out var notStatic, out var invalidUri, out var skippedFields);
+            var scheme = TryParseSecurityScheme(view, name!, compilation, e => ArgumentValues.Resolve(e, traced.CallPath),
+                out var notStatic, out var invalidUri, out var skippedFields);
             if (decided.TryGetValue(name!, out var known) && known == null)
                 continue;
 
@@ -421,7 +422,8 @@ public static class SecuritySchemeExtractor
     /// with <paramref name="notStatic"/> set when a value the scheme needs cannot be resolved statically.
     /// </summary>
     private static OpenApiSecurityScheme? TryParseSecurityScheme(
-        IReadOnlyList<ObjectView> args, string schemeName, CSharpCompilation? compilation, out bool notStatic, out string? invalidUri,
+        IReadOnlyList<ObjectView> args, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
+        out bool notStatic, out string? invalidUri,
         out IReadOnlyList<(string Field, ExpressionSyntax Value)> skippedFields)
     {
         notStatic = false;
@@ -442,7 +444,7 @@ public static class SecuritySchemeExtractor
         if (!ObjectCreations.Creates(objCreation, name => name.Contains("SecurityScheme", StringComparison.Ordinal)))
             return null;
 
-        return ParseObjectInitializer(objCreation.Initializer, schemeName, compilation, out notStatic, out invalidUri, out skippedFields);
+        return ParseObjectInitializer(objCreation.Initializer, schemeName, compilation, resolve, out notStatic, out invalidUri, out skippedFields);
     }
 
     /// <summary>
@@ -455,7 +457,8 @@ public static class SecuritySchemeExtractor
     /// document can hold it.
     /// </summary>
     private static OpenApiSecurityScheme? ParseObjectInitializer(
-        InitializerExpressionSyntax? initializer, string schemeName, CSharpCompilation? compilation, out bool notStatic, out string? invalidUri,
+        InitializerExpressionSyntax? initializer, string schemeName, CSharpCompilation? compilation, Func<ExpressionSyntax, ExpressionSyntax> resolve,
+        out bool notStatic, out string? invalidUri,
         out IReadOnlyList<(string Field, ExpressionSyntax Value)> skippedFields)
     {
         notStatic = false;
@@ -476,7 +479,8 @@ public static class SecuritySchemeExtractor
             if (propName == null)
                 continue;
 
-            var value = assignment.Right;
+            // A parameter of a helper is the argument of its call on the path of the definition.
+            var value = resolve(assignment.Right);
 
             switch (propName)
             {
