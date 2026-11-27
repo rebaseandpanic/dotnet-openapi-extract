@@ -430,4 +430,50 @@ public class JsonOptionsOnTraceTests
         ItemIdName(document, Mvc).Should().Be(Snake);
         diagnostics.NotApplied().Should().NotContain(d => d.Subjects[0] == "early-read");
     }
+
+    [Fact]
+    public void ClassOfTwoOptionsTypes_KeepsTheOneThatIsNotDeferred()
+    {
+        // US-8 «осознанно отложено» (Ф9): the options of AddOpenApi are deferred, the MVC JSON options the same
+        // class configures are read.
+        var (document, _) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.ConfigureOptions<Both>();
+            """, """
+
+            sealed class Both : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>, IConfigureOptions<Microsoft.AspNetCore.OpenApi.OpenApiOptions>
+            {
+                public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+                public void Configure(Microsoft.AspNetCore.OpenApi.OpenApiOptions o) { }
+            }
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+    }
+
+    [Fact]
+    public void ClassOfTwoOptionsTypes_WithBinding_KeepsTheOneThatIsNotDeferred()
+    {
+        // The same with every input of binding: the interfaces of the class are read by its symbol.
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), """
+            using System.Text.Json;
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.Extensions.Options;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.ConfigureOptions<Both>();
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+
+            sealed class Both : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>, IConfigureOptions<OpenApiOptions>
+            {
+                public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+                public void Configure(OpenApiOptions o) { }
+            }
+            """);
+
+        TraceBuild.At(document, "/components/schemas/ItemDto/properties/item_id").Should().NotBeNull();
+    }
 }
