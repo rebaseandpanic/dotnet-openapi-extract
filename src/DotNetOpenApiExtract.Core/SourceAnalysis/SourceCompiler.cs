@@ -97,7 +97,9 @@ public static class SourceCompiler
 
     /// <summary>
     /// Enumerates all <c>.cs</c> files under <paramref name="sourceRoot"/>,
-    /// excluding directories listed in <see cref="ExcludedDirectoryNames"/>.
+    /// excluding directories listed in <see cref="ExcludedDirectoryNames"/>. The candidates of the source
+    /// compilation: files and directories are visited in ordinal order of their names, so the same tree
+    /// gives the same sequence whatever order the file system lists it in.
     /// </summary>
     internal static IEnumerable<string> EnumerateCsFiles(string sourceRoot)
     {
@@ -107,11 +109,11 @@ public static class SourceCompiler
     private static IEnumerable<string> EnumerateFilesExcluding(string directory)
     {
         // Yield .cs files directly in this directory
-        foreach (var file in Directory.EnumerateFiles(directory, "*.cs"))
+        foreach (var file in Directory.EnumerateFiles(directory, "*.cs").Order(StringComparer.Ordinal))
             yield return file;
 
         // Recurse into subdirectories, skipping excluded ones
-        foreach (var subDir in Directory.EnumerateDirectories(directory))
+        foreach (var subDir in Directory.EnumerateDirectories(directory).Order(StringComparer.Ordinal))
         {
             var dirName = Path.GetFileName(subDir);
             if (ExcludedDirectoryNames.Contains(dirName))
