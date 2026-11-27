@@ -1,0 +1,440 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Diagnostics;
+using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.Tests.Harness;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.OpenApi;
+using Xunit;
+using static DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration.WalkHarness;
+
+namespace DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration;
+
+/// <summary>
+/// A value built in several statements (US-5) and the moment it is observed at (ПР-7), by the document they give:
+/// an object a registration receives is read as the configuration leaves it, a replaced variable does not change
+/// it, a variable a delegate captures is read in its last value, an argument of a method of the project in its
+/// value at the call. A value the walk cannot compute is not written, with the code of its area at the place that
+/// made it unknown, and leaves what it does not touch computed (R-12). An early read of the options makes the
+/// fields unknown with one <c>document.configuration-not-applied</c> and no code of the area.
+/// </summary>
+public class MultiStatementValueTests
+{
+    private static readonly string SwaggerDll = ConditionalFormsFixture.Dll;
+
+    /// <summary>The Program.cs of the Swashbuckle fixture: <paramref name="body"/> in the delegate of <c>AddSwaggerGen</c>, <paramref name="after"/> at the end.</summary>
+    private static string InSwaggerGen(string body, string after = "") => ProgramHeader + "builder.Services.AddSwaggerGen(c =>\n{\n" + body + "\n});\nbuilder.Build().Run();\n" + after;
+
+    private const string KeyScheme =
+        """c.AddSecurityDefinition("K", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-K" });""";
+
+    private static readonly string[] AreaCodes =
+    [
+        ExtractionDiagnosticCodes.DocumentMetadataNotStatic, ExtractionDiagnosticCodes.SecuritySchemeNotStatic,
+        ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic, ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
+    ];
+
+    // =========================================================================
+    // M074 · US-5 приёмка 1, ИНВ-1 (е)
+    // =========================================================================
+
+    [Fact]
+    public void InfoAndSchemeBuiltInSeveralStatements_AreWrittenWithEveryValue()
+    {
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "MyApi" };
+            info.Version = "1.0";
+            c.SwaggerDoc("v1", info);
+            var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header };
+            scheme.Name = "X-Api-Key";
+            c.AddSecurityDefinition("ApiKey", scheme);
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("MyApi");
+        TraceBuild.Text(document, "/info/version").Should().Be("1.0");
+        TraceBuild.Text(document, "/components/securitySchemes/ApiKey/name").Should().Be("X-Api-Key");
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M075 · US-5, ПР-7: the reference against the variable
+    // =========================================================================
+
+    public static TheoryData<string, string, string, string> ReferenceForms => new()
+    {
+        {
+            "write after the registration",
+            """
+            var info = new OpenApiInfo { Title = "MyApi" };
+            c.SwaggerDoc("v1", info);
+            info.Version = "1.0";
+            """,
+            "/info/version", "1.0"
+        },
+        {
+            "variable replaced after the registration",
+            """
+            var info = new OpenApiInfo { Title = "A", Version = "1" };
+            c.SwaggerDoc("v1", info);
+            info = new OpenApiInfo { Title = "B", Version = "1" };
+            """,
+            "/info/title", "A"
+        },
+        {
+            "conditional write, then an unconditional one",
+            """
+            var info = new OpenApiInfo { Title = "T" };
+            c.SwaggerDoc("v1", info);
+            if (flag) info.Version = "2";
+            info.Version = "3";
+            """,
+            "/info/version", "3"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(ReferenceForms))]
+    public void RegisteredObject_IsReadAsTheConfigurationLeavesIt(string form, string body, string pointer, string expected)
+    {
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, InSwaggerGen(body));
+
+        TraceBuild.Text(document, pointer).Should().Be(expected, form);
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M076 · US-5 «через метод», ПР-7 «аргумент в момент вызова»
+    // =========================================================================
+
+    [Fact]
+    public void ObjectPassedToAMethod_IsReadThereAtTheCall_AndItsWritesAreSeenAfterTheReturn()
+    {
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "Caller" };
+            Docs.Fill(info);
+            c.SwaggerDoc("v1", info);
+            info = new OpenApiInfo { Title = "Other", Version = "9", Description = "Other" };
+            """, """
+            static class Docs
+            {
+                public static void Fill(OpenApiInfo info)
+                {
+                    info.Version = "2";
+                    info.Description = info.Title;
+                }
+            }
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Caller");
+        TraceBuild.Text(document, "/info/version").Should().Be("2");
+        TraceBuild.Text(document, "/info/description").Should().Be("Caller");
+    }
+
+    // =========================================================================
+    // M077 · US-5 «захват», ПР-7
+    // =========================================================================
+
+    [Fact]
+    public void VariableCapturedByTheDelegate_IsReadInItsLastValue()
+    {
+        var (document, diagnostics) = BuildModernApi("""
+            var policy = JsonNamingPolicy.CamelCase;
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = policy);
+            policy = JsonNamingPolicy.SnakeCaseLower;
+            """);
+
+        PropertyName(document, "OrderSummaryHttp").Should().Contain("_");
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M078 · US-5 «псевдоним и вложенные»
+    // =========================================================================
+
+    [Fact]
+    public void AliasesAndNestedObjects_WriteTheSameObject_AndTheLastWriteWins()
+    {
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Version = "1" };
+            var alias = info;
+            alias.Title = "Aliased";
+            info.License = new OpenApiLicense();
+            info.License.Name = "MIT";
+            var contact = new OpenApiContact();
+            info.Contact = contact;
+            contact.Email = "api@example.com";
+            c.SwaggerDoc("v1", info);
+            var second = alias;
+            alias.Description = "First";
+            second.Description = "Last";
+
+            var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.OAuth2, Flows = new OpenApiOAuthFlows() };
+            scheme.Flows.Implicit = new OpenApiOAuthFlow { AuthorizationUrl = new Uri("https://login.example.com/authorize"), Scopes = new Dictionary<string, string>() };
+            scheme.Flows.Implicit.Scopes["read"] = "Read access";
+            scheme.Flows.Implicit.Scopes.Add("write", "Write access");
+            c.AddSecurityDefinition("OAuth", scheme);
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Aliased");
+        TraceBuild.Text(document, "/info/license/name").Should().Be("MIT");
+        TraceBuild.Text(document, "/info/contact/email").Should().Be("api@example.com");
+        TraceBuild.Text(document, "/info/description").Should().Be("Last");
+        TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/scopes/read").Should().Be("Read access");
+        TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/scopes/write").Should().Be("Write access");
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M079 · US-5 «отказ», R-12
+    // =========================================================================
+
+    /// <summary>
+    /// The table R-12: the form (the statements in the delegate of <c>AddSwaggerGen</c>, a local function after
+    /// them), its code, the marker of the line it stands on, the flag it names (or none), the pointer of what
+    /// becomes unknown and the values it must not have (none: it is absent), the pointer and the value of the
+    /// control that stays computed.
+    /// </summary>
+    public static TheoryData<string, string, string, string?, string, string[], string, string> Failures => new()
+    {
+        {
+            """
+            var info = new OpenApiInfo { Title = "Kept" };
+            if (flag) info.Version = "2"; // MARK
+            c.SwaggerDoc("v1", info);
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--version",
+            "/info/version", ["2"], "/info/title", "Kept"
+        },
+        {
+            $"""
+            var a = new OpenApiInfo {"{"} Title = "A", Version = "1" {"}"};
+            var b = new OpenApiInfo {"{"} Title = "B", Version = "1" {"}"};
+            var info = a;
+            info = flag ? a : b; // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["A", "B"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
+            var info = new OpenApiInfo {"{"} Title = "Before", Version = "1" {"}"};
+            ArgumentNullException.ThrowIfNull(info); // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Before"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
+            var info = new OpenApiInfo {"{"} Title = "Before", Version = "1" {"}"};
+            ThreadPool.QueueUserWorkItem(static o => o.Title = "T", info, preferLocal: false); // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Before", "T"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
+            var scheme = new OpenApiSecurityScheme {"{"} Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-S" {"}"};
+            Mutate(ref scheme); // MARK
+            c.AddSecurityDefinition("S", scheme);
+            {KeyScheme}
+            """,
+            "static void Mutate(ref OpenApiSecurityScheme value) => value.Description = \"Mutated\";",
+            ExtractionDiagnosticCodes.SecuritySchemeNotStatic, null,
+            "/components/securitySchemes/S", [], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
+            OpenApiSecurityScheme scheme;
+            Create(out scheme); // MARK
+            c.AddSecurityDefinition("S", scheme);
+            {KeyScheme}
+            """,
+            "static void Create(out OpenApiSecurityScheme value) => value = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = \"X-S\" };",
+            ExtractionDiagnosticCodes.SecuritySchemeNotStatic, null,
+            "/components/securitySchemes/S", [], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            """
+            var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-S" };
+            scheme.Description = builder.Configuration["d"]; // MARK
+            c.AddSecurityDefinition("S", scheme);
+            """, "",
+            ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic, null,
+            "/components/securitySchemes/S/description", [], "/components/securitySchemes/S/name", "X-S"
+        },
+        {
+            $"""
+            c.SwaggerDoc("v1", BuildInfo()); // MARK
+            {KeyScheme}
+            """,
+            "static OpenApiInfo BuildInfo() => new OpenApiInfo { Title = \"Built\", Version = \"1\" };",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Built"], "/components/securitySchemes/K/name", "X-K"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Failures))]
+    public void ValueTheWalkCannotCompute_IsNotWritten_WithTheCodeOfItsArea_AndTheRestIsComputed(
+        string body, string after, string code, string? flag, string unknown, string[] forbidden, string control, string controlValue)
+    {
+        var program = InSwaggerGen(body, after);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        var line = ProgramLine(program, "// MARK");
+        var atLine = diagnostics.Where(d => d.SourceLocation == line && AreaCodes.Contains(d.Code)).ToList();
+        atLine.Should().NotBeEmpty(TraceBuild.Seen(diagnostics));
+        atLine.Should().OnlyContain(d => d.Code == code, TraceBuild.Seen(diagnostics));
+        if (flag != null)
+            atLine.Should().OnlyContain(d => d.Subjects.Contains(flag));
+        if (forbidden.Length == 0)
+            TraceBuild.At(document, unknown).Should().BeNull();
+        else
+            forbidden.Should().NotContain(TraceBuild.Text(document, unknown));
+        TraceBuild.Text(document, control).Should().Be(controlValue);
+    }
+
+    [Fact]
+    public void CapturedPolicyWrittenAgainUnderACondition_IsUnknownWithItsCode_AndTheContextKeepsItsOtherSettings()
+    {
+        const string source = """
+            var builder = WebApplication.CreateBuilder(args);
+            var flag = args.Length > 0;
+            var policy = JsonNamingPolicy.CamelCase;
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                o.JsonSerializerOptions.PropertyNamingPolicy = policy;
+                o.JsonSerializerOptions.NumberHandling = JsonNumberHandling.AllowReadingFromString;
+            });
+            if (flag) policy = JsonNamingPolicy.SnakeCaseLower; // MARK
+            builder.Build().Run();
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, diagnostics.Add).Mvc;
+
+        mvc.PropertyNamingPolicy.Should().BeNull();
+        mvc.NumberHandling.Should().Be(JsonNumberHandling.AllowReadingFromString);
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Subject;
+        warning.SourceLocation.Should().Be("<source>:" + ProgramLine(source, "// MARK").Split(':')[1]);
+        warning.Subjects.Should().Contain("--naming-policy");
+    }
+
+    // =========================================================================
+    // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
+    // =========================================================================
+
+    public static TheoryData<string, string, string[]> EarlyReads => new()
+    {
+        {
+            """
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Direct", Version = "1.0" }));
+            var seen = builder.Services.BuildServiceProvider().GetRequiredService<IOptions<SwaggerGenOptions>>().Value;
+            """,
+            "/info/title", ["Direct"]
+        },
+        {
+            """
+            var info = new OpenApiInfo { Title = "Late" };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            var seen = builder.Services.BuildServiceProvider().GetRequiredService<IOptions<SwaggerGenOptions>>().Value;
+            info.Version = "1.0";
+            """,
+            "/info/version", ["1.0"]
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(EarlyReads))]
+    public void EarlyRead_LeavesTheFieldUnknown_WithOneWarningOfItsArea_AndNoCodeOfTheArea(string body, string pointer, string[] forbidden)
+    {
+        var program = "using Microsoft.Extensions.Options;\n" + ProgramHeader + body + "\nbuilder.Build().Run();\n";
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        forbidden.Should().NotContain(TraceBuild.Text(document, pointer));
+        diagnostics.NotApplied().Where(d => d.Feature == "info").Should().ContainSingle(TraceBuild.Seen(diagnostics));
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M110 · the key of a summary holds the state it reads
+    // =========================================================================
+
+    [Fact]
+    public void HelperCalledTwiceWithOneObjectInTwoStates_DefinesTheSchemeOfEachState()
+    {
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "T", Version = "1" };
+            c.SwaggerDoc("v1", info);
+            info.Version = "first";
+            Schemes.Apply(c, info);
+            info.Version = "second";
+            Schemes.Apply(c, info);
+            """, """
+            static class Schemes
+            {
+                public static void Apply(SwaggerGenOptions c, OpenApiInfo info) =>
+                    c.AddSecurityDefinition(info.Version, new OpenApiSecurityScheme
+                    {
+                        Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key",
+                    });
+            }
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["first", "second"]);
+    }
+
+    // =========================================================================
+    // Harness
+    // =========================================================================
+
+    private const string JsonHeader = """
+        using System.Text.Json;
+        using System.Text.Json.Serialization;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var flag = builder.Environment.IsDevelopment();
+
+        """;
+
+    /// <summary>ModernApi built with <paramref name="body"/> in its Program.cs, the only file under the source root.</summary>
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildModernApi(string body)
+    {
+        using var root = new TempDirectory();
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), JsonHeader + body + "\nvar app = builder.Build();\napp.MapControllers();\napp.Run();\n");
+        var (document, diagnostics) = VersionedDocumentHarness.BuildCollecting(onDiagnostic => new OpenApiDocumentOptions
+        {
+            AssemblyPath   = TestPaths.ModernApiDll,
+            XmlPath        = TestPaths.ModernApiXml,
+            SourceRoot     = root.Path,
+            OpenApiVersion = OpenApiSpecVersion.OpenApi3_1,
+            OnDiagnostic   = onDiagnostic,
+        });
+        return (JsonNode.Parse(document.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_1, CancellationToken.None).GetAwaiter().GetResult())!, diagnostics);
+    }
+
+    /// <summary>The name of the one property of the schema <paramref name="schema"/>.</summary>
+    private static string PropertyName(JsonNode document, string schema) =>
+        (TraceBuild.At(document, $"/components/schemas/{schema}/properties") as JsonObject ?? []).Select(p => p.Key).Single();
+}
