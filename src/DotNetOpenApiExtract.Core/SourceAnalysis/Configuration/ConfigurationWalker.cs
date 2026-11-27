@@ -1630,10 +1630,25 @@ internal sealed class ConfigurationWalker
                 invocation, ConfigurationSurface.MethodName(invocation.Expression) ?? string.Empty, ActionKind.Registration, [], field: null, options: null, []);
         }
 
+        // The class reached is the one registered, in every part, and the class that holds a body applied (a base
+        // class, another partial part).
+        if (classes.Bodies.Count > 0)
+        {
+            foreach (var declaration in OptionsBinding.ClassDeclarations(invocation, _compilation))
+                _reached.Add(declaration);
+        }
+
         foreach (var body in classes.Bodies)
         {
             if (body.Method.Parent is TypeDeclarationSyntax optionsClass)
+            {
                 _reached.Add(optionsClass);
+                if (Model(optionsClass.SyntaxTree)?.GetDeclaredSymbol(optionsClass) is { } holder)
+                {
+                    foreach (var part in holder.DeclaringSyntaxReferences)
+                        _reached.Add(part.GetSyntax());
+                }
+            }
             var options = new OptionsRef(body.Options, invocation, body.Phase);
             var value = new OptionsValue(options, Provenance.Through(invocation, receiver.Provenance));
             EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, body.Method), body.Method,

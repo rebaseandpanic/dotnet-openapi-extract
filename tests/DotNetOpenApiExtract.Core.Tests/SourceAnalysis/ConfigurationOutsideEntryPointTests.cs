@@ -364,4 +364,33 @@ public class ConfigurationOutsideEntryPointTests
         NotReached(diagnostics).Should().ContainSingle(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"))
             .Which.Subjects.Should().Equal("Swashbuckle.AspNetCore.SwaggerGen");
     }
+
+    [Fact]
+    public void OptionsClassWithItsBodyInABaseOrAnotherPart_IsReached()
+    {
+        // US-8, ИНВ-2 (Ф12): a node is reached when the walk applies its body — the registered class whose Configure
+        // is in its base class, and a partial class whose base list and method are in two parts.
+        var (document, diagnostics) = TraceBuild.WithProgram(ConditionalFormsFixture.Dll, ProgramHeader + """
+            builder.Services.ConfigureOptions<Derived>();
+            builder.Services.ConfigureOptions<Split>();
+            builder.Build().Run();
+
+            class Base : Microsoft.Extensions.Options.IConfigureOptions<SwaggerGenOptions>
+            {
+                public void Configure(SwaggerGenOptions c) => c.AddSecurityDefinition("FromBase", Scheme("X-FromBase"));
+            }
+
+            sealed class Derived : Base { }
+
+            partial class Split : Microsoft.Extensions.Options.IConfigureOptions<SwaggerGenOptions> { }
+
+            partial class Split
+            {
+                public void Configure(SwaggerGenOptions c) => c.AddSecurityDefinition("FromSplit", Scheme("X-FromSplit"));
+            }
+            """);
+
+        TraceBuild.SchemeNames(document).Should().Contain(["FromBase", "FromSplit"]);
+        NotReached(diagnostics).Should().NotContain(d => d.SourceLocation != null && d.SourceLocation.StartsWith("Program.cs:", StringComparison.Ordinal));
+    }
 }
