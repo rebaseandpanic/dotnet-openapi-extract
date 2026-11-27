@@ -560,4 +560,21 @@ public class JsonOptionsOnTraceTests
         mvc.GlobalConverterTypeNames.Should().HaveCount(2);
         diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsUnknownConverterNamingPolicy).Should().HaveCount(2);
     }
+
+    [Fact]
+    public void UnreadRegistration_GivesOneWarningOfTheJsonNamingTheFlag()
+    {
+        // US-4, ПР-9 (Р9): a registration of the MVC JSON options whose writes are not seen gives one warning of
+        // the area json, which names the flag that sets the policy it may leave unknown.
+        var (_, diagnostics) = Build("""
+            Action<Microsoft.AspNetCore.Mvc.JsonOptions> configure = o => o.JsonSerializerOptions.WriteIndented = true;
+            configure = o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower;
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(configure);
+            """);
+
+        var warning = diagnostics.NotApplied().Should().ContainSingle(TraceBuild.Seen(diagnostics)).Subject;
+        warning.Feature.Should().Be("json");
+        warning.Subjects.Should().Equal("unreadable-delegate", "Configure");
+        warning.Message.Should().Contain("--naming-policy");
+    }
 }

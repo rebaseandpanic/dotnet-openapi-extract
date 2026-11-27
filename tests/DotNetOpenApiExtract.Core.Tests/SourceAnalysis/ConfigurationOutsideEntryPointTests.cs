@@ -95,8 +95,9 @@ public class ConfigurationOutsideEntryPointTests
     {
         var diagnostics = DiagnosticsOfSwaggerGenProject(statements);
 
-        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied)
-            .Which.SourceLocation.Should().Be("Program.cs:2");
+        // ПР-9 (Р9): one warning per area the options of the registration set, at the registration.
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied).Select(d => (d.SourceLocation, d.Feature))
+            .Should().BeEquivalentTo([("Program.cs:2", "info"), ("Program.cs:2", "security")]);
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint);
     }
 

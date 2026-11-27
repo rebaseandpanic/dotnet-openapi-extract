@@ -320,6 +320,22 @@ public class ApiVersionSubstitutionTests
         PathParameters(Get(document, "/api/v{version}/agents/{id}")).Should().BeEquivalentTo(["version", "id"]);
     }
 
+    [Fact]
+    public void UnreadRegistration_GivesTheWarningOfEachField()
+    {
+        // ПР-9, US-6 (Р9): a registration of ApiExplorerOptions whose writes are not seen gives the warnings of
+        // these options, one per field, as an unproved write of each field does.
+        var (_, diagnostics) = BuildWithProgram("""
+            Action<ApiExplorerOptions> configure = o => o.SubstitutionFormat = "VV";
+            configure = o => o.SubstituteApiVersionInUrl = false;
+            builder.Services.Configure<ApiExplorerOptions>(configure);
+            """);
+
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic).Select(d => d.Subjects.Single())
+            .Should().BeEquivalentTo(["SubstituteApiVersionInUrl", "SubstitutionFormat"]);
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied);
+    }
+
     private static OpenApiDocumentOptions With(
         OpenApiDocumentOptions options, bool? substitute = null, string? apiVersion = null, string? format = null) => new()
     {

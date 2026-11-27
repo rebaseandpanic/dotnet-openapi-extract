@@ -214,8 +214,13 @@ internal static class ConfigurationDiagnostics
                 yield break;
             }
 
+            // A registration whose writes are not seen may set any setting of its area: for JSON, the naming
+            // policy among them (US-4), so its warning names --naming-policy.
             foreach (var area in action.Areas)
-                yield return new Contribution(new UnitKey(decisive.Node, Feature(area), null), decisive, action.Name, null, order, action.Field);
+            {
+                var setting = action.Field ?? (action.Kind == ActionKind.Registration && area == ConfigurationArea.Json ? "PropertyNamingPolicy" : null);
+                yield return new Contribution(new UnitKey(decisive.Node, Feature(area), null), decisive, action.Name, null, order, setting);
+            }
         }
 
         private sealed class VisitKeyComparer : IEqualityComparer<(TracedBody, ConfigurationLink?, After)>

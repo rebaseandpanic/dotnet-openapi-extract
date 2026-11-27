@@ -64,10 +64,15 @@ public class CallTargetsTests
             }
             """;
 
-        var warning = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied().Should().ContainSingle().Subject;
+        // ПР-9 (Р9): the delegate of SwaggerGenOptions may set the info and the security — one warning per area.
+        var warnings = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
 
-        warning.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
-        warning.Subjects.Should().Equal("unreadable-delegate", "AddSwaggerGen");
+        warnings.Select(d => d.Feature).Should().BeEquivalentTo(["info", "security"]);
+        warnings.Should().AllSatisfy(w =>
+        {
+            w.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
+            w.Subjects.Should().Equal("unreadable-delegate", "AddSwaggerGen");
+        });
     }
 
     [Fact]
@@ -159,7 +164,9 @@ public class CallTargetsTests
         [
             (ProgramLine(program, "// startup access"), "security", "conditional,AddSecurityDefinition"),
             (ProgramLine(program, "// options class access"), "security", "conditional,AddSecurityDefinition"),
-            (ProgramLine(program, "// delegate access"), (string?)null, "conditional,Configure"),
+            // ПР-9 (Р9): the delegate of SwaggerGenOptions that is not read — one warning per area of the options.
+            (ProgramLine(program, "// delegate access"), "info", "conditional,Configure"),
+            (ProgramLine(program, "// delegate access"), "security", "conditional,Configure"),
         ]);
     }
 
@@ -283,9 +290,14 @@ public class CallTargetsTests
             }
             """;
 
-        var warning = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied().Should().ContainSingle().Subject;
+        // ПР-9 (Р9): the delegate of SwaggerGenOptions may set the info and the security — one warning per area.
+        var warnings = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
 
-        warning.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
-        warning.Subjects.Should().Equal("unreadable-delegate", "AddSwaggerGen");
+        warnings.Select(d => d.Feature).Should().BeEquivalentTo(["info", "security"]);
+        warnings.Should().AllSatisfy(w =>
+        {
+            w.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
+            w.Subjects.Should().Equal("unreadable-delegate", "AddSwaggerGen");
+        });
     }
 }

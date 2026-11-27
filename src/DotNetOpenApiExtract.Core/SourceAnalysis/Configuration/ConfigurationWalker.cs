@@ -1492,16 +1492,34 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A delegate that is not read: what it sets is not known, so the registration gives one action without
-    /// an area, not applied for <paramref name="outcome"/> at the registration.
+    /// A delegate that is not read: what it sets is not known, so the registration gives one action per area
+    /// its options can set — for <c>ApiExplorerOptions</c>, per field — not applied for
+    /// <paramref name="outcome"/> at the registration; options of an unknown type give one action without an area.
     /// </summary>
     private void UnreadDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax value, TracedValue receiver, OptionsRef? options, LinkOutcome outcome, bool bound)
     {
         // The warning stands on the registration, which the delegate may be lines away from.
         var link = LinkProof.Prove(LinkKind.Registration, registration, bound ? outcome : null, outcome, () => BindingInputAt(registration, receiver));
-        RecordWith(link, registration, name, ActionKind.Registration, [], field: null, options, []);
+        if (options == null)
+        {
+            RecordWith(link, registration, name, ActionKind.Registration, [], field: null, options, []);
+            return;
+        }
+
+        if (options.Kind == OptionsKind.ApiExplorer)
+        {
+            foreach (var field in ApiExplorerFields)
+                RecordWith(link, registration, name, ActionKind.Registration, [ConfigurationArea.Paths], field, options, []);
+            return;
+        }
+
+        foreach (var area in ConfigurationSurface.AreasOf(options.Kind))
+            RecordWith(link, registration, name, ActionKind.Registration, [area], field: null, options, []);
     }
+
+    /// <summary>The fields of <c>ApiExplorerOptions</c> the tool reads, each a unit of its own warning.</summary>
+    private static readonly string[] ApiExplorerFields = ["SubstituteApiVersionInUrl", "SubstitutionFormat"];
 
     /// <summary>
     /// <c>UseStartup</c>: <c>T.ConfigureServices</c> read with the host collection when the host runs it;

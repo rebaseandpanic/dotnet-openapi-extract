@@ -152,8 +152,9 @@ public class SecurityOnTraceTests
         foreach (var (document, diagnostics) in new[] { TraceBuild.WithProgram(Dll, program), TraceBuild.WithProgramWithoutPdb(Dll, program) })
         {
             TraceBuild.SchemeNames(document).Should().NotContain("D_Written");
-            diagnostics.NotApplied().Should().ContainSingle()
-                .Which.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
+            // ПР-9 (Р9): one warning per area the options of the registration set, at the registration.
+            diagnostics.NotApplied().Select(d => (d.SourceLocation, d.Feature)).Should().BeEquivalentTo(
+                [(ProgramLine(program, "// registration"), "info"), (ProgramLine(program, "// registration"), "security")]);
         }
     }
 
