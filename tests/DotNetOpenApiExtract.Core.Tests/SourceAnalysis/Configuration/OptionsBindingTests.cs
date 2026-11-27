@@ -83,4 +83,74 @@ public class OptionsBindingTests
 
         notApplied.Select(d => (d.SourceLocation, d.Feature)).Should().Equal([("Startup.cs:20", "json")]);
     }
+
+    [Fact]
+    public void OptionsClass_TheRegisteredInterfaceChoosesItsBody()
+    {
+        // US-4: the body of an options class is the implementation of the registered interface: an
+        // unqualified JsonOptions of MVC, one of the two implementations of a class, one inherited from a
+        // base class.
+        var program = """
+            using Microsoft.AspNetCore.Mvc;
+            using Microsoft.Extensions.Options;
+            using Microsoft.OpenApi;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddTransient<IConfigureOptions<JsonOptions>, MvcSetup>();
+            builder.Services.AddTransient<IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>, TwoSetup>();
+            builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, DerivedSetup>();
+            builder.Build().Run();
+
+            sealed class MvcSetup : IConfigureOptions<JsonOptions>
+            {
+                public void Configure(JsonOptions o)
+                {
+                    if (DateTime.UtcNow.Ticks > 0) { // mvc branch
+                        o.JsonSerializerOptions.WriteIndented = true;
+                    }
+                }
+            }
+
+            sealed class TwoSetup : IConfigureOptions<JsonOptions>, IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>
+            {
+                public void Configure(JsonOptions o)
+                {
+                    if (DateTime.UtcNow.Ticks > 0) { // two mvc branch
+                        o.JsonSerializerOptions.WriteIndented = true;
+                    }
+                }
+
+                public void Configure(Microsoft.AspNetCore.Http.Json.JsonOptions o)
+                {
+                    if (DateTime.UtcNow.Ticks > 0) { // two http branch
+                        o.SerializerOptions.WriteIndented = true;
+                    }
+                }
+            }
+
+            class BaseSetup : IConfigureOptions<SwaggerGenOptions>
+            {
+                public void Configure(SwaggerGenOptions c)
+                {
+                    if (DateTime.UtcNow.Ticks > 0) { // base branch
+                        c.AddSecurityDefinition("B", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-B" });
+                    }
+                }
+            }
+
+            sealed class DerivedSetup : BaseSetup
+            {
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Feature)).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// mvc branch"), "json"),
+            (ProgramLine(program, "// two http branch"), "json"),
+            (ProgramLine(program, "// base branch"), "security"),
+        ]);
+    }
 }

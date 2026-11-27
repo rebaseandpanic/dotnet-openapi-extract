@@ -351,6 +351,7 @@ internal static class ConfigurationDiagnostics
         LinkReason.TryAdd                    => "registers with TryAdd, which applies only when nothing is registered yet",
         LinkReason.SectionBinding            => "binds the options to a configuration section, whose values are not static",
         LinkReason.UnreadableTransformer     => "is a form of transformer the tool does not read",
+        LinkReason.UnknownBody               => "registers an options class whose running body cannot be decided without binding",
         _                                    => "reads the options while the configuration is still running, so the moment they are observed is not known",
     };
 
@@ -372,6 +373,7 @@ internal static class ConfigurationDiagnostics
         LinkReason.TryAdd                    => "try-add",
         LinkReason.SectionBinding            => "section-binding",
         LinkReason.UnreadableTransformer     => "unreadable-transformer",
+        LinkReason.UnknownBody               => "unknown-body",
         _                                    => "early-read",
     };
 }

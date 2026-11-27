@@ -105,6 +105,9 @@ internal enum LinkReason
 
     /// <summary>The options are read during the configuration: the moment they are observed is unknown (ПР-7).</summary>
     EarlyRead,
+
+    /// <summary>The body of an options class of the project that runs is not decided without binding (US-4).</summary>
+    UnknownBody,
 }
 
 /// <summary>A link of the path of an action, with the reason it is not proved, if it is not.</summary>

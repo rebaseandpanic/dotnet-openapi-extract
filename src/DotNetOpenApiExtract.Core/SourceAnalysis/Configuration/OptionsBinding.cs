@@ -11,6 +11,15 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// <param name="OptionsParameter">The position of the options parameter of the method.</param>
 internal sealed record OptionsClassBody(MethodDeclarationSyntax Method, OptionsKind Options, OptionsPhase Phase, int OptionsParameter);
 
+/// <summary>The options-class bodies a registration reads, and whether a class of the project is left undecided.</summary>
+/// <param name="Bodies">The bodies to read.</param>
+/// <param name="Undecided">The class is of the project, but which of its bodies runs is not decided: the registration is not applied.</param>
+internal sealed record OptionsClasses(IReadOnlyList<OptionsClassBody> Bodies, bool Undecided)
+{
+    /// <summary>No class of the project.</summary>
+    public static OptionsClasses None { get; } = new([], false);
+}
+
 /// <summary>
 /// The links of the origin of options (Р-3, ПР-5) and the one definition of the event of an early read
 /// of options (ПР-7).
@@ -111,40 +120,117 @@ internal static class OptionsBinding
     /// The options-class bodies a registration reads: the class <c>T</c> of <c>ConfigureOptions&lt;T&gt;()</c>,
     /// of <c>AddTransient|AddSingleton|AddScoped&lt;IConfigureOptions&lt;X&gt;, T&gt;()</c> and their
     /// <c>TryAdd…</c> forms, of <c>ServiceDescriptor</c> factories in <c>Replace</c> / <c>TryAddEnumerable</c>,
-    /// or of an instance <c>new T()</c> passed to the registration. Only the methods of the interfaces of the
-    /// document's options that the registration names (all of them for <c>ConfigureOptions</c>) are taken;
-    /// a deferred interface gives no body.
+    /// or of an instance <c>new T()</c> passed to the registration; <see cref="OptionsClasses.Undecided"/>
+    /// when the class is of the project but which body runs is not decided.
     /// </summary>
-    public static IReadOnlyList<OptionsClassBody> ClassBodies(InvocationExpressionSyntax invocation, CSharpCompilation compilation)
+    /// <remarks>
+    /// With symbols, the registered interface (every options interface of the document <c>T</c> implements,
+    /// for <c>ConfigureOptions</c>) decides, and the body is its implementation on <c>T</c>, found the way the
+    /// runtime finds it — in a base class too. Without symbols, the method of the interface's name and arity
+    /// whose options parameter is written with the registered options type is taken; none or several of them
+    /// leave the body undecided. A deferred interface gives no body.
+    /// </remarks>
+    public static OptionsClasses ClassBodies(InvocationExpressionSyntax invocation, CSharpCompilation compilation)
     {
-        var name = ConfigurationSurface.MethodName(invocation.Expression);
         var (classType, service) = ClassAndService(invocation);
         if (classType == null)
-            return [];
+            return OptionsClasses.None;
 
-        var interfaces = Interfaces(classType, compilation)
-            .Where(i => !i.Deferred && (name == "ConfigureOptions" || service == null || service.Value.Options == i.Options && service.Value.Phase == i.Phase))
-            .ToList();
+        if (TypeOf(classType, compilation) is { } type)
+            return BodiesBySymbol(type, service, compilation);
+
+        var declarations = Declarations(classType, compilation).ToList();
+        if (declarations.Count == 0)
+            return OptionsClasses.None;
+
+        var interfaces = new List<(OptionsKind Options, OptionsPhase Phase, bool Deferred)>();
+        if (service != null)
+        {
+            if (ConfigurationSurface.OptionsInterfaceOf(service) is { Deferred: false } registered)
+                interfaces.Add(registered);
+        }
+        else
+        {
+            foreach (var baseType in declarations.SelectMany(d => d.BaseList?.Types ?? default))
+            {
+                if (ConfigurationSurface.OptionsInterfaceOf(baseType.Type) is { Deferred: false } written)
+                    interfaces.Add(written);
+            }
+        }
+
         var bodies = new List<OptionsClassBody>();
         foreach (var (options, phase, _) in interfaces)
         {
-            var method = phase == OptionsPhase.PostConfigure ? "PostConfigure" : "Configure";
-            var parameters = phase == OptionsPhase.PostConfigure ? 2 : 1;
-            foreach (var declaration in Declarations(classType, compilation)
-                         .SelectMany(d => d.Members.OfType<MethodDeclarationSyntax>())
-                         .Where(m => m.Identifier.Text == method && m.ParameterList.Parameters.Count == parameters
-                                     && (m.Body != null || m.ExpressionBody != null)))
-                bodies.Add(new OptionsClassBody(declaration, options, phase, parameters - 1));
+            var (method, arity) = MethodOf(phase);
+            var fitting = declarations
+                .SelectMany(d => d.Members.OfType<MethodDeclarationSyntax>())
+                .Where(m => m.Identifier.Text == method && m.ParameterList.Parameters.Count == arity && (m.Body != null || m.ExpressionBody != null))
+                .Where(m => m.ParameterList.Parameters[arity - 1].Type is { } written
+                            && ConfigurationSurface.OptionsOfTypeSyntax(written) is { } writtenKind && Compatible(writtenKind, options))
+                .ToList();
+            if (fitting.Count != 1)
+                return new OptionsClasses(bodies, Undecided: true);
+            bodies.Add(new OptionsClassBody(fitting[0], options, phase, arity - 1));
         }
-        return bodies;
+        return new OptionsClasses(bodies, Undecided: false);
     }
 
+    /// <summary>The bodies of the options interfaces <paramref name="type"/> implements, by symbol.</summary>
+    private static OptionsClasses BodiesBySymbol(INamedTypeSymbol type, TypeSyntax? service, CSharpCompilation compilation)
+    {
+        IEnumerable<INamedTypeSymbol> interfaces = type.AllInterfaces;
+        if (service != null)
+        {
+            var bound = compilation.ContainsSyntaxTree(service.SyntaxTree)
+                ? compilation.GetSemanticModel(service.SyntaxTree).GetTypeInfo(service).Type as INamedTypeSymbol
+                : null;
+            if (bound is { TypeKind: not TypeKind.Error })
+            {
+                interfaces = interfaces.Where(i => SymbolEqualityComparer.Default.Equals(i, bound));
+            }
+            else
+            {
+                // The service type does not bind: the interfaces of the class it can name.
+                var written = ConfigurationSurface.OptionsInterfaceOf(service);
+                interfaces = interfaces.Where(i => ConfigurationSurface.OptionsInterfaceOfSymbol(i) is { } shape
+                                                   && written is { } w && w.Phase == shape.Phase && Compatible(w.Options, shape.Options));
+            }
+        }
+
+        var bodies = new List<OptionsClassBody>();
+        foreach (var implemented in interfaces)
+        {
+            if (ConfigurationSurface.OptionsInterfaceOfSymbol(implemented) is not { Deferred: false } shape)
+                continue;
+            var (method, _) = MethodOf(shape.Phase);
+            var member = implemented.GetMembers(method).OfType<IMethodSymbol>().FirstOrDefault();
+            if (member == null || type.FindImplementationForInterfaceMember(member) is not IMethodSymbol implementation)
+                continue;
+            var declaration = implementation.DeclaringSyntaxReferences.Select(r => r.GetSyntax())
+                .OfType<MethodDeclarationSyntax>().FirstOrDefault(m => m.Body != null || m.ExpressionBody != null);
+            if (declaration == null)
+                return new OptionsClasses(bodies, Undecided: true);
+            bodies.Add(new OptionsClassBody(declaration, shape.Options, shape.Phase, implementation.Parameters.Length - 1));
+        }
+        return new OptionsClasses(bodies, Undecided: false);
+    }
+
+    private static (string Method, int Arity) MethodOf(OptionsPhase phase) =>
+        phase == OptionsPhase.PostConfigure ? ("PostConfigure", 2) : ("Configure", 1);
+
+    /// <summary>Whether two options types written or bound can be the same: equal, or a JSON options of an unknown context and a JSON options.</summary>
+    private static bool Compatible(OptionsKind a, OptionsKind b) =>
+        a == b || IsJson(a) && IsJson(b) && (a == OptionsKind.JsonUnknownContext || b == OptionsKind.JsonUnknownContext);
+
+    private static bool IsJson(OptionsKind kind) => kind is OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext;
+
     /// <summary>The class a registration registers and the options interface it registers it as, if named.</summary>
-    private static (TypeSyntax? Class, (OptionsKind Options, OptionsPhase Phase)? Service) ClassAndService(InvocationExpressionSyntax invocation)
+    private static (TypeSyntax? Class, TypeSyntax? Service) ClassAndService(InvocationExpressionSyntax invocation)
     {
         var typeArguments = invocation.Expression switch
         {
             MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList.Arguments.ToList(),
+            MemberBindingExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList.Arguments.ToList(),
             GenericNameSyntax generic => generic.TypeArgumentList.Arguments.ToList(),
             _ => [],
         };
@@ -164,39 +250,16 @@ internal static class OptionsBinding
 
         foreach (var pair in descriptors.Prepend(typeArguments))
         {
-            if (pair.Count == 2 && ConfigurationSurface.OptionsInterfaceOf(pair[0]) is { } service)
-                return (pair[1], (service.Options, service.Phase));
+            if (pair.Count == 2 && ConfigurationSurface.OptionsInterfaceOf(pair[0]) != null)
+                return (pair[1], pair[0]);
         }
 
         // AddSingleton<IConfigureOptions<X>>(new T()): the class of the instance.
-        if (typeArguments is [var only] && ConfigurationSurface.OptionsInterfaceOf(only) is { } single
+        if (typeArguments is [var only] && ConfigurationSurface.OptionsInterfaceOf(only) != null
             && invocation.ArgumentList.Arguments.Select(a => ObjectView.Strip(a.Expression)).OfType<ObjectCreationExpressionSyntax>().FirstOrDefault() is { } creation)
-            return (creation.Type, (single.Options, single.Phase));
+            return (creation.Type, only);
 
         return (null, null);
-    }
-
-    /// <summary>The options interfaces of the document a class implements, by symbol or by its base lists.</summary>
-    private static IEnumerable<(OptionsKind Options, OptionsPhase Phase, bool Deferred)> Interfaces(TypeSyntax classType, CSharpCompilation compilation)
-    {
-        if (TypeOf(classType, compilation) is { } type)
-        {
-            foreach (var implemented in type.AllInterfaces)
-            {
-                if (ConfigurationSurface.OptionsInterfaceOfSymbol(implemented) is { } bound)
-                    yield return bound;
-            }
-            yield break;
-        }
-
-        foreach (var declaration in Declarations(classType, compilation))
-        {
-            foreach (var baseType in declaration.BaseList?.Types ?? default)
-            {
-                if (ConfigurationSurface.OptionsInterfaceOf(baseType.Type) is { } written)
-                    yield return written;
-            }
-        }
     }
 
     /// <summary>The declarations of a class of the project named by <paramref name="classType"/>.</summary>

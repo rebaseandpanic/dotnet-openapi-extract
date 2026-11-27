@@ -1381,7 +1381,14 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadOptionsClasses(InvocationExpressionSyntax invocation, TracedValue receiver)
     {
-        foreach (var body in OptionsBinding.ClassBodies(invocation, _compilation))
+        var classes = OptionsBinding.ClassBodies(invocation, _compilation);
+        if (classes.Undecided)
+        {
+            RecordWith(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.UnknownBody),
+                invocation, ConfigurationSurface.MethodName(invocation.Expression) ?? string.Empty, ActionKind.Registration, [], field: null, options: null, []);
+        }
+
+        foreach (var body in classes.Bodies)
         {
             var options = new OptionsRef(body.Options, invocation, body.Phase);
             var value = new OptionsValue(options, Provenance.Through(invocation, receiver.Provenance));
