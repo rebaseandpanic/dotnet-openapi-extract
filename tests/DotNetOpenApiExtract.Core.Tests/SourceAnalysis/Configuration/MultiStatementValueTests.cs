@@ -511,6 +511,23 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["first", "second"]);
     }
 
+    [Fact]
+    public void WriteOfARegistrationOnAnotherCollection_DoesNotChangeTheObjectOfTheHost()
+    {
+        // ПР-5: a registration on another collection does not configure the options of the host.
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "Host", Version = "1" };
+            var foreign = new ServiceCollection();
+            foreign.AddSwaggerGen(c => info.Title = "Foreign");
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Host");
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

@@ -2090,7 +2090,8 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void Write(TrackedObject tracked, ObjectState state)
     {
-        if (_configurationEnded)
+        // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made.
+        if (_configurationEnded || _links.Any(l => l is { Failure: not null, Foreign: true }))
             return;
         tracked.State = state;
     }
