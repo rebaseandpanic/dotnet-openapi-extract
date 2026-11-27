@@ -17,9 +17,6 @@ internal enum BindingInputKind
     /// <summary>The ASP.NET Core shared framework is not installed.</summary>
     MissingSharedFramework,
 
-    /// <summary>The build record does not confirm the compiled files, so the implicit <c>using</c> directives of the build are unknown.</summary>
-    ImplicitUsingsUnknown,
-
     /// <summary>The implicit <c>using</c> file is a document of the PDB but is not on disk.</summary>
     ImplicitUsingsFileMissing,
 
@@ -64,9 +61,6 @@ internal sealed class BindingStatus
     internal static readonly IReadOnlySet<string> BindingErrorCodes =
         new HashSet<string>(StringComparer.Ordinal) { "CS0012", "CS0234", "CS0246", "CS0103", "CS0117", "CS1061" };
 
-    /// <summary>The name an unknown set of implicit <c>using</c> directives is reported under.</summary>
-    internal const string ImplicitUsingsName = "implicit-usings";
-
     /// <summary>The name a compilation that could not be built with the full reference set is reported under.</summary>
     internal const string FullCompilationName = "full-compilation";
 
@@ -100,8 +94,8 @@ internal sealed class BindingStatus
 
     /// <summary>
     /// The status of a compilation of <paramref name="record"/>'s files against <paramref name="resolution"/>:
-    /// the inputs (а) of the resolution, (б) unknown implicit <c>using</c> directives, (в) a missing
-    /// implicit <c>using</c> file, (г) a compilation not built with the full reference set, and the binding
+    /// the inputs of the resolution, a missing implicit <c>using</c> file of a build that uses one, a
+    /// compilation not built with the full reference set, and the binding
     /// errors of <paramref name="compilation"/>.
     /// </summary>
     internal static BindingStatus Of(
@@ -121,9 +115,9 @@ internal sealed class BindingStatus
             }));
         }
 
-        if (record.State != CompiledFilesState.Confirmed)
-            inputs.Add(new BindingInput(ImplicitUsingsName, BindingInputKind.ImplicitUsingsUnknown));
-
+        // Only an established lack counts: the implicit using file of a build that uses one is a document
+        // of its PDB but absent on disk. Files unknown without a confirmed PDB are a matter of
+        // source.compiled-files-unconfirmed, not of binding.
         foreach (var missing in record.MissingGeneratedFiles)
         {
             if (missing.EndsWith(GlobalUsingsSuffix, StringComparison.OrdinalIgnoreCase))
