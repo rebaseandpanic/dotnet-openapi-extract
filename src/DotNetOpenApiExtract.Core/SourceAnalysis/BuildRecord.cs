@@ -64,7 +64,7 @@ internal sealed class BuildRecord
     /// <summary>Key of the language version in the Compilation Options record.</summary>
     private const string LanguageVersionKey = "language-version";
 
-    /// <summary>The build-side directory name of intermediate output, relative to the project directory.</summary>
+    /// <summary>The build-side directory name of intermediate output.</summary>
     private const string IntermediateDirectoryName = "obj";
 
     private BuildRecord(
@@ -192,12 +192,20 @@ internal sealed class BuildRecord
     private static IReadOnlyList<string> Ordered(IEnumerable<string> files) =>
         files.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
-    /// <summary>Whether a document path relative to the matched prefix lies under the build's <c>obj/</c>.</summary>
+    /// <summary>
+    /// Whether a document path relative to the matched prefix lies under an <c>obj/</c> directory at any
+    /// depth: the prefix can be the directory above the project, and source enumeration skips <c>obj/</c>
+    /// at any depth, so no file under the root can stand for such a document.
+    /// </summary>
     private static bool IsUnderIntermediateDirectory(string relative)
     {
-        var separator = relative.IndexOf('/');
-        return separator > 0
-            && relative.AsSpan(0, separator).Equals(IntermediateDirectoryName, StringComparison.OrdinalIgnoreCase);
+        var segments = relative.Split('/');
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (segments[i].Equals(IntermediateDirectoryName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
