@@ -209,6 +209,103 @@ public class ApiVersionSubstitutionTests
         Get(document, path);
     }
 
+    // ── The forms of US-4 and the rules of ПР-5…ПР-7 on the trace (M035, M036) ──
+
+    [Fact]
+    public void OptionsClassAndPostConfigure_AreRead()
+    {
+        // M035: SubstituteApiVersionInUrl = true in an IConfigureOptions class, SubstitutionFormat = "VVV" in PostConfigure.
+        var (document, _) = Build(TestPaths.FixtureDll("ApiExplorerFormsApi"));
+
+        PathParameters(Get(document, "/api/v1/agents/{id}")).Should().Equal("id");
+    }
+
+    private static (OpenApiDocument Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildWithProgram(
+        string program, bool? substitute = null)
+    {
+        var dll = TestPaths.FixtureDll("ApiExplorerFormsApi");
+        using var root = BuildOutputVariants.SourceRootCopy(dll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), """
+            using Asp.Versioning.ApiExplorer;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var flag = builder.Environment.IsDevelopment();
+            builder.Services.AddControllers();
+
+            """ + program + """
+
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+            """);
+        return VersionedDocumentHarness.BuildCollecting(onDiagnostic => new OpenApiDocumentOptions
+        {
+            AssemblyPath = dll, SourceRoot = root.Path, OnDiagnostic = onDiagnostic, SubstituteApiVersionInUrl = substitute,
+        });
+    }
+
+    [Fact]
+    public void UnappliedAssignmentAfterTheUnconditional_LeavesTheSettingToTheOptionOrItsDefault()
+    {
+        // M036 (а)
+        const string program = """
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o => o.SubstituteApiVersionInUrl = true);
+            if (flag) { builder.Services.Configure<ApiExplorerOptions>(o => o.SubstituteApiVersionInUrl = false); }
+            """;
+
+        var (byDefault, diagnostics) = BuildWithProgram(program);
+        var (byOption, _) = BuildWithProgram(program, substitute: true);
+
+        PathParameters(Get(byDefault, "/api/v{version}/agents/{id}")).Should().BeEquivalentTo(["version", "id"]);
+        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingConditional)
+            .Which.Subjects.Should().Equal("SubstituteApiVersionInUrl");
+        byOption.Paths.Keys.Should().NotContain(p => p.Contains("{version}", StringComparison.Ordinal));
+    }
+
+    public static TheoryData<string, string, string> EarlyReads => new()
+    {
+        { "EarlyReadApi", "Program.cs", "BuildServiceProvider()" },
+        { "EarlyOptionsValueApi", "Startup.cs", "_explorerOptions.Value" },
+    };
+
+    [Theory]
+    [MemberData(nameof(EarlyReads))]
+    public void EarlyRead_LeavesEveryFieldUnknown_OneWarningPerFieldAtTheRead(string fixture, string file, string read)
+    {
+        // M036 (б): the fields set before the read and after it are unknown; no configuration-not-applied of the paths.
+        var (document, diagnostics) = Build(TestPaths.FixtureDll(fixture));
+
+        PathParameters(Get(document, "/api/v{version}/agents/{id}")).Should().BeEquivalentTo(["version", "id"]);
+        var place = DotNetOpenApiExtract.Core.Tests.SourceAnalysis.TraceBuild.Line(fixture, file, read);
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic)
+            .Select(d => (d.SourceLocation, d.Subjects.Single()))
+            .Should().BeEquivalentTo([(place, "SubstituteApiVersionInUrl"), (place, "SubstitutionFormat")]);
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "paths");
+    }
+
+    [Fact]
+    public void EarlyReadOfOneOptionsType_LeavesAnotherTypeApplied()
+    {
+        // M036 (б), the control: IOptions<ApiExplorerOptions>.Value does not read the JSON options.
+        var (document, _) = Build(TestPaths.FixtureDll("EarlyOptionsValueApi"));
+
+        document.Components!.Schemas!["AgentDto"].Properties!.Keys.Should().Contain("agent_id");
+    }
+
+    [Fact]
+    public void RegistrationOfAnotherName_DoesNotChangeTheValueAndIsReported()
+    {
+        // M036 (в)
+        var (document, diagnostics) = BuildWithProgram("""
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o => o.SubstituteApiVersionInUrl = true);
+            builder.Services.Configure<ApiExplorerOptions>("other", o => o.SubstituteApiVersionInUrl = false);
+            """);
+
+        document.Paths.Keys.Should().NotContain(p => p.Contains("{version}", StringComparison.Ordinal));
+        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic)
+            .Which.Subjects.Should().Equal("SubstituteApiVersionInUrl");
+    }
+
     private static OpenApiDocumentOptions With(
         OpenApiDocumentOptions options, bool? substitute = null, string? apiVersion = null, string? format = null) => new()
     {

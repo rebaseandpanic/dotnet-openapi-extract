@@ -283,8 +283,11 @@ public class DiagnosticChannelTests
     {
         var context = BuildInlineContext(
             $$"""
-            c.AddSecurityDefinition("ApiKey", {{ApiKeyScheme}});
-            c.AddSecurityDefinition("ApiKey", {{ApiKeyScheme}});
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.AddSecurityDefinition("ApiKey", {{ApiKeyScheme}});
+                c.AddSecurityDefinition("ApiKey", {{ApiKeyScheme}});
+            });
             """);
         var delivered = new List<ExtractionDiagnostic>();
 

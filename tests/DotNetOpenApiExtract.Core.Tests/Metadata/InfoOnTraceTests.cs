@@ -1,0 +1,131 @@
+using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Tests.Harness;
+using DotNetOpenApiExtract.Core.Tests.SourceAnalysis;
+using DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration;
+using Xunit;
+using static DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration.WalkHarness;
+
+namespace DotNetOpenApiExtract.Core.Tests.Metadata;
+
+/// <summary>
+/// The info of the document read from the trace (ПР-6, US-9): first the choice of the document — the first
+/// one declared — then each field from the first declaration of it that sets the field. An unapplied
+/// declaration that could have been the first makes the choice unknown; an unapplied value before the
+/// first applied one of its field makes that field unknown; after it, it changes nothing.
+/// </summary>
+public class InfoOnTraceTests
+{
+    private static readonly string SwaggerDll = ConditionalFormsFixture.Dll;
+
+    private static readonly string OpenApiDll = TestPaths.FixtureDll("InfoTransformerApi");
+
+    private const string OpenApiHeader = """
+        using Microsoft.AspNetCore.OpenApi;
+        using Microsoft.OpenApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var flag = builder.Environment.IsDevelopment();
+
+        """;
+
+    [Fact]
+    public void ConditionalTitleBeforeTheUnconditional_LeavesTheTitleUnknown_WithOneWarning()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                if (flag) { c.SwaggerDoc("v1", new OpenApiInfo { Title = "A", Version = "1" }); }
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "B", Version = "1" });
+            });
+            builder.Build().Run();
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().NotBe("A").And.NotBe("B");
+        diagnostics.NotApplied().Should().ContainSingle().Which.Feature.Should().Be("info");
+    }
+
+    [Fact]
+    public void ConditionalTitleAfterTheUnconditional_ChangesNothing()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "B", Version = "1" });
+                if (flag) { c.SwaggerDoc("v1", new OpenApiInfo { Title = "A", Version = "1" }); }
+            });
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("B");
+    }
+
+    [Fact]
+    public void ConditionalFirstDocument_MakesTheChoiceUnknown_NoFieldFromTheSource()
+    {
+        var program = OpenApiHeader + """
+            if (flag)
+            {
+                builder.Services.AddOpenApi("internal", o => o.AddDocumentTransformer((document, context, ct) =>
+                {
+                    document.Info = new OpenApiInfo { Title = "Internal", Version = "9", Description = "Internal description" };
+                    return Task.CompletedTask;
+                }));
+            }
+            builder.Services.AddOpenApi("public", o => o.AddDocumentTransformer((document, context, ct) =>
+            {
+                document.Info = new OpenApiInfo { Title = "Public", Version = "2", Description = "Public description" };
+                return Task.CompletedTask;
+            }));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(OpenApiDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().NotBe("Internal").And.NotBe("Public");
+        TraceBuild.At(document, "/info/description").Should().BeNull();
+    }
+
+    [Fact]
+    public void UnconditionalDeclarationBeforeAConditionalChoice_KeepsTheDocumentAndItsFields()
+    {
+        var program = ProgramHeader + """
+            var first = new OpenApiInfo { Title = "First", Version = "1" };
+            var second = new OpenApiInfo { Title = "Second", Version = "1" };
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "Kept", Version = "1", Description = "Kept description" });
+                c.SwaggerDoc("v1", flag ? first : second);
+            });
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Kept");
+        TraceBuild.Text(document, "/info/description").Should().Be("Kept description");
+    }
+
+    [Fact]
+    public void ConditionalFieldAfterTheUnconditionalDeclaration_MakesOnlyItselfUnknown()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "Declared", Version = "1" });
+                if (flag) { c.SwaggerDoc("v1", new OpenApiInfo { Description = "Conditional description" }); }
+                c.SwaggerDoc("v1", new OpenApiInfo { Description = "Later description", Summary = "Later summary" });
+            });
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Declared");
+        TraceBuild.At(document, "/info/description").Should().BeNull();
+        TraceBuild.Text(document, "/info/summary").Should().Be("Later summary");
+    }
+}

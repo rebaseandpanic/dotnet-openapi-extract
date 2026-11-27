@@ -125,15 +125,18 @@ public class DocumentTagsIntegrationTests
         File.WriteAllText(
             Path.Combine(tempDir.Path, "Program.cs"),
             """
-            c.SwaggerDoc("v1", new OpenApiInfo
+            builder.Services.AddSwaggerGen(c =>
             {
-                Title = "Sample API",
-                Version = "v1",
-                ExternalDocs = new OpenApiExternalDocs
+                c.SwaggerDoc("v1", new OpenApiInfo
                 {
-                    Url = new Uri("https://docs.example.com/api"),
-                    Description = "Complete API reference"
-                }
+                    Title = "Sample API",
+                    Version = "v1",
+                    ExternalDocs = new OpenApiExternalDocs
+                    {
+                        Url = new Uri("https://docs.example.com/api"),
+                        Description = "Complete API reference"
+                    }
+                });
             });
             """);
 

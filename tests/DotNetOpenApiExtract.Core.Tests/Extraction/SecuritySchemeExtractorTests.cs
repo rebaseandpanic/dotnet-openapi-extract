@@ -79,11 +79,14 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityDefinitionWithObjectInitializer_ParsesProperties()
     {
         var source = """
-            options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.Http,
-                Scheme = "bearer",
-                BearerFormat = "JWT"
+                options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT"
+                });
             });
             """;
 
@@ -105,11 +108,14 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityDefinition_ApiKey_InHeader()
     {
         var source = """
-            options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.ApiKey,
-                Name = "X-Api-Key",
-                In = ParameterLocation.Header
+                options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.ApiKey,
+                    Name = "X-Api-Key",
+                    In = ParameterLocation.Header
+                });
             });
             """;
 
@@ -132,11 +138,14 @@ public class SecuritySchemeExtractorTests
     {
         // Non-literal first argument (variable or config accessor)
         var source = """
-            var schemeName = config["SchemeName"];
-            options.AddSecurityDefinition(schemeName, new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.Http,
-                Scheme = "bearer"
+                var schemeName = config["SchemeName"];
+                options.AddSecurityDefinition(schemeName, new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer"
+                });
             });
             """;
 
@@ -154,17 +163,20 @@ public class SecuritySchemeExtractorTests
     public void Extract_MultipleAddSecurityDefinition_DifferentNames_AllEmitted()
     {
         var source = """
-            options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.Http,
-                Scheme = "bearer",
-                BearerFormat = "JWT"
-            });
-            options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
-            {
-                Type = SecuritySchemeType.ApiKey,
-                Name = "X-Api-Key",
-                In = ParameterLocation.Header
+                options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT"
+                });
+                options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.ApiKey,
+                    Name = "X-Api-Key",
+                    In = ParameterLocation.Header
+                });
             });
             """;
 
@@ -185,9 +197,12 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_LiteralSchemeName_EmittedInGlobalRequirements()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("Bearer"), Array.Empty<string>() }
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("Bearer"), Array.Empty<string>() }
+                });
             });
             """;
 
@@ -207,10 +222,13 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_NonLiteralSchemeName_ReturnsEmpty()
     {
         var source = """
-            var schemeName = GetSchemeName();
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference(schemeName), Array.Empty<string>() }
+                var schemeName = GetSchemeName();
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference(schemeName), Array.Empty<string>() }
+                });
             });
             """;
 
@@ -230,11 +248,14 @@ public class SecuritySchemeExtractorTests
     {
         // Production pattern: fully-qualified type name in new expression.
         var source = """
-            options.AddSecurityDefinition("ApiKey", new Microsoft.OpenApi.OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.ApiKey,
-                Name = "X-Api-Key",
-                In = ParameterLocation.Header
+                options.AddSecurityDefinition("ApiKey", new Microsoft.OpenApi.OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.ApiKey,
+                    Name = "X-Api-Key",
+                    In = ParameterLocation.Header
+                });
             });
             """;
 
@@ -257,11 +278,14 @@ public class SecuritySchemeExtractorTests
         // Production pattern: fully-qualified enum value.
         // The rightmost identifier is still "ApiKey", which is what ParseSecuritySchemeType uses.
         var source = """
-            options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = Microsoft.OpenApi.SecuritySchemeType.ApiKey,
-                Name = "X-Api-Key",
-                In = ParameterLocation.Header
+                options.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+                {
+                    Type = Microsoft.OpenApi.SecuritySchemeType.ApiKey,
+                    Name = "X-Api-Key",
+                    In = ParameterLocation.Header
+                });
             });
             """;
 
@@ -285,9 +309,12 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_LambdaFactory_ExpressionBody_ExtractsSchemeNames()
     {
         var source = """
-            options.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("ApiKey", doc, null), new List<string>() }
+                options.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("ApiKey", doc, null), new List<string>() }
+                });
             });
             """;
 
@@ -306,10 +333,13 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_LambdaFactory_MultipleSchemes_AllExtracted()
     {
         var source = """
-            options.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("ApiKey", doc, null), new List<string>() },
-                { new OpenApiSecuritySchemeReference("ClientId", doc, null), new List<string>() }
+                options.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("ApiKey", doc, null), new List<string>() },
+                    { new OpenApiSecuritySchemeReference("ClientId", doc, null), new List<string>() }
+                });
             });
             """;
 
@@ -330,16 +360,19 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_LambdaFactory_FQN_TypeNames()
     {
         var source = """
-            c.AddSecurityRequirement(doc => new Microsoft.OpenApi.OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(c =>
             {
+                c.AddSecurityRequirement(doc => new Microsoft.OpenApi.OpenApiSecurityRequirement
                 {
-                    new Microsoft.OpenApi.OpenApiSecuritySchemeReference("ApiKey", doc, null),
-                    new List<string>()
-                },
-                {
-                    new Microsoft.OpenApi.OpenApiSecuritySchemeReference("ClientId", doc, null),
-                    new List<string>()
-                }
+                    {
+                        new Microsoft.OpenApi.OpenApiSecuritySchemeReference("ApiKey", doc, null),
+                        new List<string>()
+                    },
+                    {
+                        new Microsoft.OpenApi.OpenApiSecuritySchemeReference("ClientId", doc, null),
+                        new List<string>()
+                    }
+                });
             });
             """;
 
@@ -359,12 +392,15 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_LambdaFactory_BlockBody_ExtractsSchemeNames()
     {
         var source = """
-            options.AddSecurityRequirement(doc =>
+            builder.Services.AddSwaggerGen(options =>
             {
-                return new OpenApiSecurityRequirement
+                options.AddSecurityRequirement(doc =>
                 {
-                    { new OpenApiSecuritySchemeReference("Bearer", doc, null), Array.Empty<string>() }
-                };
+                    return new OpenApiSecurityRequirement
+                    {
+                        { new OpenApiSecuritySchemeReference("Bearer", doc, null), Array.Empty<string>() }
+                    };
+                });
             });
             """;
 
@@ -383,9 +419,12 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_DirectObjectCreation_StillWorks()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("Bearer"), Array.Empty<string>() }
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("Bearer"), Array.Empty<string>() }
+                });
             });
             """;
 
@@ -473,16 +512,20 @@ public class SecuritySchemeExtractorTests
         // scheme name argument.  Without semantic-model resolution the call is skipped;
         // with it, "Bearer" is produced.
         var source = """
+            builder.Services.AddSwaggerGen(options =>
+            {
+                options.AddSecurityDefinition(SchemeNames.Bearer, new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT"
+                });
+            });
+
             public static class SchemeNames
             {
                 public const string Bearer = "Bearer";
             }
-            options.AddSecurityDefinition(SchemeNames.Bearer, new OpenApiSecurityScheme
-            {
-                Type = SecuritySchemeType.Http,
-                Scheme = "bearer",
-                BearerFormat = "JWT"
-            });
             """;
 
         // Must use a compilation with runtime references so that the semantic model can
@@ -510,19 +553,22 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_OpenApiReferenceId_ExtractsSchemeName()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
                 {
-                    new OpenApiSecurityScheme
                     {
-                        Reference = new OpenApiReference
+                        new OpenApiSecurityScheme
                         {
-                            Id = "ApiKey",
-                            Type = ReferenceType.SecurityScheme
-                        }
-                    },
-                    Array.Empty<string>()
-                }
+                            Reference = new OpenApiReference
+                            {
+                                Id = "ApiKey",
+                                Type = ReferenceType.SecurityScheme
+                            }
+                        },
+                        Array.Empty<string>()
+                    }
+                });
             });
             """;
 
@@ -541,19 +587,22 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_FullyQualifiedOpenApiReferenceId_ExtractsSchemeName()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
                 {
-                    new OpenApiSecurityScheme
                     {
-                        Reference = new Microsoft.OpenApi.OpenApiReference
+                        new OpenApiSecurityScheme
                         {
-                            Id = "Bearer",
-                            Type = Microsoft.OpenApi.ReferenceType.SecurityScheme
-                        }
-                    },
-                    Array.Empty<string>()
-                }
+                            Reference = new Microsoft.OpenApi.OpenApiReference
+                            {
+                                Id = "Bearer",
+                                Type = Microsoft.OpenApi.ReferenceType.SecurityScheme
+                            }
+                        },
+                        Array.Empty<string>()
+                    }
+                });
             });
             """;
 
@@ -571,22 +620,25 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_MultipleSchemes_ExtractsAll()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
                 {
-                    new OpenApiSecurityScheme
                     {
-                        Reference = new OpenApiReference { Id = "ApiKey", Type = ReferenceType.SecurityScheme }
+                        new OpenApiSecurityScheme
+                        {
+                            Reference = new OpenApiReference { Id = "ApiKey", Type = ReferenceType.SecurityScheme }
+                        },
+                        Array.Empty<string>()
                     },
-                    Array.Empty<string>()
-                },
-                {
-                    new OpenApiSecurityScheme
                     {
-                        Reference = new OpenApiReference { Id = "Bearer", Type = ReferenceType.SecurityScheme }
-                    },
-                    Array.Empty<string>()
-                }
+                        new OpenApiSecurityScheme
+                        {
+                            Reference = new OpenApiReference { Id = "Bearer", Type = ReferenceType.SecurityScheme }
+                        },
+                        Array.Empty<string>()
+                    }
+                });
             });
             """;
 
@@ -607,9 +659,12 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_SchemeReferenceCtorArg_StillWorks()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("ExistingScheme"), new List<string>() }
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("ExistingScheme"), new List<string>() }
+                });
             });
             """;
 
@@ -629,9 +684,12 @@ public class SecuritySchemeExtractorTests
     public void Extract_AddSecurityRequirement_ExternalResourceArgument_NotTakenAsSchemeName()
     {
         var source = """
-            options.AddSecurityRequirement(new OpenApiSecurityRequirement
+            builder.Services.AddSwaggerGen(options =>
             {
-                { new OpenApiSecuritySchemeReference("ApiKey", null, "https://example.com/shared.json"), [] }
+                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                {
+                    { new OpenApiSecuritySchemeReference("ApiKey", null, "https://example.com/shared.json"), [] }
+                });
             });
             """;
 

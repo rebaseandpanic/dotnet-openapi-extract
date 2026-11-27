@@ -1,0 +1,378 @@
+using System.Text.Json.Nodes;
+using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Diagnostics;
+using DotNetOpenApiExtract.Core.Tests.Harness;
+using DotNetOpenApiExtract.Core.Tests.SourceAnalysis;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.OpenApi;
+using DotNetOpenApiExtract.Core.SourceAnalysis;
+using Xunit;
+using static DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration.WalkHarness;
+
+namespace DotNetOpenApiExtract.Core.Tests.Contexts;
+
+/// <summary>
+/// The JSON options of the two serialization contexts read from the trace of the configuration (US-4, ПР-5,
+/// ПР-6): the context by the bound type of the options, the name of the options, the phases, the last
+/// applied value, the converters in execution order, and the rule of <c>--naming-policy</c>. The policy is
+/// seen on the property names: <c>ItemDto</c> of a controller (MVC) and <c>MinimalItemDto</c> of a typed
+/// <c>IResult</c> (HTTP).
+/// </summary>
+public class JsonOptionsOnTraceTests
+{
+    private const string Header = """
+        using System.Text.Json;
+        using System.Text.Json.Serialization;
+        using Microsoft.Extensions.Options;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var flag = builder.Environment.IsDevelopment();
+
+        """;
+
+    private const string Footer = """
+
+        var app = builder.Build();
+        app.MapControllers();
+        app.Run();
+        """;
+
+    /// <summary>The schema only the controllers (MVC) describe, and its property.</summary>
+    private const string Mvc = "OrderSummaryHttp";
+
+    /// <summary>The schema only a typed <c>IResult</c> (HTTP) describes, and its property.</summary>
+    private const string Http = "HttpOnlyLabel";
+
+    /// <summary>ModernApi built with <paramref name="body"/> as its Program.cs, the only file under the source root.</summary>
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) Build(
+        string body, string extra = "", JsonNamingPolicy? namingPolicy = null)
+    {
+        using var root = new TempDirectory();
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), Header + body + Footer + extra);
+        var (document, diagnostics) = VersionedDocumentHarness.BuildCollecting(onDiagnostic => new OpenApiDocumentOptions
+        {
+            AssemblyPath   = TestPaths.ModernApiDll,
+            XmlPath        = TestPaths.ModernApiXml,
+            SourceRoot     = root.Path,
+            OpenApiVersion = OpenApiSpecVersion.OpenApi3_1,
+            NamingPolicy   = namingPolicy,
+            OnDiagnostic   = onDiagnostic,
+        });
+        return (JsonNode.Parse(document.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_1, CancellationToken.None).GetAwaiter().GetResult())!, diagnostics);
+    }
+
+    private const string Camel = "camelCase";
+    private const string Snake = "snake_case";
+    private const string SnakeUpper = "SNAKE_CASE";
+    private const string Kebab = "kebab-case";
+
+    /// <summary>The naming policy the one property of the schema <paramref name="schema"/> is written in.</summary>
+    private static string ItemIdName(JsonNode document, string schema)
+    {
+        var name = (TraceBuild.At(document, $"/components/schemas/{schema}/properties") as JsonObject ?? []).Select(p => p.Key).Single();
+        return name.Contains('_') ? (name == name.ToUpperInvariant() ? SnakeUpper : Snake)
+            : name.Contains('-') ? Kebab
+            : char.IsLower(name[0]) ? Camel
+            : name;
+    }
+
+    private static List<ExtractionDiagnostic> JsonNotApplied(IEnumerable<ExtractionDiagnostic> diagnostics) =>
+        diagnostics.NotApplied().Where(d => d.Feature == "json").ToList();
+
+    // =========================================================================
+    // The name of the options (M044)
+    // =========================================================================
+
+    [Fact]
+    public void NamedRegistration_DoesNotTakeThePlaceOfTheWinner()
+    {
+        var (document, diagnostics) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>("internal", o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+        JsonNotApplied(diagnostics).Should().ContainSingle().Which.Subjects[0].Should().Be("foreign-name");
+    }
+
+    [Fact]
+    public void JwtBearer_IsKeyedByItsOwnName()
+    {
+        var (document, _) = Build("""
+            builder.Services.AddAuthentication().AddJwtBearer("MyScheme", o => o.Authority = "https://login.example.com");
+            builder.Services.AddSwaggerGen();
+            """);
+
+        TraceBuild.SchemeNames(document).Should().Contain("MyScheme");
+    }
+
+    // =========================================================================
+    // Two JsonOptions (M045)
+    // =========================================================================
+
+    [Fact]
+    public void OneHelperForBothContexts_GivesEachContextItsPolicy()
+    {
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => Json.Apply(o.JsonSerializerOptions, JsonNamingPolicy.SnakeCaseLower));
+            builder.Services.ConfigureHttpJsonOptions(o => Json.Apply(o.SerializerOptions, JsonNamingPolicy.KebabCaseLower));
+            """, """
+
+            static class Json
+            {
+                public static void Apply(JsonSerializerOptions options, JsonNamingPolicy policy) => options.PropertyNamingPolicy = policy;
+            }
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+        ItemIdName(document, Http).Should().Be(Kebab);
+    }
+
+    [Fact]
+    public void OptionsOfAnUnboundType_SetNeitherContext()
+    {
+        // JsonOptions without a using of its namespace: which of the two it is, is not known.
+        var (document, diagnostics) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.Configure<JsonOptions>(o => o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+        ItemIdName(document, Http).Should().Be(Camel);
+        diagnostics.OfCode(ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Should().ContainSingle();
+    }
+
+    // =========================================================================
+    // OptionsBuilder (M046)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("Configure")]
+    [InlineData("PostConfigure")]
+    public void AddOptionsConfigure_IsReadAsConfigure(string method)
+    {
+        var (document, _) = Build($$"""
+            builder.Services.AddControllers();
+            builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>().{{method}}(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+    }
+
+    [Fact]
+    public void AddOptionsBind_IsNotApplied()
+    {
+        var (document, diagnostics) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>().Bind(builder.Configuration.GetSection("Json"));
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+        JsonNotApplied(diagnostics).Should().ContainSingle().Which.Subjects[0].Should().Be("section-binding");
+    }
+
+    // =========================================================================
+    // Phases (M047)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("PostConfigure<Microsoft.AspNetCore.Mvc.JsonOptions>", "Configure<Microsoft.AspNetCore.Mvc.JsonOptions>", "JsonSerializerOptions", Mvc)]
+    [InlineData("PostConfigureAll<Microsoft.AspNetCore.Mvc.JsonOptions>", "Configure<Microsoft.AspNetCore.Mvc.JsonOptions>", "JsonSerializerOptions", Mvc)]
+    [InlineData("PostConfigure<Microsoft.AspNetCore.Http.Json.JsonOptions>", "Configure<Microsoft.AspNetCore.Http.Json.JsonOptions>", "SerializerOptions", Http)]
+    public void PostConfigureBeforeConfigure_RunsAfterIt(string post, string configure, string member, string schema)
+    {
+        var (document, _) = Build($$"""
+            builder.Services.AddControllers();
+            builder.Services.{{post}}(o => o.{{member}}.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            builder.Services.{{configure}}(o => o.{{member}}.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+            """);
+
+        ItemIdName(document, schema).Should().Be(Snake);
+    }
+
+    [Fact]
+    public void ConfigureAllAndPostConfigureAll_SetTheJsonOfTheirContext()
+    {
+        // M106 (б): …All are read like Configure and PostConfigure; PostConfigureAll runs after ConfigureAll.
+        var (document, _) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.PostConfigureAll<Microsoft.AspNetCore.Http.Json.JsonOptions>(o => o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseUpper);
+            builder.Services.ConfigureAll<Microsoft.AspNetCore.Http.Json.JsonOptions>(o => o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower);
+            """);
+
+        ItemIdName(document, Http).Should().Be(SnakeUpper);
+    }
+
+    [Fact]
+    public void PostConfigureOptionsClass_RunsAfterEveryConfigure()
+    {
+        var (document, _) = Build("""
+            builder.Services.AddTransient<IPostConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>, PostJson>();
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+            """, """
+
+            sealed class PostJson : IPostConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+            {
+                public void PostConfigure(string? name, Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+            }
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+    }
+
+    [Fact]
+    public void OptionsClassRegisteredTwice_IsReadAtEachRegistration()
+    {
+        var (document, _) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.ConfigureOptions<SnakeJson>();
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower);
+            builder.Services.ConfigureOptions<SnakeJson>();
+            """, """
+
+            sealed class SnakeJson : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+            {
+                public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+            }
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+    }
+
+    // =========================================================================
+    // --naming-policy (M048)
+    // =========================================================================
+
+    [Fact]
+    public void OnlyAnUnappliedWrite_LetsTheFlagStandIn()
+    {
+        // (а)
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => { if (flag) o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower; });
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Kebab);
+    }
+
+    [Fact]
+    public void AnAppliedSettingOfAnotherFieldOrContext_KeepsTheFlagOut()
+    {
+        // (б)
+        var (document, _) = Build("""
+            builder.Services.AddControllers();
+            builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.WriteIndented = true);
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+    }
+
+    [Fact]
+    public void PolicyLostByAnUnappliedWrite_IsTheDefault_WithOneWarning()
+    {
+        // (в)
+        var (document, diagnostics) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+                if (flag) { o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseUpper; }
+            });
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+        JsonNotApplied(diagnostics).Should().ContainSingle().Which.Message.Should().Contain("--naming-policy");
+        diagnostics.OfCode(ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void AppliedSettingInAHelperOutsideTheEntryPoint_KeepsTheFlagOut()
+    {
+        // (г)
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => Json.Indent(o.JsonSerializerOptions));
+            """, """
+
+            static class Json
+            {
+                public static void Indent(JsonSerializerOptions options) => options.WriteIndented = true;
+            }
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+    }
+
+    [Fact]
+    public void OnlyAnUnappliedWriteOutsideTheEntryPoint_LetsTheFlagStandIn()
+    {
+        // (д)
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => Json.Maybe(o.JsonSerializerOptions, flag));
+            """, """
+
+            static class Json
+            {
+                public static void Maybe(JsonSerializerOptions options, bool on)
+                {
+                    if (on) { options.WriteIndented = true; }
+                }
+            }
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Kebab);
+    }
+
+    // =========================================================================
+    // The last value wins (M049)
+    // =========================================================================
+
+    [Fact]
+    public void ConditionalWriteAfterTheUnconditional_MakesItUnknown_TheNextUnconditionalSetsItAgain()
+    {
+        var (unknown, diagnostics) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            if (flag) { builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower); }
+            """);
+        var (again, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            if (flag) { builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower); }
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseUpper);
+            """);
+
+        ItemIdName(unknown, Mvc).Should().Be(Camel);
+        JsonNotApplied(diagnostics).Should().ContainSingle();
+        ItemIdName(again, Mvc).Should().Be(SnakeUpper);
+    }
+
+    [Fact]
+    public void ForeignNameAfterTheUnconditional_KeepsItsValue()
+    {
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>("other", o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+    }
+
+    [Fact]
+    public void UnappliedConverter_IsNotAdded_AppliedOnesChangeInExecutionOrder()
+    {
+        const string source = """
+            var builder = WebApplication.CreateBuilder(args);
+            var flag = args.Length > 0;
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                if (flag) { o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.KebabCaseLower)); }
+                o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower));
+                o.JsonSerializerOptions.Converters.Insert(0, new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+            });
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, _ => { }).Mvc;
+
+        mvc.GlobalConverterEnumNamingPolicies.Select(p => p?.Policy).Should().Equal(JsonNamingPolicy.CamelCase, JsonNamingPolicy.SnakeCaseLower);
+    }
+}

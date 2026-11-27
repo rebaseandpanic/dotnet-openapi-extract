@@ -1,0 +1,364 @@
+using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Diagnostics;
+using DotNetOpenApiExtract.Core.Tests.SourceAnalysis;
+using DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration;
+using Xunit;
+using static DotNetOpenApiExtract.Core.Tests.SourceAnalysis.Configuration.WalkHarness;
+
+namespace DotNetOpenApiExtract.Core.Tests.Security;
+
+/// <summary>
+/// The security of the document read from the trace of the configuration: the schemes and requirements a
+/// form of the configuration sets reach the document when the walk proves it runs, and stay out of it,
+/// with one warning, when it does not (US-2, US-3, US-4, US-9, ПР-4…ПР-6).
+/// </summary>
+public class SecurityOnTraceTests
+{
+    private static readonly string Dll = ConditionalFormsFixture.Dll;
+
+    // =========================================================================
+    // Startup chosen by the environment (M038)
+    // =========================================================================
+
+    [Fact]
+    public void StartupWithEnvironmentMethods_GivesNoValueOfEitherAndOneWarningNamingBoth()
+    {
+        var (document, diagnostics) = TraceBuild.Fixture("StartupEnvironmentApi");
+
+        TraceBuild.SchemeNames(document).Should().NotContain(["Key", "DevKey"]);
+        var warning = diagnostics.NotApplied().Should().ContainSingle().Subject;
+        warning.SourceLocation.Should().Be(TraceBuild.Line("StartupEnvironmentApi", "Program.cs", "UseStartup<Startup>()"));
+        warning.Subjects[0].Should().Be("environment-methods");
+        warning.Subjects.Should().Contain(["ConfigureServices", "ConfigureDevelopmentServices"]);
+    }
+
+    [Fact]
+    public void StartupChosenInBranches_GivesNoValueOfEitherAndAWarningOnEachBranch()
+    {
+        var (document, diagnostics) = TraceBuild.Fixture("StartupBranchApi");
+
+        TraceBuild.SchemeNames(document).Should().NotContain(["DevStartupKey", "ProdStartupKey"]);
+        var warnings = diagnostics.NotApplied();
+        warnings.Should().OnlyContain(d => d.Subjects[0] == "conditional");
+        var dev = int.Parse(TraceBuild.Line("StartupBranchApi", "Program.cs", "UseStartup<DevStartup>").Split(':')[1]);
+        var prod = int.Parse(TraceBuild.Line("StartupBranchApi", "Program.cs", "UseStartup<ProdStartup>").Split(':')[1]);
+        warnings.Select(d => int.Parse(d.SourceLocation!.Split(':')[1])).Distinct().Should().HaveCount(2)
+            .And.Contain(l => l < dev && dev - l <= 2)
+            .And.Contain(l => l < prod && prod - l <= 2);
+    }
+
+    // =========================================================================
+    // Receivers of unknown and known exact type (M040)
+    // =========================================================================
+
+    [Fact]
+    public void VirtualCalls_ReadTheBodyOfAKnownExactTypeOnly()
+    {
+        var (document, diagnostics) = TraceBuild.Fixture("ReceiverFormsApi");
+
+        // Unknown exact type, directly and as a method group: no body is chosen.
+        TraceBuild.SchemeNames(document).Should().NotContain(["R_UnknownDirect", "R_UnknownGroup"]);
+        diagnostics.NotApplied().Where(d => d.Subjects[0] == "unknown-receiver").Should().HaveCount(2);
+        // The overriding body of a type created in a straight line or sealed, directly and as a group.
+        TraceBuild.Text(document, "/components/securitySchemes/R_Created/name").Should().Be("X-R-Created-Override");
+        TraceBuild.Text(document, "/components/securitySchemes/R_SealedDirect/name").Should().Be("X-R-SealedDirect-Override");
+        TraceBuild.Text(document, "/components/securitySchemes/R_SealedGroup/name").Should().Be("X-R-SealedGroup-Override");
+        // A static method group.
+        TraceBuild.Text(document, "/components/securitySchemes/R_StaticGroup/name").Should().Be("X-R-StaticGroup");
+    }
+
+    // =========================================================================
+    // Delegate variables (M042)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("F_DelegateLambda")]
+    [InlineData("F_DelegateAnonymous")]
+    [InlineData("F_DelegateGroup")]
+    [InlineData("F_DelegateHelper")]
+    [InlineData("F_DelegateHelperAnonymous")]
+    [InlineData("F_DelegateHelperGroup")]
+    [InlineData("F_DelegateChain")]
+    public void DelegateVariableWithOneValue_IsRead(string scheme)
+    {
+        // (а) a lambda, an anonymous method and a method group, in the entry point and in a helper;
+        // (г) a chain of ten variables in one body.
+        var (document, _) = TraceBuild.Fixture("TraversalFormsApi");
+
+        TraceBuild.Text(document, $"/components/securitySchemes/{scheme}/name").Should().Be($"X-{scheme.Replace('_', '-')}");
+        TraceBuild.Requirements(document).Should().Contain(r => r.Contains(scheme));
+    }
+
+    private const string StraightDelegate = """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Straight", Scheme("X-D-Straight"));
+        builder.Services.AddSwaggerGen(configure);
+        builder.Build().Run();
+        """;
+
+    public static TheoryData<string> DelegateWrittenAgain => new()
+    {
+        """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Written"));
+        configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Other"));
+        builder.Services.AddSwaggerGen(configure); // registration
+        builder.Build().Run();
+        """,
+        """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Written"));
+        configure += c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Other"));
+        builder.Services.AddSwaggerGen(configure); // registration
+        builder.Build().Run();
+        """,
+        """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Written"));
+        Replace(out configure);
+        builder.Services.AddSwaggerGen(configure); // registration
+        builder.Build().Run();
+        static void Replace(out Action<SwaggerGenOptions> a) => a = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Other"));
+        """,
+        // (в) a write through ref and through a ref alias
+        """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Written"));
+        Change(ref configure);
+        builder.Services.AddSwaggerGen(configure); // registration
+        builder.Build().Run();
+        static void Change(ref Action<SwaggerGenOptions> a) => a = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Other"));
+        """,
+        """
+        Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Written"));
+        ref var alias = ref configure;
+        alias = c => c.AddSecurityDefinition("D_Written", Scheme("X-D-Other"));
+        builder.Services.AddSwaggerGen(configure); // registration
+        builder.Build().Run();
+        """,
+    };
+
+    [Fact]
+    public void DelegateVariableWithOneValue_WithoutPdb_IsRead()
+    {
+        // (б) without the PDB the variable has no symbol: the one straight form is still read.
+        var (document, diagnostics) = TraceBuild.WithProgramWithoutPdb(Dll, ProgramHeader + StraightDelegate + SchemeFactory);
+
+        TraceBuild.SchemeNames(document).Should().Contain("D_Straight");
+        diagnostics.NotApplied().Should().BeEmpty();
+    }
+
+    [Theory]
+    [MemberData(nameof(DelegateWrittenAgain))]
+    public void DelegateVariableWrittenAgain_GivesNoSchemeAndOneWarningAtTheRegistration(string statements)
+    {
+        var program = ProgramHeader + statements + SchemeFactory;
+
+        foreach (var (document, diagnostics) in new[] { TraceBuild.WithProgram(Dll, program), TraceBuild.WithProgramWithoutPdb(Dll, program) })
+        {
+            TraceBuild.SchemeNames(document).Should().NotContain("D_Written");
+            diagnostics.NotApplied().Should().ContainSingle()
+                .Which.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
+        }
+    }
+
+    // =========================================================================
+    // The service collection of the host (M043)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("F_ServicesAlias")]
+    [InlineData("F_BuilderExtension")]
+    [InlineData("F_CollectionParameter")]
+    [InlineData("F_HostConfigureServices")]
+    public void HostCollectionReachedAnotherWay_GivesTheSchemeOfTheRegistration(string scheme)
+    {
+        var (document, _) = TraceBuild.Fixture("TraversalFormsApi");
+
+        TraceBuild.Text(document, $"/components/securitySchemes/{scheme}/type").Should().Be("apiKey");
+        TraceBuild.Text(document, $"/components/securitySchemes/{scheme}/in").Should().Be("header");
+        TraceBuild.Text(document, $"/components/securitySchemes/{scheme}/name").Should().Be($"X-{scheme.Replace('_', '-')}");
+    }
+
+    // =========================================================================
+    // The winner of the schemes and the requirements (M051)
+    // =========================================================================
+
+    [Fact]
+    public void DefinitionsInIfAndElse_GiveNeitherAndTwoWarnings()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                if (flag) { c.AddSecurityDefinition("A", Scheme("X-A")); } // if branch
+                else { c.AddSecurityDefinition("B", Scheme("X-B")); } // else branch
+                c.AddSecurityDefinition("Unconditional", Scheme("X-U"));
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().NotContain(["A", "B"]).And.Contain("Unconditional");
+        diagnostics.NotApplied().Should().HaveCount(2).And.OnlyContain(d => d.Feature == "security");
+        diagnostics.NotApplied().Select(d => d.SourceLocation).Should()
+            .BeEquivalentTo([ProgramLine(program, "// if branch"), ProgramLine(program, "// else branch")]);
+    }
+
+    [Fact]
+    public void UnappliedDefinitionBeforeTheApplied_MakesTheNameUnknown_AfterIt_ChangesNothing()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                if (flag) { c.AddSecurityDefinition("First", Scheme("X-Conditional")); }
+                c.AddSecurityDefinition("First", Scheme("X-Unconditional"));
+                c.AddSecurityDefinition("Second", Scheme("X-Unconditional"));
+                if (flag) { c.AddSecurityDefinition("Second", Scheme("X-Conditional")); }
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().NotContain("First");
+        TraceBuild.Text(document, "/components/securitySchemes/Second/name").Should().Be("X-Unconditional");
+        diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void JwtBearer_GoesBeforeTheExplicitDefinitions()
+    {
+        var program = ProgramHeader + """
+            if (flag) { builder.Services.AddAuthentication().AddJwtBearer("Conditional", o => { }); }
+            builder.Services.AddAuthentication().AddJwtBearer("Applied", o => { });
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.AddSecurityDefinition("Conditional", Scheme("X-Conditional"));
+                c.AddSecurityDefinition("Applied", Scheme("X-Applied"));
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        // An unapplied AddJwtBearer("X") before the explicit X: X is unknown.
+        TraceBuild.SchemeNames(document).Should().NotContain("Conditional");
+        // An applied AddJwtBearer("X") wins over the explicit X, which gives the warning of a duplicate.
+        TraceBuild.Text(document, "/components/securitySchemes/Applied/type").Should().Be("http");
+        diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle()
+            .Which.Subjects.Should().Equal("Applied");
+    }
+
+    [Fact]
+    public void UnappliedRequirement_IsNotAdded_TheOthersKeepTheirGroups()
+    {
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.AddSecurityDefinition("A", Scheme("X-A"));
+                c.AddSecurityDefinition("B", Scheme("X-B"));
+                c.AddSecurityDefinition("C", Scheme("X-C"));
+                c.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+                {
+                    [new OpenApiSecuritySchemeReference("A", document)] = [],
+                    [new OpenApiSecuritySchemeReference("B", document)] = [],
+                });
+                if (flag)
+                {
+                    c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("C", document)] = [] });
+                }
+                c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("B", document)] = [] });
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Requirements(document).Select(r => string.Join("+", r)).Should().Equal("A+B", "B");
+    }
+
+    // =========================================================================
+    // Registrations (M063, M106)
+    // =========================================================================
+
+    [Fact]
+    public void TryAddEnumerable_IsNotApplied_TheDefinitionsBeforeItStay()
+    {
+        var (document, diagnostics) = TraceBuild.Fixture("RegistrationScopeApi");
+
+        TraceBuild.SchemeNames(document).Should().NotContain("S_TryAdded").And.Contain("S_BeforeTryAdd");
+        diagnostics.NotApplied().Should().ContainSingle(d => d.Subjects[0] == "try-add")
+            .Which.SourceLocation.Should().Be(TraceBuild.Line("RegistrationScopeApi", "Program.cs", "TryAddEnumerable("));
+    }
+
+    [Fact]
+    public void RemoveAll_DropsTheSetReadBeforeIt_AndNotAfter()
+    {
+        var (document, _) = TraceBuild.Fixture("RegistrationScopeApi");
+
+        TraceBuild.SchemeNames(document).Should().NotContain("S_BeforeRemoveAll").And.Contain("S_AfterRemoveAll");
+    }
+
+    [Fact]
+    public void Replace_DropsTheSetReadBeforeIt_AndLeavesAnotherOptionsType()
+    {
+        var (document, _) = TraceBuild.Fixture("ReplaceScopeApi");
+
+        TraceBuild.SchemeNames(document).Should().NotContain("S_BeforeReplace").And.Contain("S_AfterReplace");
+        // The JSON of the controllers, set before the command, is another options type.
+        ConfigFormsBuild.At(document, "/components/schemas/ItemDto/properties/item_id").Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData("F_AddTransient")]
+    [InlineData("F_AddSingleton")]
+    [InlineData("F_AddScoped")]
+    [InlineData("F_ConfigureOptions")]
+    [InlineData("F_PostConfigureClass")]
+    public void OptionsClassRegistration_AppliesTheBodyOfTheClass(string scheme)
+    {
+        // (в) AddTransient, AddSingleton, AddScoped and ConfigureOptions; (д) IPostConfigureOptions.
+        var (document, _) = TraceBuild.Fixture("TraversalFormsApi");
+
+        TraceBuild.Text(document, $"/components/securitySchemes/{scheme}/name").Should().Be($"X-{scheme.Replace('_', '-')}");
+    }
+
+    [Fact]
+    public void ForeignCollection_DoesNotAffectTheWinner_UntrackedCollection_MakesTheNameUnknown()
+    {
+        // (г) a registration on new ServiceCollection() is proved to be another collection; one on a collection
+        // of untracked origin may reach the host's.
+        var program = ProgramHeader + """
+            new ServiceCollection().AddSwaggerGen(c => c.AddSecurityDefinition("S", Scheme("X-Foreign")));
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("S", Scheme("X-Host")));
+            IServiceCollection untracked = Collections.Of(builder);
+            untracked.AddSwaggerGen(c => c.AddSecurityDefinition("T", Scheme("X-Untracked")));
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("T", Scheme("X-Host")));
+            builder.Build().Run();
+
+            static class Collections
+            {
+                public static IServiceCollection Of(WebApplicationBuilder b) => b.Services;
+            }
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be("X-Host");
+        TraceBuild.SchemeNames(document).Should().NotContain("T");
+        diagnostics.NotApplied().Select(d => d.Subjects[0]).Should().BeEquivalentTo(["foreign-collection", "unknown-applicability"]);
+    }
+
+    [Fact]
+    public void PostConfigureBeforeConfigure_TheConfigureDefinitionWins()
+    {
+        // (е) the phase of PostConfigure is after every Configure, whatever the order of the calls.
+        var program = ProgramHeader + """
+            builder.Services.PostConfigure<SwaggerGenOptions>(c => c.AddSecurityDefinition("S", Scheme("X-Post")));
+            builder.Services.Configure<SwaggerGenOptions>(c => c.AddSecurityDefinition("S", Scheme("X-Configure")));
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be("X-Configure");
+        diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle()
+            .Which.Subjects.Should().Equal("S");
+    }
+}

@@ -22,12 +22,21 @@ public sealed class ConditionalFormsFixture
     public IReadOnlyList<ExtractionDiagnostic> WithoutPdb { get; }
 }
 
+/// <summary>The CallGraphApi fixture: repeated calls, a deep graph, recursion.</summary>
+public sealed class CallGraphFixture
+{
+    public CallGraphFixture() => Diagnostics = Build(TestPaths.FixtureDll("CallGraphApi"));
+
+    public IReadOnlyList<ExtractionDiagnostic> Diagnostics { get; }
+}
+
 /// <summary>
 /// The warnings of ПР-9 for configuration the walk reached but did not apply: one per unit (the decisive
 /// link and the area), at the decisive link — the link of the highest priority, the first from the entry
 /// point among equals — and the same on the path of degradation.
 /// </summary>
-public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) : IClassFixture<ConditionalFormsFixture>
+public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional, CallGraphFixture callGraph)
+    : IClassFixture<ConditionalFormsFixture>, IClassFixture<CallGraphFixture>
 {
     private static readonly string Dll = ConditionalFormsFixture.Dll;
 
@@ -472,5 +481,73 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
 
         notApplied.At(ProgramLine(program, "// json branch")).Should().ContainSingle().Which.Message.Should().Contain("--naming-policy");
         notApplied.At(ProgramLine(program, "// info branch")).Should().ContainSingle().Which.Message.Should().Contain("--title");
+    }
+
+    // =========================================================================
+    // Summaries of bodies (M031)
+    // =========================================================================
+
+    [Fact]
+    public void CallGraph_GivesOneWarningPerConditionalPlace()
+    {
+        callGraph.Diagnostics.NotApplied().Select(d => d.SourceLocation).Should().BeEquivalentTo(
+        [
+            "CallGraph.cs:215",   // (a) the condition of the deepest of 30 levels, each called twice
+            "Program.cs:22",      // (b) the helper called in the if branch
+            "Program.cs:25",      // (b) and in the else branch
+            "Program.cs:32",      // (c) the helper called first under a condition, then unconditionally
+            "Recursion.cs:12",    // (d) mutual recursion entered at Ping
+            "Recursion.cs:30",    // (d) and at Pong
+            "Recursion.cs:53",    // (e) the condition after the recursive call
+        ]);
+    }
+
+    /// <summary>
+    /// A Program.cs whose local functions <c>Level01</c> … <c>Level30</c> each call the next one twice;
+    /// the last one runs <paramref name="leaf"/>.
+    /// </summary>
+    private static string LocalFunctionGraph(string leaf)
+    {
+        var levels = Enumerable.Range(1, 29).Select(i => $"void Level{i:00}() {{ Level{i + 1:00}(); Level{i + 1:00}(); }}");
+        return ProgramHeader + "Level01();\nbuilder.Build().Run();\n\n" + string.Join("\n", levels) + "\n" + $$"""
+            void Level30()
+            {
+            {{leaf}}
+            }
+            """ + SchemeFactory;
+    }
+
+    [Fact]
+    public void LocalFunctionGraph_GivesOneWarningAtTheDeepestCondition()
+    {
+        // Ф8: the same graph of 30 levels made of local functions of the entry point, which capture the builder.
+        var program = LocalFunctionGraph("""
+                if (flag)
+                { // deepest condition
+                    builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("L_Deep", Scheme("X-L-Deep")));
+                }
+            """);
+
+        var diagnostics = BuildWithProgram(Dll, program);
+
+        diagnostics.NotApplied().Should().ContainSingle()
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// deepest condition"));
+    }
+
+    [Fact]
+    public void LocalFunctionGraphWithAnEarlyReadInItsLeaf_GivesOneWarningAtTheRead()
+    {
+        // Ф8: the leaf of the graph builds a service provider while the configuration runs and registers after
+        // it (ПР-7): its definition is not applied, one warning at the read, however many times the leaf runs.
+        var program = LocalFunctionGraph("""
+                var provider = builder.Services.BuildServiceProvider(); // early read
+                builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("E_Deep", Scheme("X-E-Deep")));
+            """);
+
+        var diagnostics = BuildWithProgram(Dll, program);
+
+        var warning = diagnostics.NotApplied().Should().ContainSingle().Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// early read"));
+        warning.Subjects.Should().Equal("early-read", "AddSecurityDefinition");
     }
 }

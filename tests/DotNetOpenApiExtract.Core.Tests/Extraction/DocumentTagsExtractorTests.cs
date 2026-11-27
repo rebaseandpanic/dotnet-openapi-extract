@@ -106,15 +106,18 @@ public class DocumentTagsExtractorTests
     public void Extract_RootExternalDocs_Extracted()
     {
         var source = """
-            c.SwaggerDoc("v1", new OpenApiInfo
+            builder.Services.AddSwaggerGen(c =>
             {
-                Title = "My API",
-                Version = "v1",
-                ExternalDocs = new OpenApiExternalDocs
+                c.SwaggerDoc("v1", new OpenApiInfo
                 {
-                    Url = new Uri("https://docs.example.com"),
-                    Description = "Full API documentation"
-                }
+                    Title = "My API",
+                    Version = "v1",
+                    ExternalDocs = new OpenApiExternalDocs
+                    {
+                        Url = new Uri("https://docs.example.com"),
+                        Description = "Full API documentation"
+                    }
+                });
             });
             """;
 

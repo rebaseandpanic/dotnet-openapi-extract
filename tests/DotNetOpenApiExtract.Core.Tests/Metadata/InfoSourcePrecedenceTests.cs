@@ -195,7 +195,6 @@ public class InfoSourcePrecedenceTests
         { TwoAddOpenApiDocuments, "/info/version", "1" },
         { OneDocumentInTwoCalls, "/info/title", "Public" },
         { OneDocumentInTwoCalls, "/info/description", "Public description" },
-        { NameNotAConstant, "/info/title", "Each" },
         // the first declared in the source, whichever method declares it
         { AddOpenApiBeforeSwaggerDoc, "/info/title", "Internal" },
         { ChainedAddOpenApi, "/info/title", "Public" },
@@ -252,6 +251,21 @@ public class InfoSourcePrecedenceTests
     /// The info of another document never fills a field of the document built: the document would describe
     /// the API of the other one (doe-83: the description of an operator API in the document of the public one).
     /// </summary>
+    [Fact]
+    public void SwaggerDocInALoop_MakesTheChoiceOfTheDocumentUnknown()
+    {
+        // ИНВ-1 (б), (ж): the SwaggerDoc of the loop runs only under its condition and could be the first one
+        // declared, so no field of the info comes from the source — the title is the default of the assembly —
+        // and one warning of the area info stands on the body of the loop.
+        var (document, diagnostics) = ConfigFormsBuild.BuildWithSources(("Program.cs", NameNotAConstant));
+
+        ConfigFormsBuild.At(document, "/info/title")!.GetValue<string>().Should().Be("ModernApi");
+        var warning = diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied).Should().ContainSingle().Subject;
+        warning.Feature.Should().Be("info");
+        warning.SourceLocation.Should().Be("Program.cs:5", "the statement of the loop");
+        warning.Subjects.Should().Equal("conditional", "SwaggerDoc");
+    }
+
     [Theory]
     [MemberData(nameof(FieldsOfAnotherDocument))]
     public void InfoField_OfAnotherDocument_IsNotRead(string program, string pointer)

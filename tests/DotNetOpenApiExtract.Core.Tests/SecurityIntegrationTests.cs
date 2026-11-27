@@ -29,11 +29,14 @@ public class SecurityIntegrationTests
         File.WriteAllText(
             Path.Combine(tempDir.Path, "Program.cs"),
             """
-            options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+            builder.Services.AddSwaggerGen(options =>
             {
-                Type = SecuritySchemeType.Http,
-                Scheme = "bearer",
-                BearerFormat = "JWT"
+                options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+                {
+                    Type = SecuritySchemeType.Http,
+                    Scheme = "bearer",
+                    BearerFormat = "JWT"
+                });
             });
             """);
 
