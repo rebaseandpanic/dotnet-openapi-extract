@@ -87,7 +87,7 @@ internal sealed class CallTargets
     /// </summary>
     public bool LeadsOutsideCompilation(InvocationExpressionSyntax invocation)
     {
-        if (InvocationMatcher.GetSimpleMethodName(invocation.Expression) is not { } name)
+        if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name)
             return false;
         var methods = TargetMethodsOfAssembly();
         return invocation.Expression switch
@@ -201,7 +201,7 @@ internal sealed class CallTargets
     /// </summary>
     public IEnumerable<SyntaxNode> MatchingDeclarations(ExpressionSyntax expression, int arguments)
     {
-        var name = InvocationMatcher.GetSimpleMethodName(expression);
+        var name = ConfigurationSurface.MethodName(expression);
         if (name == null)
             return [];
 

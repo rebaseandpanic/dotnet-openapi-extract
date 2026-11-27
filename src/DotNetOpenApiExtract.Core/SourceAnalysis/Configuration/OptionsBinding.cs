@@ -117,7 +117,7 @@ internal static class OptionsBinding
     /// </summary>
     public static IReadOnlyList<OptionsClassBody> ClassBodies(InvocationExpressionSyntax invocation, CSharpCompilation compilation)
     {
-        var name = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
+        var name = ConfigurationSurface.MethodName(invocation.Expression);
         var (classType, service) = ClassAndService(invocation);
         if (classType == null)
             return [];
@@ -159,7 +159,7 @@ internal static class OptionsBinding
             .ToList();
 
         // ConfigureOptions<T>(): T itself.
-        if (InvocationMatcher.GetSimpleMethodName(invocation.Expression) == "ConfigureOptions")
+        if (ConfigurationSurface.MethodName(invocation.Expression) == "ConfigureOptions")
             return (typeArguments.FirstOrDefault(), null);
 
         foreach (var pair in descriptors.Prepend(typeArguments))
@@ -277,7 +277,7 @@ internal static class OptionsBinding
 
         var written = member.Expression switch
         {
-            InvocationExpressionSyntax resolution when InvocationMatcher.GetSimpleMethodName(resolution.Expression) is { } method
+            InvocationExpressionSyntax resolution when ConfigurationSurface.MethodName(resolution.Expression) is { } method
                                                        && ConfigurationSurface.ServiceResolutions.Contains(method) =>
                 resolution.Expression switch
                 {

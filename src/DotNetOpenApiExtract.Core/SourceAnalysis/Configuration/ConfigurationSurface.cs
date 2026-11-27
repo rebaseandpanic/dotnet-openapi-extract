@@ -360,6 +360,16 @@ internal static class ConfigurationSurface
     public static SurfaceEntry? Find(ReceiverKind receiver, string name) =>
         ByReceiverAndName[(receiver, name)].FirstOrDefault();
 
+    /// <summary>
+    /// The simple name of the method a call expression names: <c>M</c> of <c>M(…)</c>, <c>x.M(…)</c>,
+    /// <c>M&lt;T&gt;(…)</c>, and of <c>x?.M(…)</c>, whose expression is a member binding.
+    /// </summary>
+    public static string? MethodName(ExpressionSyntax expression) => expression switch
+    {
+        MemberBindingExpressionSyntax binding => binding.Name.Identifier.Text,
+        _ => InvocationMatcher.GetSimpleMethodName(expression),
+    };
+
     /// <summary>Whether <paramref name="name"/> is the name of any call of the surface.</summary>
     public static bool IsSurfaceName(string name) => Entries.Any(e => e.Name == name);
 
@@ -390,7 +400,7 @@ internal static class ConfigurationSurface
         ReceiverKind? tracedReceiver,
         OptionsKind? tracedOptions)
     {
-        if (InvocationMatcher.GetSimpleMethodName(invocation.Expression) is not { } name)
+        if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name)
             return null;
 
         if (symbol != null)
@@ -466,7 +476,7 @@ internal static class ConfigurationSurface
     /// </summary>
     private static (OptionsKind? Options, bool Deferred)? OptionsServiceOf(InvocationExpressionSyntax invocation, IMethodSymbol? symbol)
     {
-        if (InvocationMatcher.GetSimpleMethodName(invocation.Expression) == "ConfigureOptions")
+        if (ConfigurationSurface.MethodName(invocation.Expression) == "ConfigureOptions")
             return (null, false);
 
         // Type arguments of the call itself, then of a ServiceDescriptor factory in its arguments.
@@ -523,6 +533,7 @@ internal static class ConfigurationSurface
         invocation.Expression switch
         {
             MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList.Arguments,
+            MemberBindingExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList.Arguments,
             GenericNameSyntax generic => generic.TypeArgumentList.Arguments,
             _ => [],
         };
@@ -623,7 +634,7 @@ internal static class ConfigurationSurface
 
         var value = ObjectCreations.Unwrap(argument);
         return value is InvocationExpressionSyntax invocation
-               && InvocationMatcher.GetSimpleMethodName(invocation.Expression) is "GetSection" or "GetRequiredSection"
+               && ConfigurationSurface.MethodName(invocation.Expression) is "GetSection" or "GetRequiredSection"
                || value is MemberAccessExpressionSyntax { Name.Identifier.Text: "Configuration" }
                || value is IdentifierNameSyntax { Identifier.Text: "Configuration" or "configuration" };
     }

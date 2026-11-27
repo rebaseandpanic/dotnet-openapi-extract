@@ -687,7 +687,7 @@ internal sealed class ConfigurationWalker
         if (symbol is { IsExtensionMethod: true, ReducedFrom: null })
             return Peek(first.Expression) is var bound and not UnknownValue ? bound : receiver;
         if (symbol == null && receiver is UnknownValue && Peek(first.Expression) is ReceiverValue traced
-            && InvocationMatcher.GetSimpleMethodName(invocation.Expression) is { } name
+            && ConfigurationSurface.MethodName(invocation.Expression) is { } name
             && ConfigurationSurface.Find(traced.Kind, name) != null)
             return traced;
         return receiver;
@@ -696,7 +696,7 @@ internal sealed class ConfigurationWalker
     /// <summary>A call that is neither of the surface nor of the project: a method of another assembly, or one that does not bind.</summary>
     private TracedValue EvalOtherCall(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver)
     {
-        var name = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
+        var name = ConfigurationSurface.MethodName(invocation.Expression);
 
         // A configuration call that does not bind on a receiver the walk did not trace is not recognized
         // by its name (ПР-8) — unless a compiler error of the binding class stands on it or its receiver
@@ -1051,7 +1051,7 @@ internal sealed class ConfigurationWalker
                 return false;
 
             EvalArguments(invocation, delegates: false);
-            var name = InvocationMatcher.GetSimpleMethodName(invocation.Expression)!;
+            var name = ConfigurationSurface.MethodName(invocation.Expression)!;
             RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.NotCompiled, Subjects: [name]),
                 invocation, name, ActionKind.Registration, [], field: null, options: null, []);
             return true;
@@ -1411,7 +1411,7 @@ internal sealed class ConfigurationWalker
     }
 
     private static string RegistrationName(OptionsRef options) =>
-        InvocationMatcher.GetSimpleMethodName(((InvocationExpressionSyntax)options.Registration).Expression) ?? string.Empty;
+        ConfigurationSurface.MethodName(((InvocationExpressionSyntax)options.Registration).Expression) ?? string.Empty;
 
     /// <summary>The root expression of a member chain and the member names from it (<c>o.A.B</c> → <c>o</c>, [A, B]).</summary>
     private static (ExpressionSyntax? Root, List<string> Path) RootOf(ExpressionSyntax target)
