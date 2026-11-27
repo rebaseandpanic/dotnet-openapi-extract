@@ -235,7 +235,8 @@ internal static class OptionsBinding
         }
 
         // IConfigureNamedOptions<T> is deferred for its T (US-8): the Configure of its base IConfigureOptions<T>
-        // is not read either. The options of other types the class configures are read.
+        // is not read either. Its PostConfigure of the same T (IPostConfigureOptions<T>), and the options of
+        // other types the class configures, are read.
         var named = type.AllInterfaces
             .Where(i => i.Name == "IConfigureNamedOptions" && ConfigurationSurface.OptionsInterfaceOfSymbol(i) is { } shape && shape.Deferred)
             .Select(i => ConfigurationSurface.OptionsInterfaceOfSymbol(i)!.Value.Options)
@@ -244,7 +245,8 @@ internal static class OptionsBinding
         var bodies = new List<OptionsClassBody>();
         foreach (var implemented in interfaces)
         {
-            if (ConfigurationSurface.OptionsInterfaceOfSymbol(implemented) is not { Deferred: false } shape || named.Contains(shape.Options))
+            if (ConfigurationSurface.OptionsInterfaceOfSymbol(implemented) is not { Deferred: false } shape
+                || shape.Phase == OptionsPhase.Configure && named.Contains(shape.Options))
                 continue;
             var (method, _) = MethodOf(shape.Phase);
             var member = implemented.GetMembers(method).OfType<IMethodSymbol>().FirstOrDefault();

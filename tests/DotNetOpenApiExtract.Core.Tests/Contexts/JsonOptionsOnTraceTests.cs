@@ -577,4 +577,31 @@ public class JsonOptionsOnTraceTests
         warning.Subjects.Should().Equal("unreadable-delegate", "Configure");
         warning.Message.Should().Contain("--naming-policy");
     }
+
+    [Fact]
+    public void NamedConfigureWithAPostConfigureOfTheSameOptions_ReadsThePostConfigure()
+    {
+        // US-4, US-8 (Р11): only the named Configure of the class is deferred; its PostConfigure of the same MVC
+        // JSON options is a phase of its own and is read.
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), """
+            using System.Text.Json;
+            using Microsoft.Extensions.Options;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.ConfigureOptions<Phases>();
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+
+            sealed class Phases : IConfigureNamedOptions<Microsoft.AspNetCore.Mvc.JsonOptions>, IPostConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+            {
+                public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) => Configure(Options.DefaultName, o);
+                public void Configure(string? name, Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.WriteIndented = true;
+                public void PostConfigure(string? name, Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+            }
+            """);
+
+        TraceBuild.At(document, "/components/schemas/ItemDto/properties/item_id").Should().NotBeNull();
+    }
 }
