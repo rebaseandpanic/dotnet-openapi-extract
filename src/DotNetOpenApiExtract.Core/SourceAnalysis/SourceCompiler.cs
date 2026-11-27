@@ -128,9 +128,22 @@ public static class SourceCompiler
         var parseOptions = new CSharpParseOptions(
             record.LanguageVersion ?? LanguageVersion.Latest,
             preprocessorSymbols: record.PreprocessorSymbols ?? []);
-        var syntaxTrees = record.Files
-            .Select(file => CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, path: file))
-            .ToList();
+        // A source file that cannot be read is left out on its own: the other files and the state the
+        // build record established stay.
+        var syntaxTrees = new List<SyntaxTree>();
+        foreach (var file in record.Files)
+        {
+            string text;
+            try
+            {
+                text = File.ReadAllText(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+            syntaxTrees.Add(CSharpSyntaxTree.ParseText(text, parseOptions, path: file));
+        }
         var options = new CSharpCompilationOptions(
             hasEntryPoint ? OutputKind.ConsoleApplication : OutputKind.DynamicallyLinkedLibrary,
             nullableContextOptions: NullableContextOptions.Enable);

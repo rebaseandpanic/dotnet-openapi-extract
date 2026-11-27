@@ -2780,6 +2780,22 @@ public sealed class OpenApiDocumentBuilder
             //    its PDB confirms them, else every file under the source root — with the build's symbols,
             //    against the assemblies the loader resolved without the target itself.
             var record = BuildRecord.Read(options.AssemblyPath, sourceRoot);
+            // Without a PDB that confirms the compiled files, every file under the source root is taken as
+            // compiled into the assembly: one warning says the document may describe files it does not
+            // contain. It is reported as soon as the record is read, so a later failure cannot drop it.
+            if (UnconfirmedReason(record.State) is { } reason)
+            {
+                diagnostics.Report(new ExtractionDiagnostic
+                {
+                    Code     = ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed,
+                    Message  = $"{UnconfirmedText(record.State)}, so the files compiled into the assembly are not confirmed: every source file " +
+                               "under the source root is read as compiled, without generated files. A file the assembly does not contain " +
+                               "can then add configuration to the document. Keep the portable PDB next to the assembly and pass " +
+                               "--source-root as the project directory it was built from.",
+                    Subjects = [reason],
+                });
+            }
+
             var compilationResult = SourceCompiler.Compile(sourceRoot, record, loader.Resolution, loader.Assembly.EntryPoint != null);
 
             // The PDB matches several sets of files equally well and their content does not decide: any
@@ -2799,21 +2815,6 @@ public sealed class OpenApiDocumentBuilder
                     Subjects = [.. names],
                 });
                 return new SourceAnalysisContext(compilationResult, entryPointNode: null, record, configurationReadable: false);
-            }
-
-            // Without a PDB that confirms the compiled files, every file under the source root is taken as
-            // compiled into the assembly: one warning says the document may describe files it does not contain.
-            if (UnconfirmedReason(record.State) is { } reason)
-            {
-                diagnostics.Report(new ExtractionDiagnostic
-                {
-                    Code     = ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed,
-                    Message  = $"{UnconfirmedText(record.State)}, so the files compiled into the assembly are not confirmed: every source file " +
-                               "under the source root is read as compiled, without generated files. A file the assembly does not contain " +
-                               "can then add configuration to the document. Keep the portable PDB next to the assembly and pass " +
-                               "--source-root as the project directory it was built from.",
-                    Subjects = [reason],
-                });
             }
 
             // A compiled file edited after the build is still read: the PDB keeps only its checksum, not the
