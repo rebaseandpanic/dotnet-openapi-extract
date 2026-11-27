@@ -69,7 +69,7 @@ public sealed class BuildRecordSelectionTests
     // ── M006: the state table and source.compiled-files-unconfirmed ──────────
 
     [Fact]
-    public void UnconfirmedStates_GiveOneWarningEach_WithoutLocationOrFeature_AndDistinctReasons()
+    public void UnconfirmedStates_GiveOneWarningEach_WithoutLocationOrFeature_WithTheirReason()
     {
         using var withoutPdb = BuildOutputVariants.CopyOf(TestPaths.StrayEntryApiDll).WithoutPdb();
         using var noMatchRoot = SourceRoot(("Unrelated.cs", "internal static class Unrelated { }\n"));
@@ -79,16 +79,13 @@ public sealed class BuildRecordSelectionTests
         var noMatch = Unconfirmed(Build(TestPaths.StrayEntryApiDll, noMatchRoot.Path).Diagnostics);
         var partial = Unconfirmed(Build(TestPaths.StrayEntryApiDll, partialRoot.Path).Diagnostics);
 
-        foreach (var warnings in new[] { noPdb, noMatch, partial })
+        foreach (var (warnings, reason) in new[] { (noPdb, "no-pdb"), (noMatch, "no-match"), (partial, "partial-match") })
         {
             var warning = warnings.Should().ContainSingle().Subject;
             warning.SourceLocation.Should().BeNull();
             warning.Feature.Should().BeNullOrEmpty();
-            warning.Subjects.Should().ContainSingle();
+            warning.Subjects.Should().Equal(reason);
         }
-
-        new[] { noPdb[0].Subjects[0], noMatch[0].Subjects[0], partial[0].Subjects[0] }
-            .Should().OnlyHaveUniqueItems();
     }
 
     [Fact]
