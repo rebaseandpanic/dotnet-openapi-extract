@@ -312,6 +312,16 @@ public class MultiStatementValueTests
         },
         {
             $"""
+            var info = new OpenApiInfo {"{"} Title = "Before", Version = "1" {"}"};
+            Array.ForEach(new[] {"{"} 0 {"}"}, _ => info.Title = "T"); // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Before", "T"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
             var scheme = new OpenApiSecurityScheme {"{"} Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-S" {"}"};
             Mutate(ref scheme); // MARK
             c.AddSecurityDefinition("S", scheme);

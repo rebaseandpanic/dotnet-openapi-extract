@@ -2156,12 +2156,37 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void EscapeArguments(InvocationExpressionSyntax invocation)
     {
-        var handed = invocation.ArgumentList.Arguments.Select(a => ValueOfPath(a.Expression)).Where(v => ValueStore.Deref(v) is ReferenceValue).ToList();
+        // An object goes there as an argument, or in what a delegate it is handed captures.
+        var handed = invocation.ArgumentList.Arguments
+            .SelectMany(a => DelegateOf(a.Expression) is { } lambda ? CapturedBy(lambda) : Enumerable.Repeat(ValueOfPath(a.Expression), 1))
+            .Where(v => ValueStore.Deref(v) is ReferenceValue).ToList();
         if (handed.Count == 0)
             return;
         var failure = new FailedValue(invocation, ValueFailureKind.Escaped);
         foreach (var tracked in ValueStore.Reached(handed).ToList())
             Write(tracked, tracked.State.Escaped(failure));
+    }
+
+    /// <summary>The lambda an argument is: written there, or the one value of a local delegate variable.</summary>
+    private AnonymousFunctionExpressionSyntax? DelegateOf(ExpressionSyntax argument) => ObjectView.Strip(argument) switch
+    {
+        AnonymousFunctionExpressionSyntax lambda => lambda,
+        IdentifierNameSyntax variable when Model(variable.SyntaxTree)?.GetSymbolInfo(variable).Symbol is ILocalSymbol local
+                                           && _targets.SingleValue(variable, local) is { } single => ObjectView.Strip(single) as AnonymousFunctionExpressionSyntax,
+        _ => null,
+    };
+
+    /// <summary>The values of the variables <paramref name="lambda"/> reads from the code around it.</summary>
+    private IEnumerable<TracedValue> CapturedBy(AnonymousFunctionExpressionSyntax lambda)
+    {
+        var model = Model(lambda.SyntaxTree);
+        foreach (var identifier in lambda.Body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+        {
+            if (model?.GetSymbolInfo(identifier).Symbol is not (ILocalSymbol or IParameterSymbol) symbol
+                || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
+                continue;
+            yield return Lookup(identifier);
+        }
     }
 
     /// <summary>The state of every object the walk follows, before code that may not run.</summary>
