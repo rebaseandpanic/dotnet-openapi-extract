@@ -464,9 +464,11 @@ public sealed class OpenApiDocumentBuilder
     private static ContextJson ResolveContextJson(
         JsonContextOptions context, JsonOptionsExtractionResult all, JsonNamingPolicy? fallbackNamingPolicy)
     {
-        var anyConfigured = all.Mvc.IsConfigured || all.Http.IsConfigured;
+        // The CLI policy stands in only where the configuration applies no setting of JSON at all, in either
+        // context; a policy left unknown by a setting that may run is the default one (ПР-6).
+        var anyApplied = all.Mvc.HasAppliedSetting || all.Http.HasAppliedSetting;
         var naming = context.PropertyNamingPolicy
-            ?? (anyConfigured ? null : fallbackNamingPolicy)
+            ?? (anyApplied ? null : fallbackNamingPolicy)
             ?? JsonNamingPolicy.CamelCase;
         return new ContextJson(naming, context.DictionaryKeyPolicy ?? naming);
     }

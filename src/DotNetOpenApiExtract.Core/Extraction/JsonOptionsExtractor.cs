@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 using static DotNetOpenApiExtract.Core.SourceAnalysis.TypeSyntaxHelper;
 
 namespace DotNetOpenApiExtract.Core.Extraction;
@@ -54,6 +55,13 @@ public sealed class JsonContextOptions
         || DefaultIgnoreCondition != null
         || NumberHandling != null
         || GlobalConverterTypeNames.Count > 0;
+
+    /// <summary>
+    /// Whether the configuration applies at least one setting of the serializer options of this context —
+    /// any setting, wherever it is written, whatever its value: kept apart from the values above, which
+    /// may be unknown although a setting was applied.
+    /// </summary>
+    internal bool HasAppliedSetting { get; init; }
 
 }
 
@@ -116,15 +124,28 @@ public sealed class JsonOptionsExtractionResult
 }
 
 /// <summary>
-/// Extracts JSON serializer options from <c>ConfigureHttpJsonOptions</c> or
-/// <c>AddJsonOptions</c> registrations in the entry-point source.
-/// Returns an empty result when the context is unavailable or no options are registered.
+/// Reads the JSON serializer options of the two serialization contexts of ASP.NET Core from the one trace
+/// of the configuration (<see cref="SourceAnalysisContext"/>): the entry point, the methods of the project
+/// it calls, a startup type and the options classes it registers.
 /// </summary>
 /// <remarks>
-/// All analysis is purely syntactic. The lambda parameter name is arbitrary — patterns are
-/// matched on the property-access chain (e.g. <c>.SerializerOptions.PropertyNamingPolicy</c>),
-/// not on the root identifier. Non-literal (variable, config-sourced) values are skipped with
-/// a warning written to <c>stderr</c>.
+/// <para>
+/// The settings are the writes of the serializer options of <c>Microsoft.AspNetCore.Mvc.JsonOptions</c>
+/// (<c>AddJsonOptions</c>, <c>Configure&lt;Mvc.JsonOptions&gt;</c>, …: the controllers) and of
+/// <c>Microsoft.AspNetCore.Http.Json.JsonOptions</c> (<c>ConfigureHttpJsonOptions</c>,
+/// <c>Configure&lt;Http.Json.JsonOptions&gt;</c>, …: typed <c>IResult</c> bodies), wherever the options object
+/// or its serializer options are passed. The context is chosen by the bound type of the options, not by
+/// a name; options whose type does not bind give <c>json-options.non-literal-setting</c> and are applied
+/// to neither context.
+/// </para>
+/// <para>
+/// Writes apply in the order the options run them — every <c>Configure</c> in execution order, then every
+/// <c>PostConfigure</c>: a scalar setting takes the last applied value; converters are added, inserted
+/// and cleared in that order. A write the trace does not apply leaves the setting unknown until the next
+/// applied one, and an unapplied converter is not added; its warning comes from the emitter of the
+/// configuration. A write proved to configure other options (another name, another collection) takes no
+/// part. A value that is not a literal is reported (<c>json-options.non-literal-setting</c>).
+/// </para>
 /// </remarks>
 public static class JsonOptionsExtractor
 {
@@ -133,8 +154,7 @@ public static class JsonOptionsExtractor
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Extracts JSON serializer options from <c>ConfigureHttpJsonOptions</c> or
-    /// <c>AddJsonOptions</c> registrations in the entry-point source.
+    /// Extracts the JSON serializer options the configuration of <paramref name="context"/> applies.
     /// Returns an empty result when the context is unavailable or no options are registered.
     /// </summary>
     public static JsonOptionsExtractionResult Extract(SourceAnalysisContext context)
@@ -155,263 +175,216 @@ public static class JsonOptionsExtractor
         if (!context.IsAvailable || context.EntryPointNode == null)
             return new JsonOptionsExtractionResult();
 
-        // ConfigureHttpJsonOptions: o => o.SerializerOptions.X = ...
-        var http = ExtractContext(context, "ConfigureHttpJsonOptions", "SerializerOptions", onDiagnostic);
-        // AddControllers().AddJsonOptions: o => o.JsonSerializerOptions.X = ...
-        var mvc = ExtractContext(context, "AddJsonOptions", "JsonSerializerOptions", onDiagnostic);
+        var mvc = new ContextReader();
+        var http = new ContextReader();
+        foreach (var traced in context.Trace.InApplicationOrder(OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.JsonUnknownContext))
+        {
+            if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: { } field } action
+                || traced.Verdict.Kind == VerdictKind.Foreign
+                || SettingOf(field) is not { } setting)
+                continue;
 
+            if (action.Options!.Kind == OptionsKind.JsonUnknownContext)
+            {
+                if (traced.Verdict.Kind == VerdictKind.Applied)
+                    WarnUnknownContext(onDiagnostic, setting, action);
+                continue;
+            }
+
+            var reader = action.Options.Kind == OptionsKind.MvcJson ? mvc : http;
+            reader.Apply(setting, traced, context, onDiagnostic);
+        }
+
+        var mvcOptions = mvc.Result();
+        var httpOptions = http.Result();
 #pragma warning disable CS0618 // the merged view is kept for compatibility
         return new JsonOptionsExtractionResult
         {
-            Mvc  = mvc,
-            Http = http,
-            PropertyNamingPolicy     = mvc.PropertyNamingPolicy ?? http.PropertyNamingPolicy,
-            DictionaryKeyPolicy      = mvc.DictionaryKeyPolicy ?? http.DictionaryKeyPolicy,
-            DefaultIgnoreCondition   = mvc.DefaultIgnoreCondition ?? http.DefaultIgnoreCondition,
-            NumberHandling           = mvc.NumberHandling ?? http.NumberHandling,
-            GlobalConverterTypeNames = [.. http.GlobalConverterTypeNames, .. mvc.GlobalConverterTypeNames],
+            Mvc  = mvcOptions,
+            Http = httpOptions,
+            PropertyNamingPolicy     = mvcOptions.PropertyNamingPolicy ?? httpOptions.PropertyNamingPolicy,
+            DictionaryKeyPolicy      = mvcOptions.DictionaryKeyPolicy ?? httpOptions.DictionaryKeyPolicy,
+            DefaultIgnoreCondition   = mvcOptions.DefaultIgnoreCondition ?? httpOptions.DefaultIgnoreCondition,
+            NumberHandling           = mvcOptions.NumberHandling ?? httpOptions.NumberHandling,
+            GlobalConverterTypeNames = [.. httpOptions.GlobalConverterTypeNames, .. mvcOptions.GlobalConverterTypeNames],
         };
 #pragma warning restore CS0618
     }
 
-    /// <summary>
-    /// Reads every registration of one context (<paramref name="methodName"/>) in source order;
-    /// a later assignment of the same option wins.
-    /// </summary>
-    private static JsonContextOptions ExtractContext(
-        SourceAnalysisContext context,
-        string methodName,
-        string serializerOptionsPropertyName,
-        Action<ExtractionDiagnostic>? onDiagnostic)
+    /// <summary>The serializer options member of each options type: <c>o.JsonSerializerOptions</c>, <c>o.SerializerOptions</c>.</summary>
+    private static readonly string[] SerializerMembers = ["JsonSerializerOptions", "SerializerOptions"];
+
+    /// <summary>The setting a write of <paramref name="field"/> (the member path from the options) sets: the member of the serializer options.</summary>
+    private static string? SettingOf(string field) =>
+        field.Split('.') is [var member, var setting] && SerializerMembers.Contains(member, StringComparer.Ordinal) ? setting : null;
+
+    /// <summary>The settings of one context as its writes apply, in the order the options run them.</summary>
+    private sealed class ContextReader
     {
-        JsonNamingPolicy? propertyNamingPolicy = null;
-        JsonNamingPolicy? dictionaryKeyPolicy = null;
-        JsonIgnoreCondition? defaultIgnoreCondition = null;
-        JsonNumberHandling? numberHandling = null;
-        var converterTypeNames = new List<string>();
-        var converterPolicies = new List<EnumConverterNaming?>();
+        private JsonNamingPolicy? _propertyNamingPolicy;
+        private JsonNamingPolicy? _dictionaryKeyPolicy;
+        private JsonIgnoreCondition? _defaultIgnoreCondition;
+        private JsonNumberHandling? _numberHandling;
+        private readonly List<(string Type, EnumConverterNaming? Policy)> _converters = [];
+        private bool _applied;
 
-        foreach (var invocation in InvocationMatcher.FindInvocations(context, methodName))
+        public JsonContextOptions Result() => new()
         {
-            var lambda = ExtractLambdaBody(invocation);
-            if (lambda == null) continue;
+            PropertyNamingPolicy     = _propertyNamingPolicy,
+            DictionaryKeyPolicy      = _dictionaryKeyPolicy,
+            DefaultIgnoreCondition   = _defaultIgnoreCondition,
+            NumberHandling           = _numberHandling,
+            GlobalConverterTypeNames = _converters.Select(c => c.Type).ToList(),
+            GlobalConverterEnumNamingPolicies = _converters.Select(c => c.Policy).ToList(),
+            HasAppliedSetting        = _applied,
+        };
 
-            ParseOptionsBody(lambda, serializerOptionsPropertyName,
-                ref propertyNamingPolicy,
-                ref dictionaryKeyPolicy,
-                ref defaultIgnoreCondition,
-                ref numberHandling,
-                converterTypeNames,
-                converterPolicies,
-                context,
-                onDiagnostic);
+        public void Apply(string setting, TracedAction traced, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+        {
+            var applied = traced.Verdict.Kind == VerdictKind.Applied;
+            if (setting == "Converters")
+            {
+                // An unapplied change of the converters is not made.
+                if (applied && traced.Action.Node is InvocationExpressionSyntax invocation)
+                {
+                    _applied = true;
+                    ChangeConverters(invocation, traced.Action.View, context, onDiagnostic);
+                }
+                return;
+            }
+
+            if (traced.Action.Node is not AssignmentExpressionSyntax assignment)
+                return;
+            if (!applied)
+            {
+                // It may run: the setting is unknown until the next applied write.
+                Set(setting, null);
+                return;
+            }
+
+            _applied = true;
+            switch (setting)
+            {
+                case "PropertyNamingPolicy":
+                    _propertyNamingPolicy = ParseNamingPolicy(assignment.Right);
+                    if (_propertyNamingPolicy == null)
+                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                    break;
+                case "DictionaryKeyPolicy":
+                    _dictionaryKeyPolicy = ParseNamingPolicy(assignment.Right);
+                    if (_dictionaryKeyPolicy == null)
+                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                    break;
+                case "DefaultIgnoreCondition":
+                    _defaultIgnoreCondition = ParseIgnoreCondition(assignment.Right);
+                    if (_defaultIgnoreCondition == null)
+                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                    break;
+                case "NumberHandling":
+                    _numberHandling = ParseNumberHandling(assignment.Right);
+                    if (_numberHandling == null)
+                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                    break;
+            }
         }
 
-        return new JsonContextOptions
+        private void Set(string setting, object? value)
         {
-            PropertyNamingPolicy     = propertyNamingPolicy,
-            DictionaryKeyPolicy      = dictionaryKeyPolicy,
-            DefaultIgnoreCondition   = defaultIgnoreCondition,
-            NumberHandling           = numberHandling,
-            GlobalConverterTypeNames = converterTypeNames,
-            GlobalConverterEnumNamingPolicies = converterPolicies,
-        };
+            switch (setting)
+            {
+                case "PropertyNamingPolicy":   _propertyNamingPolicy = (JsonNamingPolicy?)value; break;
+                case "DictionaryKeyPolicy":    _dictionaryKeyPolicy = (JsonNamingPolicy?)value; break;
+                case "DefaultIgnoreCondition": _defaultIgnoreCondition = (JsonIgnoreCondition?)value; break;
+                case "NumberHandling":         _numberHandling = (JsonNumberHandling?)value; break;
+            }
+        }
+
+        /// <summary>
+        /// <c>Converters.Add(new X())</c> appends, <c>Insert(i, new X())</c> inserts at a constant index,
+        /// <c>Clear()</c> empties, <c>Remove(new X())</c> removes the first converter of that type,
+        /// <c>RemoveAt(i)</c> the one at a constant index.
+        /// </summary>
+        private void ChangeConverters(InvocationExpressionSyntax invocation, IReadOnlyList<ObjectView> view, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+        {
+            var method = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
+            switch (method)
+            {
+                case "Add" when view is [var added]:
+                    if (Converter(added.Expression, context, onDiagnostic) is { } converter)
+                        _converters.Add(converter);
+                    break;
+                case "Insert" when view is [var index, var inserted]:
+                    if (Converter(inserted.Expression, context, onDiagnostic) is { } insertedConverter)
+                        _converters.Insert(Math.Clamp(Index(index.Expression) ?? _converters.Count, 0, _converters.Count), insertedConverter);
+                    break;
+                case "Clear":
+                    _converters.Clear();
+                    break;
+                case "Remove" when view is [var removed]:
+                    if (Converter(removed.Expression, context, onDiagnostic: null) is { } removedConverter)
+                    {
+                        var at = _converters.FindIndex(c => c.Type == removedConverter.Type);
+                        if (at >= 0)
+                            _converters.RemoveAt(at);
+                    }
+                    break;
+                case "RemoveAt" when view is [var position] && Index(position.Expression) is { } removeAt && removeAt >= 0 && removeAt < _converters.Count:
+                    _converters.RemoveAt(removeAt);
+                    break;
+            }
+        }
+
+        private static int? Index(ExpressionSyntax expression) =>
+            expression is LiteralExpressionSyntax { Token.Value: int value } ? value : null;
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // Lambda extraction
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Extracts the body syntax node from the first lambda argument of an invocation.
-    /// Handles both block lambdas <c>o => { ... }</c> and expression lambdas <c>o => expr</c>.
-    /// </summary>
-    private static Microsoft.CodeAnalysis.SyntaxNode? ExtractLambdaBody(
-        InvocationExpressionSyntax invocation)
+    /// <summary>The converter a <c>new XxxConverter(…)</c> creates: its type name and the enum naming policy it is given.</summary>
+    private static (string Type, EnumConverterNaming? Policy)? Converter(
+        ExpressionSyntax argument, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
     {
-        var args = invocation.ArgumentList.Arguments;
-        foreach (var arg in args)
+        if (argument is ObjectCreationExpressionSyntax objCreation)
         {
-            if (arg.Expression is LambdaExpressionSyntax lambda)
-                return lambda.Body;
+            // Try semantic model first for FQN
+            var converterTypeName = ConverterTypeName(objCreation.Type, context);
+            if (string.IsNullOrEmpty(converterTypeName))
+                return null;
+            var converterPolicy = ParseConverterEnumNamingPolicy(objCreation, converterTypeName!, out var unknown);
+            if (unknown != null)
+            {
+                DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+                {
+                    Code     = ExtractionDiagnosticCodes.JsonOptionsUnknownConverterNamingPolicy,
+                    Message  = $"JsonOptions.Converters.Add({converterTypeName}): the naming policy {unknown} cannot be " +
+                               "determined statically; enum members are described by their names.",
+                    Subjects = [converterTypeName!, unknown],
+                });
+            }
+            return (converterTypeName!, converterPolicy);
+        }
+
+        if (argument is ImplicitObjectCreationExpressionSyntax)
+        {
+            // new() — cannot determine type without semantic model
+            DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+            {
+                Code    = ExtractionDiagnosticCodes.JsonOptionsUntypedConverter,
+                Message = "JsonOptions.Converters.Add(new()) — cannot determine converter type statically, skipped.",
+            });
         }
 
         return null;
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // Options body parsing
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Parses assignments within a lambda body, scanning for known JSON option properties.
-    /// </summary>
-    /// <param name="body">The lambda body (BlockSyntax or ExpressionSyntax).</param>
-    /// <param name="serializerOptionsPropertyName">
-    /// The intermediate property name before the actual option:
-    /// <c>"SerializerOptions"</c> for ConfigureHttpJsonOptions,
-    /// <c>"JsonSerializerOptions"</c> for AddJsonOptions.
-    /// </param>
-    private static void ParseOptionsBody(
-        Microsoft.CodeAnalysis.SyntaxNode body,
-        string serializerOptionsPropertyName,
-        ref JsonNamingPolicy? propertyNamingPolicy,
-        ref JsonNamingPolicy? dictionaryKeyPolicy,
-        ref JsonIgnoreCondition? defaultIgnoreCondition,
-        ref JsonNumberHandling? numberHandling,
-        List<string> converterTypeNames,
-        List<EnumConverterNaming?> converterPolicies,
-        SourceAnalysisContext context,
-        Action<ExtractionDiagnostic>? onDiagnostic)
+    /// <summary>A write of options whose type does not bind: which of the two contexts it sets is not known.</summary>
+    private static void WarnUnknownContext(Action<ExtractionDiagnostic>? onDiagnostic, string setting, ConfigurationAction action)
     {
-        // Scan all assignment expressions in the body, the body itself included: an expression
-        // lambda (o => o.X = …) is the assignment.
-        foreach (var assignment in body.DescendantNodesAndSelf().OfType<AssignmentExpressionSyntax>())
+        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
         {
-            if (assignment.Left is not MemberAccessExpressionSyntax leftMae)
-                continue;
-
-            // The assigned property name (e.g. "PropertyNamingPolicy")
-            var assignedPropName = leftMae.Name.Identifier.Text;
-
-            // The receiver of the assignment must contain the serializerOptionsPropertyName
-            // e.g. o.SerializerOptions or opts.JsonSerializerOptions
-            // We check the receiver chain contains the expected intermediate property name.
-            if (!ContainsPropertyInChain(leftMae.Expression, serializerOptionsPropertyName))
-                continue;
-
-            switch (assignedPropName)
-            {
-                case "PropertyNamingPolicy":
-                    var namingPolicyValue = ParseNamingPolicy(assignment.Right);
-                    if (namingPolicyValue.HasValue)
-                        propertyNamingPolicy = namingPolicyValue.Value;
-                    else
-                        WarnNonLiteral(onDiagnostic, "PropertyNamingPolicy", assignment.Right);
-                    break;
-
-                case "DictionaryKeyPolicy":
-                    var dictPolicyValue = ParseNamingPolicy(assignment.Right);
-                    if (dictPolicyValue.HasValue)
-                        dictionaryKeyPolicy = dictPolicyValue.Value;
-                    else
-                        WarnNonLiteral(onDiagnostic, "DictionaryKeyPolicy", assignment.Right);
-                    break;
-
-                case "DefaultIgnoreCondition":
-                    var ignoreValue = ParseIgnoreCondition(assignment.Right);
-                    if (ignoreValue.HasValue)
-                        defaultIgnoreCondition = ignoreValue.Value;
-                    else
-                        WarnNonLiteral(onDiagnostic, "DefaultIgnoreCondition", assignment.Right);
-                    break;
-
-                case "NumberHandling":
-                    var numberValue = ParseNumberHandling(assignment.Right);
-                    if (numberValue.HasValue)
-                        numberHandling = numberValue.Value;
-                    else
-                        WarnNonLiteral(onDiagnostic, "NumberHandling", assignment.Right);
-                    break;
-            }
-        }
-
-        // Scan Converters.Add(...) calls within the body, the body itself included: in an expression
-        // lambda (o => o.X.Converters.Add(…)) the call is the body.
-        foreach (var invocation in body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
-        {
-            if (invocation.Expression is not MemberAccessExpressionSyntax mae)
-                continue;
-
-            // Must be a call to .Add(...)
-            if (mae.Name.Identifier.Text != "Add")
-                continue;
-
-            // The receiver of .Add must contain "Converters" somewhere in the chain
-            // e.g. o.SerializerOptions.Converters.Add(...) or o.JsonSerializerOptions.Converters.Add(...)
-            if (!ContainsPropertyInChain(mae.Expression, "Converters"))
-                continue;
-
-            // The argument to Add must be a new XxxConverter() object creation
-            var args = invocation.ArgumentList.Arguments;
-            if (args.Count != 1)
-                continue;
-
-            var arg = args[0].Expression;
-
-            // Strip parentheses
-            while (arg is ParenthesizedExpressionSyntax paren)
-                arg = paren.Expression;
-
-            string? converterTypeName = null;
-            EnumConverterNaming? converterPolicy = null;
-
-            if (arg is ObjectCreationExpressionSyntax objCreation)
-            {
-                // Try semantic model first for FQN
-                converterTypeName = ConverterTypeName(objCreation.Type, context);
-                if (!string.IsNullOrEmpty(converterTypeName))
-                {
-                    converterPolicy = ParseConverterEnumNamingPolicy(objCreation, converterTypeName!, out var unknown);
-                    if (unknown != null)
-                    {
-                        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
-                        {
-                            Code     = ExtractionDiagnosticCodes.JsonOptionsUnknownConverterNamingPolicy,
-                            Message  = $"JsonOptions.Converters.Add({converterTypeName}): the naming policy {unknown} cannot be " +
-                                       "determined statically; enum members are described by their names.",
-                            Subjects = [converterTypeName!, unknown],
-                        });
-                    }
-                }
-            }
-            else if (arg is ImplicitObjectCreationExpressionSyntax)
-            {
-                // new() — cannot determine type without semantic model
-                DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
-                {
-                    Code    = ExtractionDiagnosticCodes.JsonOptionsUntypedConverter,
-                    Message = "JsonOptions.Converters.Add(new()) — cannot determine converter type statically, skipped.",
-                });
-                continue;
-            }
-
-            if (!string.IsNullOrEmpty(converterTypeName))
-            {
-                converterTypeNames.Add(converterTypeName!);
-                converterPolicies.Add(converterPolicy);
-            }
-        }
-    }
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // Chain membership check
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Returns true when the expression chain (a sequence of MemberAccessExpressionSyntax)
-    /// contains a member with the given name anywhere in the chain.
-    /// </summary>
-    private static bool ContainsPropertyInChain(
-        Microsoft.CodeAnalysis.SyntaxNode expr,
-        string propertyName)
-    {
-        var current = expr;
-        while (current != null)
-        {
-            if (current is MemberAccessExpressionSyntax mae)
-            {
-                if (mae.Name.Identifier.Text == propertyName)
-                    return true;
-                current = mae.Expression;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        return false;
+            Code     = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
+            Message  = $"JsonOptions.{setting} is set on options whose type does not bind ({action.Name}): whether they are the " +
+                       "controllers' or the minimal APIs' JSON options is not known, so the setting is applied to neither.",
+            Subjects = [setting],
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────────
