@@ -102,6 +102,9 @@ internal static class TestPaths
     public static string CliDll =>
         FindBuiltDll(Path.Combine(SolutionRoot, "src", "DotNetOpenApiExtract.Cli"), "DotNetOpenApiExtract.Cli");
 
+    /// <summary>The DLL of the fixture <c>tests/TestAssemblies/{name}</c>, by the same convention as the named ones.</summary>
+    public static string FixtureDll(string name) => FindFixtureDll(name);
+
     /// <summary>
     /// Resolves a fixture DLL by convention: <c>tests/TestAssemblies/{name}/bin/**/{name}.dll</c>.
     /// Prefers Debug over Release, newest TFM.

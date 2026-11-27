@@ -54,6 +54,26 @@ public class InvocationMatcherTests
         results.Should().BeEmpty();
     }
 
+    /// <summary>
+    /// The index of the entry point keeps every call written in it, also where the walk of the
+    /// configuration reads none: the body of a local function nothing calls.
+    /// </summary>
+    [Fact]
+    public void FindInvocations_InContext_KeepsTheCallsOfAnUncalledLocalFunction()
+    {
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddSwaggerGen();
+            static void Uncalled(SwaggerGenOptions c) => c.SwaggerDoc("v1", new OpenApiInfo());
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("Uncalled", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+
+        context.InvocationsByName["SwaggerDoc"].Should().ContainSingle();
+        InvocationMatcher.FindInvocations(context, "SwaggerDoc").Should().ContainSingle();
+    }
+
     // ──────────────────────────────────────────────────────────────────────────
     // 12. GetLiteralStringArgument by position
     // ──────────────────────────────────────────────────────────────────────────
