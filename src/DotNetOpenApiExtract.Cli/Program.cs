@@ -257,6 +257,39 @@ var securitySchemeMapOption = new Option<string[]>("--security-scheme-map")
     AllowMultipleArgumentsPerToken = false,
 };
 
+// The address flags of the security schemes (US-6): "<scheme>=<url>", repeatable for different schemes.
+const string AddressFlagNote =
+    " (repeatable for different schemes). The name is the text before the first '=' and is compared with the name " +
+    "given to AddSecurityDefinition exactly, case included; the address replaces the one in the code, computed or not. " +
+    "A flag the scheme does not take (no such scheme, another type, no flow with the field, not a URI reference) sets " +
+    "nothing and gives the warning security.url-flag-unused";
+
+var oauthAuthorizationUrlOption = new Option<string[]>("--oauth-authorization-url")
+{
+    Description = "authorizationUrl of the OAuth 2 scheme <scheme>, as <scheme>=<url>, set in its implicit and " +
+                  "authorizationCode flows" + AddressFlagNote,
+    AllowMultipleArgumentsPerToken = false,
+};
+
+var oauthTokenUrlOption = new Option<string[]>("--oauth-token-url")
+{
+    Description = "tokenUrl of the OAuth 2 scheme <scheme>, as <scheme>=<url>, set in its password, clientCredentials, " +
+                  "authorizationCode and deviceAuthorization flows" + AddressFlagNote,
+    AllowMultipleArgumentsPerToken = false,
+};
+
+var oauthRefreshUrlOption = new Option<string[]>("--oauth-refresh-url")
+{
+    Description = "refreshUrl of the OAuth 2 scheme <scheme>, as <scheme>=<url>, set in every one of its flows" + AddressFlagNote,
+    AllowMultipleArgumentsPerToken = false,
+};
+
+var openIdConnectUrlOption = new Option<string[]>("--openid-connect-url")
+{
+    Description = "openIdConnectUrl of the OpenID Connect scheme <scheme>, as <scheme>=<url>" + AddressFlagNote,
+    AllowMultipleArgumentsPerToken = false,
+};
+
 var summaryOption = new Option<string?>("--summary")
 {
     Description = "Short summary of the API (info.summary, OpenAPI 3.1+; omitted with a warning for 3.0). " +
@@ -325,7 +358,9 @@ var rootCommand = new RootCommand(
     "but cannot compute is reported as a warning with its file:line and, where one exists, the flag that sets it. " +
     "Document metadata is read from the OpenApiInfo of SwaggerDoc / AddOpenApi in Program.cs; a flag overrides it. " +
     "Set document metadata explicitly with --title, --version, --description, --summary, --contact-name, " +
-    "--contact-email, --contact-url, --license-name, --license-url, --license-identifier, --terms-of-service and --server.\n\n" +
+    "--contact-email, --contact-url, --license-name, --license-url, --license-identifier, --terms-of-service and --server; " +
+    "the addresses of OAuth 2 and OpenID Connect schemes with --oauth-authorization-url, --oauth-token-url, " +
+    "--oauth-refresh-url and --openid-connect-url.\n\n" +
     "Streaming responses: a sequential media type (application/x-ndjson, application/jsonl, application/json-seq) gets the " +
     "schema of one item — itemSchema in 3.2, x-oai-itemSchema with a warning in 3.0/3.1 — from IAsyncEnumerable<T> or from " +
     "a type declared for it, [ProducesResponseType(typeof(T), 200, \"application/x-ndjson\")]; a declared array or file " +
@@ -367,6 +402,10 @@ rootCommand.Options.Add(licenseIdentifierOption);
 rootCommand.Options.Add(summaryOption);
 rootCommand.Options.Add(defaultSecuritySchemeOption);
 rootCommand.Options.Add(securitySchemeMapOption);
+rootCommand.Options.Add(oauthAuthorizationUrlOption);
+rootCommand.Options.Add(oauthTokenUrlOption);
+rootCommand.Options.Add(oauthRefreshUrlOption);
+rootCommand.Options.Add(openIdConnectUrlOption);
 rootCommand.Options.Add(serverNameOption);
 rootCommand.Options.Add(selfUrlOption);
 rootCommand.Options.Add(jsonSchemaDialectOption);
@@ -415,6 +454,13 @@ rootCommand.SetAction(async (parseResult, cancellationToken) =>
     var summary      = parseResult.GetValue(summaryOption);
     var defaultSecurityScheme = parseResult.GetValue(defaultSecuritySchemeOption);
     var securitySchemeMapEntries = parseResult.GetValue(securitySchemeMapOption);
+    var addressFlags = new (string Flag, string[]? Entries)[]
+    {
+        ("--oauth-authorization-url", parseResult.GetValue(oauthAuthorizationUrlOption)),
+        ("--oauth-token-url", parseResult.GetValue(oauthTokenUrlOption)),
+        ("--oauth-refresh-url", parseResult.GetValue(oauthRefreshUrlOption)),
+        ("--openid-connect-url", parseResult.GetValue(openIdConnectUrlOption)),
+    };
     var serverNames  = parseResult.GetValue(serverNameOption);
     var selfUrl      = parseResult.GetValue(selfUrlOption);
     var dialect      = parseResult.GetValue(jsonSchemaDialectOption);
@@ -471,6 +517,19 @@ rootCommand.SetAction(async (parseResult, cancellationToken) =>
     {
         Console.Error.WriteLine($"Error: {securitySchemeMapError}");
         return 2;
+    }
+
+    // ── Parse the address flags of the security schemes ───────────────────────
+    // A malformed entry is an error of the arguments, found before anything is extracted.
+    var addresses = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+    foreach (var (flag, entries) in addressFlags)
+    {
+        if (!TryParseAddressFlag(flag, entries, out var parsedAddresses, out var addressError))
+        {
+            Console.Error.WriteLine($"Error: {addressError}");
+            return 2;
+        }
+        addresses[flag] = parsedAddresses;
     }
 
     // ── Resolve naming policy ─────────────────────────────────────────────────
@@ -567,6 +626,10 @@ rootCommand.SetAction(async (parseResult, cancellationToken) =>
             Summary             = summary,
             DefaultSecurityScheme = string.IsNullOrWhiteSpace(defaultSecurityScheme) ? null : defaultSecurityScheme,
             SecuritySchemeMap   = securitySchemeMap.Count > 0 ? securitySchemeMap : null,
+            OAuthAuthorizationUrls = addresses["--oauth-authorization-url"] is { Count: > 0 } authorizationUrls ? authorizationUrls : null,
+            OAuthTokenUrls      = addresses["--oauth-token-url"] is { Count: > 0 } tokenUrls ? tokenUrls : null,
+            OAuthRefreshUrls    = addresses["--oauth-refresh-url"] is { Count: > 0 } refreshUrls ? refreshUrls : null,
+            OpenIdConnectUrls   = addresses["--openid-connect-url"] is { Count: > 0 } openIdConnectUrls ? openIdConnectUrls : null,
             TermsOfService      = termsOfSvc,
             Servers             = servers is { Length: > 0 } ? servers : null,
             ServerNames         = serverNames is { Length: > 0 } ? serverNames : null,
@@ -1116,6 +1179,43 @@ static bool TryParseSecuritySchemeMap(string[]? entries, out Dictionary<string, 
         }
 
         map[scheme] = definition;
+    }
+
+    return true;
+}
+
+// ── Helper: parse the address flags of the security schemes ───────────────────
+// Parses the entries "<scheme>=<url>" of one address flag: the name is the text before the first '=', the
+// address the rest, both as given. An entry without '=', with an empty name or an empty address, or a second
+// entry for the same scheme is an error. The message names the scheme, never the address.
+static bool TryParseAddressFlag(string flag, string[]? entries, out Dictionary<string, string> addresses, out string? error)
+{
+    addresses = new Dictionary<string, string>(StringComparer.Ordinal);
+    error = null;
+    foreach (var entry in entries ?? [])
+    {
+        var separator = entry.IndexOf('=', StringComparison.Ordinal);
+        if (separator < 0)
+        {
+            error = $"{flag} has an entry without '=': expected <scheme>=<url>.";
+            return false;
+        }
+
+        var scheme = entry[..separator];
+        var url = entry[(separator + 1)..];
+        if (scheme.Length == 0 || url.Length == 0)
+        {
+            error = scheme.Length == 0
+                ? $"{flag} has an entry with an empty scheme name: expected <scheme>=<url>."
+                : $"{flag} gives scheme '{scheme}' an empty address: expected <scheme>=<url>.";
+            return false;
+        }
+
+        if (!addresses.TryAdd(scheme, url))
+        {
+            error = $"{flag} is given twice for scheme '{scheme}'.";
+            return false;
+        }
     }
 
     return true;
