@@ -452,4 +452,30 @@ public class SecurityOnTraceTests
 
         TraceBuild.SchemeNames(document).Should().Equal("Kept");
     }
+
+    [Fact]
+    public void NamedArgumentInItsPosition_KeepsThePositionsOfTheOthers()
+    {
+        // ПР-7 «аргумент — в момент вызова» (Ф7): header: is named in its own position, so "X-Third" is the
+        // third parameter, not the second.
+        var program = ProgramHeader + """
+            Setup.Add(builder.Services, header: "X-Second", "Third");
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void Add(IServiceCollection services, string header, string name) =>
+                    services.AddSwaggerGen(c => c.AddSecurityDefinition(name, new OpenApiSecurityScheme
+                    {
+                        Type = SecuritySchemeType.ApiKey,
+                        In = ParameterLocation.Header,
+                        Name = header,
+                    }));
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/Third/name").Should().Be("X-Second");
+    }
 }

@@ -124,9 +124,11 @@ internal static class ArgumentValues
             position--;
         }
 
-        var positional = call.ArgumentList.Arguments.Where(a => a.NameColon == null).ToList();
-        if (position < positional.Count)
-            return positional[position].Expression;
+        // A positional argument at index i stands for parameter i: a named argument before it is in its own
+        // position (C# 7.2), so the index runs over every argument, named ones included.
+        var arguments = call.ArgumentList.Arguments;
+        if (position < arguments.Count && arguments[position].NameColon == null)
+            return arguments[position].Expression;
         return parameter.Default?.Value;
     }
 
