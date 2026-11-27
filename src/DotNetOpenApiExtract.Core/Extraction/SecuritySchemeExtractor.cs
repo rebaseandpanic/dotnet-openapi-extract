@@ -842,7 +842,7 @@ public static class SecuritySchemeExtractor
                 issues.NotComputed(escaped);
             foreach (var descriptive in new[] { "Description", "BearerFormat" }.Where(m => !written.Contains(m)))
                 issues.SkippedFields.Add(new SkippedField(descriptive, view.Expression, escaped.Place));
-            if (!written.Contains("OpenIdConnectUrl"))
+            if (scheme.Type == SecuritySchemeType.OpenIdConnect && !written.Contains("OpenIdConnectUrl"))
             {
                 openIdConnect.State = UrlState.NotComputed;
                 openIdConnect.Place = escaped.Place;
