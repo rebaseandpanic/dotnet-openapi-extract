@@ -382,6 +382,20 @@ public class OAuthUrlFlagsTests
         Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-token-url", "S", "other-type");
     }
 
+    [Fact]
+    public void FlagOfASchemeAfterTheOneThatStopsTheExtraction_SaysItWasNotReached()
+    {
+        // US-6: T stops the extraction before S, whose candidate took the flag, is decided.
+        var program = Definitions(
+            """c.AddSecurityDefinition("T", new OpenApiSecurityScheme { Type = SecuritySchemeType.OAuth2 });""",
+            ImplicitScheme("S", $"AuthorizationUrl = {NotComputed},"));
+
+        var (error, diagnostics) = Throwing(program, new Flags(Authorization: For("S")));
+
+        error.Should().BeOfType<OpenApiExtractionException>();
+        Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-authorization-url", "S", "scheme-omitted", "not-reached");
+    }
+
     // =========================================================================
     // M086 · the requirements of a scheme a flag restores
     // =========================================================================

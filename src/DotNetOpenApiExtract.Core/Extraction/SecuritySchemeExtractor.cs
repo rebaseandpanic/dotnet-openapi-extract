@@ -284,13 +284,15 @@ public static class SecuritySchemeExtractor
         /// <summary>
         /// Why the scheme of <paramref name="flag"/> is omitted, as the outcome of its candidate says — the candidate that
         /// took the flag, else the first one decided: the flags of the addresses still not computed, a value not
-        /// computed, an invalid address, the member an error names; the name left unknown when none was decided.
+        /// computed, an invalid address, the member an error names; with none decided, the name left unknown by a
+        /// definition that may run (ПР-6), or the extraction stopped before the candidates were reached.
         /// </summary>
-        private string DetailOf(SecurityUrlFlag flag, IReadOnlyList<SchemeDraft> taken, Dictionary<SchemeDraft, DraftOutcome> outcomes)
+        private string DetailOf(
+            SecurityUrlFlag flag, IReadOnlyList<SchemeDraft> taken, Dictionary<SchemeDraft, DraftOutcome> outcomes, Dictionary<string, OpenApiSecurityScheme?> decided)
         {
             var draft = taken.FirstOrDefault(outcomes.ContainsKey) ?? DraftsOf(flag.Scheme).FirstOrDefault(outcomes.ContainsKey);
             if (draft == null)
-                return "name-unknown";
+                return decided.TryGetValue(flag.Scheme, out var known) && known == null ? "name-unknown" : "not-reached";
             var outcome = outcomes[draft];
             return outcome switch
             {
@@ -384,7 +386,7 @@ public static class SecuritySchemeExtractor
             var outcomes = new Dictionary<SchemeDraft, DraftOutcome>(ReferenceEqualityComparer.Instance);
             void Warn(SecurityUrlFlag flag, UnusedFlagReason reason) =>
                 WarnUnusedFlag(onDiagnostic, flag, reason, decided.GetValueOrDefault(flag.Scheme) != null,
-                    reason == UnusedFlagReason.SchemeOmitted ? DetailOf(flag, accepting[flag], outcomes) : null);
+                    reason == UnusedFlagReason.SchemeOmitted ? DetailOf(flag, accepting[flag], outcomes, decided) : null);
 
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
         foreach (var (traced, schemeName, nameUnknown) in _jwt)
@@ -901,6 +903,7 @@ public static class SecuritySchemeExtractor
             _                          => detail switch
             {
                 "name-unknown"       => "the name of the scheme is not known (a definition that may run comes first)",
+                "not-reached"        => "the extraction stopped at an earlier scheme before this one",
                 "value-not-computed" => "the scheme needs a value that cannot be resolved statically",
                 "invalid-uri"        => "the scheme has another address that is not a URI reference",
                 { } missing when missing.StartsWith("missing-", StringComparison.Ordinal) => $"the scheme lacks {missing["missing-".Length..]}, which OpenAPI requires",
