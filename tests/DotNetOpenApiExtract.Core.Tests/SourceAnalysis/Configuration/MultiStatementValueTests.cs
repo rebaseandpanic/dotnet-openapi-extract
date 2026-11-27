@@ -733,6 +733,25 @@ public class MultiStatementValueTests
         warning.Subjects.Should().Contain("--version").And.NotContain("--title");
     }
 
+    [Fact]
+    public void ContactWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfItsFieldsStillUnknown()
+    {
+        // US-5 «отказ»: the name written again is computed; the warning names the email and url flags only.
+        var program = InSwaggerGen("""
+            var contact = new OpenApiContact { Name = "Before" };
+            ArgumentNullException.ThrowIfNull(contact); // MARK
+            contact.Name = "Again";
+            c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1", Contact = contact });
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Again");
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        warning.Subjects.Should().Contain("--contact-email").And.Contain("--contact-url").And.NotContain("--contact-name");
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================

@@ -1168,7 +1168,10 @@ public static class DocumentTagsExtractor
                 if (member.Value.Failure is { } failure)
                     ReportNotComputed($"{owner}.{member.Name}", member.Value, failure, known.Flags);
                 else if (member.Value.UnwrittenFailure is { } escaped)
-                    ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped, known.Flags);
+                    // Only the fields of the nested object not written again after the call are unknown: their flags.
+                    ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped,
+                        [.. NotComputedFields([creation]).Where(f => f.StartsWith(member.Name + ".", StringComparison.Ordinal))
+                            .SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
                 else if (!member.Value.IsObject)
                     ReportCreation($"{owner}.{member.Name}", Written(member), known.Flags);
             }
