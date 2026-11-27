@@ -222,7 +222,9 @@ public static class JsonOptionsExtractor
 
         foreach (var (kind, reader) in new[] { (OptionsKind.MvcJson, mvc), (OptionsKind.HttpJson, http) })
         {
-            var order = context.Trace.InExecutionOrder(r => r.Verdict.Kind == VerdictKind.Applied && IsConverterChange(r, kind));
+            // With them, in their order, the unapplied registrations of the context whose writes are not seen: such a
+            // registration may change the converters (ПР-6), so the list is unknown after it until a Clear.
+            var order = context.Trace.InExecutionOrder(r => r.Verdict.Kind == VerdictKind.Applied && IsConverterChange(r, kind) || IsUnreadRegistration(r, kind));
             if (order.InApplicationOrder() is not { } changes)
             {
                 // The order of the changes is not followed: the converters of the context are left out.
@@ -235,7 +237,12 @@ public static class JsonOptionsExtractor
             // Every run reports to the one subscriber (the build's bag gives equal warnings once): a run never
             // falls back to Console.Error, and a warning only a later run gives is not lost.
             foreach (var change in changes)
-                reader.Apply("Converters", change, context, onDiagnostic);
+            {
+                if (change.Action.Kind == ActionKind.Registration)
+                    reader.ForgetConverters();
+                else
+                    reader.Apply("Converters", change, context, onDiagnostic);
+            }
         }
 
         var mvcOptions = mvc.Result();
@@ -253,6 +260,14 @@ public static class JsonOptionsExtractor
         };
 #pragma warning restore CS0618
     }
+
+    /// <summary>
+    /// Whether <paramref name="traced"/> is an unapplied registration whose writes are not seen that may configure
+    /// the options <paramref name="kind"/>: of that context, or of options whose type does not bind.
+    /// </summary>
+    private static bool IsUnreadRegistration(ActionRuns traced, OptionsKind kind) =>
+        traced is { Action: { Kind: ActionKind.Registration, Options: { } options }, Verdict.Kind: VerdictKind.NotApplied }
+        && (options.Kind == kind || options.Kind == OptionsKind.JsonUnknownContext);
 
     /// <summary>Whether <paramref name="traced"/> changes the converters of the options <paramref name="kind"/>.</summary>
     private static bool IsConverterChange(ActionRuns traced, OptionsKind kind) =>
@@ -345,6 +360,13 @@ public static class JsonOptionsExtractor
         public void LeaveConvertersOut()
         {
             _applied = true;
+            _converters.Clear();
+            _convertersUnknown = true;
+        }
+
+        /// <summary>A registration whose writes are not seen may change the converters: unknown until a Clear (its warning is the emitter's).</summary>
+        public void ForgetConverters()
+        {
             _converters.Clear();
             _convertersUnknown = true;
         }

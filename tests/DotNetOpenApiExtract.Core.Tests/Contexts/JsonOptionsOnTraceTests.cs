@@ -640,4 +640,32 @@ public class JsonOptionsOnTraceTests
         warnings.Should().HaveCount(warned ? 1 : 0);
         warnings.Should().AllSatisfy(w => w.SourceLocation.Should().NotBeNullOrEmpty());
     }
+
+    [Theory]
+    [InlineData("""
+        builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.Converters.Add(new FirstConverter()));
+        builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(configure);
+        """, new string[0])]
+    [InlineData("""
+        builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(configure);
+        builder.Services.AddControllers().AddJsonOptions(o => { o.JsonSerializerOptions.Converters.Clear(); o.JsonSerializerOptions.Converters.Add(new FirstConverter()); });
+        """, new[] { "FirstConverter" })]
+    public void UnreadRegistration_LeavesTheConvertersUnknownUntilAClear(string statements, string[] converters)
+    {
+        // ПР-6 (Р14): a registration of the MVC JSON options whose writes are not seen may change the converters —
+        // after it the list is unknown, and only a Clear makes it known again.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            Action<Microsoft.AspNetCore.Mvc.JsonOptions> configure = o => o.JsonSerializerOptions.WriteIndented = true;
+            configure = o => o.JsonSerializerOptions.Converters.Add(new SecondConverter());
+            STATEMENTS
+            """.Replace("STATEMENTS", statements);
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, _ => { }).Mvc;
+
+        mvc.GlobalConverterTypeNames.Select(n => n.Split('.').Last()).Should().Equal(converters);
+    }
 }
