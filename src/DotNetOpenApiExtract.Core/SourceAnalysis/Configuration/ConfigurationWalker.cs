@@ -48,6 +48,8 @@ internal sealed class ConfigurationWalker
     private readonly List<SyntaxNode> _stack = [];
     private readonly List<Frame> _frames = [];
     private readonly List<string> _attributedInputs = [];
+    private readonly HashSet<string> _readingVariables = new(StringComparer.Ordinal);
+    private readonly CallTargets _targets;
     private IReadOnlyList<BindingError>? _bindingErrors;
 
     private Frame _frame = null!;
@@ -59,6 +61,7 @@ internal sealed class ConfigurationWalker
     {
         _context = context;
         _compilation = context.CompilationResult!.Compilation;
+        _targets = new CallTargets(_compilation, context.TargetAssemblyPath);
     }
 
     /// <summary>
@@ -1006,36 +1009,67 @@ internal sealed class ConfigurationWalker
     // =========================================================================
 
     /// <summary>
-    /// A call of a method of the project: its body is read in the place of the call with the arguments
-    /// bound to its parameters, and the call returns the value the body returns.
+    /// A call of a method of the project (ПР-4, ПР-8): the body it leads to is read in the place of the
+    /// call with the arguments bound to its parameters, and the call returns the value the body returns.
+    /// When the call-link is not proved, every body it could lead to is read under the failing link: their
+    /// actions are seen and none is applied. A call that does not bind and leads into a body outside the
+    /// compilation is an action without an area, not applied (ПР-2).
     /// </summary>
     private bool TryProjectCall(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver, out TracedValue value)
     {
         value = TracedValue.Unknown;
-        if (symbol == null || !ConfigurationSurface.IsDeclaredInSource(symbol))
-            return false;
+        var target = _targets.OfCall(invocation, symbol, receiver);
+        if (target == null)
+        {
+            if (symbol != null || !CarriesConfiguration(invocation, receiver) || !_targets.LeadsOutsideCompilation(invocation))
+                return false;
 
-        var method = symbol.ReducedFrom ?? symbol;
-        if (method.IsVirtual || method.IsAbstract || method.IsOverride || method.ContainingType?.TypeKind == TypeKind.Interface)
-            return false;
-        if (BodyOf(method) is not { } declaration)
-            return false;
+            EvalArguments(invocation, delegates: false);
+            var name = InvocationMatcher.GetSimpleMethodName(invocation.Expression)!;
+            RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.NotCompiled, Subjects: [name]),
+                invocation, name, ActionKind.Registration, [], field: null, options: null, []);
+            return true;
+        }
 
-        var arguments = ArgumentValues(invocation, symbol, receiver);
-        value = EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, invocation), declaration, arguments);
+        var link = LinkProof.Prove(LinkKind.Call, invocation, target.BySymbol ? target.Outcome : null, target.Outcome,
+            () => BindingInputAt(invocation, receiver));
+        var arguments = symbol != null
+            ? ArgumentValues(invocation, symbol, receiver)
+            : SyntacticArgumentValues(invocation, receiver, target.ReceiverIsThis);
+
+        foreach (var candidate in target.Candidates)
+        {
+            var returned = EnterDeclaration(invocation, link, candidate, arguments);
+            if (link.IsProved && target.Candidates.Count == 1)
+                value = returned;
+        }
         return true;
     }
 
-    /// <summary>The declaration of <paramref name="method"/> that has a body, if it has exactly one.</summary>
-    private static SyntaxNode? BodyOf(IMethodSymbol method)
+    /// <summary>
+    /// Whether a call hands configuration to its body: its receiver or one of its arguments is a traced
+    /// collection, builder or options object. Only then does a body the tool cannot read hide configuration.
+    /// </summary>
+    private bool CarriesConfiguration(InvocationExpressionSyntax invocation, TracedValue receiver)
     {
-        var bodies = method.DeclaringSyntaxReferences
-            .Select(r => r.GetSyntax())
-            .Where(d => d is MethodDeclarationSyntax { Body: not null } or MethodDeclarationSyntax { ExpressionBody: not null }
-                        or LocalFunctionStatementSyntax { Body: not null } or LocalFunctionStatementSyntax { ExpressionBody: not null })
-            .ToList();
-        return bodies.Count == 1 ? bodies[0] : null;
+        if (IsConfigurationValue(receiver))
+            return true;
+        return invocation.ArgumentList.Arguments.Any(a => IsConfigurationValue(Peek(a.Expression)));
     }
+
+    private static bool IsConfigurationValue(TracedValue value) =>
+        value is ReceiverValue { Origin.Kind: not OriginKind.Foreign } or OptionsValue or NestedOptionsValue;
+
+    /// <summary>The value of a variable or of a builder member without evaluating anything else.</summary>
+    private TracedValue Peek(ExpressionSyntax expression) => ObjectView.Strip(expression) switch
+    {
+        IdentifierNameSyntax identifier => Lookup(identifier),
+        MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax owner } member
+            when ConfigurationSurface.ApplicationBuilderMembers.ContainsKey(member.Name.Identifier.Text)
+                 && Lookup(owner) is ReceiverValue { Kind: ReceiverKind.ApplicationBuilder } builder =>
+            new ReceiverValue(ConfigurationSurface.ApplicationBuilderMembers[member.Name.Identifier.Text], builder.Origin, builder.From),
+        _ => TracedValue.Unknown,
+    };
 
     /// <summary>
     /// Reads the body of <paramref name="declaration"/> (a method or a local function) as called at
@@ -1085,20 +1119,73 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A delegate of a registration that is not a lambda: a method group of a non-virtual method of the
-    /// project is read like a call with the options as its argument; any other form is not read, and the
-    /// registration is not applied for each area its options set.
+    /// The values of the arguments of a call that does not bind, by position in the declaration the
+    /// syntactic rule matched: the receiver for the <c>this</c> parameter of an extension, then the
+    /// arguments in order. The arguments are evaluated here, in order.
+    /// </summary>
+    private Func<int, TracedValue> SyntacticArgumentValues(InvocationExpressionSyntax invocation, TracedValue receiver, bool receiverIsThis)
+    {
+        var values = new List<TracedValue>();
+        if (receiverIsThis)
+            values.Add(receiver);
+        foreach (var argument in invocation.ArgumentList.Arguments)
+            values.Add(ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : Eval(argument.Expression));
+        return position => position >= 0 && position < values.Count ? values[position] : TracedValue.Unknown;
+    }
+
+    /// <summary>
+    /// A delegate of a registration that is not a lambda (ПР-4): a delegate variable with one straight value
+    /// is read by that value; a method group by the rule of a call, the options being its argument; any
+    /// other form is not read, and the registration is not applied for each area its options set.
     /// </summary>
     private void ReadOtherDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options)
     {
-        if (Model(value.SyntaxTree)?.GetSymbolInfo(value).Symbol is IMethodSymbol group
-            && ConfigurationSurface.IsDeclaredInSource(group)
-            && !(group.IsVirtual || group.IsAbstract || group.IsOverride || group.ContainingType?.TypeKind == TypeKind.Interface)
-            && BodyOf(group.ReducedFrom ?? group) is { } declaration)
+        var model = Model(value.SyntaxTree);
+        var info = model?.GetSymbolInfo(value);
+        var bound = info?.Symbol;
+
+        // A delegate variable: a local, read by its one value.
+        if (value is IdentifierNameSyntax variable && (bound is ILocalSymbol || bound == null && _targets.MatchingDeclarations(variable, 1).Count() == 0))
         {
-            var parameterOffset = group.ReducedFrom != null ? 1 : 0;
-            EnterDeclaration(value, LinkProof.Proved(LinkKind.Call, value), declaration,
-                position => position == parameterOffset ? options : TracedValue.Unknown);
+            if (_readingVariables.Contains(variable.Identifier.Text))
+                return;
+            if (_targets.SingleValue(variable, bound as ILocalSymbol) is { } single)
+            {
+                _readingVariables.Add(variable.Identifier.Text);
+                try
+                {
+                    ReadDelegate(registration, name, single, options);
+                }
+                finally
+                {
+                    _readingVariables.Remove(variable.Identifier.Text);
+                }
+                return;
+            }
+
+            UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: bound != null);
+            return;
+        }
+
+        if (value is IdentifierNameSyntax or MemberAccessExpressionSyntax)
+        {
+            var group = bound as IMethodSymbol ?? (info?.CandidateSymbols is [IMethodSymbol only] ? only : null);
+            var receiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
+            if (_targets.OfGroup(value, bound as IMethodSymbol, receiver, parameters: 1) is { } target)
+            {
+                var link = LinkProof.Prove(LinkKind.Call, value, target.BySymbol ? target.Outcome : null, target.Outcome,
+                    () => BindingInputAt(registration, options));
+                var optionsPosition = target.ReceiverIsThis ? 1 : 0;
+                foreach (var candidate in target.Candidates)
+                {
+                    EnterDeclaration(value, link, candidate, position => position == optionsPosition
+                        ? options
+                        : position == 0 && target.ReceiverIsThis ? receiver : TracedValue.Unknown);
+                }
+                return;
+            }
+
+            UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: group != null);
             return;
         }
 
@@ -1113,11 +1200,40 @@ internal sealed class ConfigurationWalker
     private void UnreadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options, LinkOutcome outcome, bool bound)
     {
         var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, options));
-        var saved = _links;
-        _links = _links.Add(link);
         foreach (var area in ConfigurationSurface.AreasOf(options.Ref.Kind))
-            Record(value, name, ActionKind.Registration, [area], field: null, options.Ref, []);
-        _links = saved;
+            RecordWith(link, value, name, ActionKind.Registration, [area], field: null, options.Ref, []);
+    }
+
+    /// <summary>
+    /// <c>UseStartup</c>: <c>T.ConfigureServices</c> read with the host collection when the host runs it;
+    /// with methods of the environment on <c>T</c>, or with the type named by a string, an action without an
+    /// area, not applied (ПР-4).
+    /// </summary>
+    private void EvalStartup(InvocationExpressionSyntax invocation, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        EvalArguments(invocation, delegates: false);
+        if (CallTargets.IsStartupByName(invocation, symbol))
+        {
+            RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.StartupByName, Subjects: ["UseStartup"]),
+                invocation, "UseStartup", ActionKind.Registration, [], field: null, options: null, []);
+            return;
+        }
+
+        if (_targets.OfStartup(invocation, symbol) is not { } startup)
+            return;
+        if (!startup.Outcome.Proved)
+        {
+            RecordWith(new ConfigurationLink(LinkKind.Call, invocation, startup.Outcome.Reason, Subjects: startup.Outcome.Subjects),
+                invocation, "UseStartup", ActionKind.Registration, [], field: null, options: null, []);
+            return;
+        }
+
+        if (startup.ConfigureServices is not { } configureServices)
+            return;
+        var origin = (receiver as ReceiverValue)?.Origin ?? new Origin(OriginKind.Unknown, invocation);
+        var services = new ReceiverValue(ReceiverKind.Services, origin, Provenance.Through(invocation, receiver.Provenance));
+        EnterDeclaration(invocation, LinkProof.Proved(LinkKind.Call, invocation), configureServices,
+            position => position == 0 ? services : TracedValue.Unknown);
     }
 
     // =========================================================================
@@ -1130,7 +1246,17 @@ internal sealed class ConfigurationWalker
             () => BindingInputAt(invocation, receiver));
 
     /// <summary>A call of the surface of another kind than a configuration call, a registration, a host registration or a filter.</summary>
-    private bool OnSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol) => false;
+    private bool OnSurfaceCall(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
+    {
+        switch (surface.Kind)
+        {
+            case SurfaceKind.Startup:
+                EvalStartup(invocation, receiver, symbol);
+                return true;
+            default:
+                return false;
+        }
+    }
 
     /// <summary>A member read that is an event of the configuration, if any.</summary>
     private TracedValue? OnMemberRead(ExpressionSyntax node, string name, TracedValue receiver) => null;
@@ -1143,6 +1269,16 @@ internal sealed class ConfigurationWalker
         SyntaxNode node, string name, ActionKind kind, IReadOnlyList<ConfigurationArea> areas, string? field, OptionsRef? options, IReadOnlyList<ObjectView> view)
     {
         _frame.Entries.Add(new ActionEntry(new ConfigurationAction(node, name, kind, areas, field, options, view, _links)));
+    }
+
+    /// <summary><see cref="Record"/> with <paramref name="link"/> added to the links of the action.</summary>
+    private void RecordWith(
+        ConfigurationLink link, SyntaxNode node, string name, ActionKind kind, IReadOnlyList<ConfigurationArea> areas, string? field, OptionsRef? options, IReadOnlyList<ObjectView> view)
+    {
+        var saved = _links;
+        _links = _links.Add(link);
+        Record(node, name, kind, areas, field, options, view);
+        _links = saved;
     }
 
     /// <summary>

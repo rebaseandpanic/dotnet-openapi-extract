@@ -61,6 +61,12 @@ public sealed class SourceAnalysisContext
     /// </summary>
     internal bool IsConfigurationReadable { get; }
 
+    /// <summary>
+    /// The path of the target assembly the sources were compiled for: what tells a call into a body the
+    /// compilation does not hold (ПР-2). <see langword="null"/> when not known.
+    /// </summary>
+    internal string? TargetAssemblyPath { get; }
+
     private ILookup<string, InvocationExpressionSyntax>? _invocationIndex;
     private readonly Lazy<ConfigurationTrace> _trace;
 
@@ -114,8 +120,10 @@ public sealed class SourceAnalysisContext
         SourceCompilationResult compilationResult,
         SyntaxNode? entryPointNode,
         BuildRecord? buildRecord,
-        bool configurationReadable)
+        bool configurationReadable,
+        string? targetAssemblyPath = null)
     {
+        TargetAssemblyPath = targetAssemblyPath;
         CompilationResult = compilationResult;
         EntryPointNode = entryPointNode;
         BuildRecord = buildRecord;

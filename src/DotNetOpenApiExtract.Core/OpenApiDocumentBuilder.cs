@@ -2837,7 +2837,7 @@ public sealed class OpenApiDocumentBuilder
             var candidates = EntryPointFinder.FindAll(loader.Assembly.EntryPoint, compilationResult.Compilation);
             var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, record.State == CompiledFilesState.Partial, record.PdbMatchedFiles, diagnostics);
 
-            return new SourceAnalysisContext(compilationResult, entryPointNode, record, configurationReadable: true);
+            return new SourceAnalysisContext(compilationResult, entryPointNode, record, configurationReadable: true, loader.Resolution.TargetPath);
         }
         catch
         {
