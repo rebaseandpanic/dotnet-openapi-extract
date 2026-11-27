@@ -279,4 +279,24 @@ public class OptionsBindingTests
             (ProgramLine(program, "// read branch"), "json", "conditional"),
         ]);
     }
+
+    [Fact]
+    public void ConstantNamedDefaultName_IsNotTheDefaultName()
+    {
+        // ПР-5: a registration for another constant name is foreign; Options.DefaultName is the default.
+        var program = ProgramHeader + """
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(Names.DefaultName, o => o.JsonSerializerOptions.WriteIndented = true); // constant
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(Microsoft.Extensions.Options.Options.DefaultName, o => o.JsonSerializerOptions.WriteIndented = false); // default
+            builder.Build().Run();
+
+            static class Names
+            {
+                public const string DefaultName = "internal";
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// constant"), "foreign-name")]);
+    }
 }

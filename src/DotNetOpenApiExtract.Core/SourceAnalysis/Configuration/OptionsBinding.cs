@@ -84,13 +84,31 @@ internal static class OptionsBinding
     {
         if (argument == null)
             return LinkOutcome.Yes;
-        if (ObjectView.Strip(argument) is MemberAccessExpressionSyntax { Name.Identifier.Text: "DefaultName" })
-            return LinkOutcome.Yes;
         return InvocationMatcher.GetStringValue(argument, compilation) switch
         {
-            null => LinkOutcome.No(LinkReason.UnknownApplicability),
+            // Options.DefaultName is a static field, not a constant: taken by what it is, not by its name.
+            null => IsOptionsDefaultName(argument, compilation) ? LinkOutcome.Yes : LinkOutcome.No(LinkReason.UnknownApplicability),
             DefaultName => LinkOutcome.Yes,
             _ => LinkOutcome.Elsewhere(LinkReason.ForeignName),
+        };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="argument"/> is <c>Microsoft.Extensions.Options.Options.DefaultName</c>: by its
+    /// symbol, or — when it does not bind — written as <c>Options.DefaultName</c>.
+    /// </summary>
+    private static bool IsOptionsDefaultName(ExpressionSyntax argument, CSharpCompilation compilation)
+    {
+        if (ObjectView.Strip(argument) is not MemberAccessExpressionSyntax { Name.Identifier.Text: "DefaultName" } member)
+            return false;
+        var symbol = compilation.ContainsSyntaxTree(member.SyntaxTree) ? compilation.GetSemanticModel(member.SyntaxTree).GetSymbolInfo(member).Symbol : null;
+        if (symbol != null)
+            return symbol.ContainingType is { Name: "Options" } type && type.ContainingNamespace?.ToDisplayString() == "Microsoft.Extensions.Options";
+        return member.Expression switch
+        {
+            IdentifierNameSyntax { Identifier.Text: "Options" } => true,
+            MemberAccessExpressionSyntax { Name.Identifier.Text: "Options" } => true,
+            _ => false,
         };
     }
 
