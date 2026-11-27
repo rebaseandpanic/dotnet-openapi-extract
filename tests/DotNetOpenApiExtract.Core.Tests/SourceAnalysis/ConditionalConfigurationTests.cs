@@ -120,11 +120,12 @@ public class ConditionalConfigurationTests
             }
             """;
 
-        var (_, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
+        var (document, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
 
-        diagnostics.NotApplied().Should().ContainSingle(d => d.Feature == "info")
-            .Which.SourceLocation.Should().Be(ProgramLine(program, "// transformer"));
+        // SC-002 (Р16): exactly one warning — the info at the transformer — and the requirement of A is written.
+        diagnostics.NotApplied().Select(d => (d.SourceLocation, d.Feature)).Should().Equal((ProgramLine(program, "// transformer"), "info"));
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityRequirementsMayComeFromFilter);
+        TraceBuild.Requirements(document).Should().ContainSingle().Which.Should().Equal("A");
     }
 
     // =========================================================================
