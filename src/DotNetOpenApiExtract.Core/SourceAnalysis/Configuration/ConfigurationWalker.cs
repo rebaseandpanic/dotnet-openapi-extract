@@ -148,7 +148,8 @@ internal sealed class ConfigurationWalker
         foreach (var entered in summary.Entered)
             _frame.Entered.Add(entered);
         _frame.Entries.Add(new CallEntry(call, _links.Add(callLink), summary.Body));
-        if (summary.EndsConfiguration)
+        // The configuration ends with the body only when the call to it is proved to run.
+        if (summary.EndsConfiguration && callLink.IsProved)
             _configurationEnded = true;
         return summary.Return;
     }
@@ -474,6 +475,7 @@ internal sealed class ConfigurationWalker
     private T Conditionally<T>(LinkKind kind, SyntaxNode node, Func<T> walk)
     {
         var savedLinks = _links;
+        var savedEnded = _configurationEnded;
         var before = new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
         _links = _links.Add(LinkProof.Conditional(kind, node));
         try
@@ -482,6 +484,8 @@ internal sealed class ConfigurationWalker
         }
         finally
         {
+            // A Build() that may not run does not end the configuration.
+            _configurationEnded = savedEnded;
             _links = savedLinks;
             foreach (var (key, value) in _frame.Env.ToList())
             {

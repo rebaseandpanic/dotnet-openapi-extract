@@ -204,4 +204,29 @@ public class OptionsBindingTests
             (ProgramLine(program, "// after ref"), "unknown-applicability"),
         ]);
     }
+
+    [Fact]
+    public void BuildThatMayNotRun_DoesNotEndTheConfiguration()
+    {
+        // ПР-7: a service provider built before the end of the configuration is an early read; a Build()
+        // that runs only under a condition — directly or in a helper called under one — does not end it.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("L_Before", Scheme("X-L")));
+            if (flag) { _ = builder.Build(); }
+            if (flag) { Helpers.End(builder); }
+            _ = builder.Services.BuildServiceProvider(); // read
+            builder.Build().Run();
+            """ + SchemeFactory + """
+
+            static class Helpers
+            {
+                public static void End(WebApplicationBuilder host) => host.Build();
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Should().ContainSingle().Which.SourceLocation.Should().Be(ProgramLine(program, "// read"));
+        notApplied[0].Subjects[0].Should().Be("early-read");
+    }
 }
