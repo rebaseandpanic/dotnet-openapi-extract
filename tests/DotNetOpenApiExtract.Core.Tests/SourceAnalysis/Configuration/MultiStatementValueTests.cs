@@ -230,6 +230,28 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Equal("second");
     }
 
+    [Fact]
+    public void LocalPassedToAMethodThatWritesTheSetting_GivesItsValue()
+    {
+        // US-5 «через метод»: the parameter is the value of the local at the call.
+        var (document, diagnostics) = BuildModernApi("""
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                var policy = JsonNamingPolicy.SnakeCaseLower;
+                Json.Apply(o, policy);
+            });
+            """, """
+            static class Json
+            {
+                public static void Apply(Microsoft.AspNetCore.Mvc.JsonOptions o, JsonNamingPolicy policy) =>
+                    o.JsonSerializerOptions.PropertyNamingPolicy = policy;
+            }
+            """);
+
+        PropertyName(document, "OrderSummaryHttp").Should().Contain("_");
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
