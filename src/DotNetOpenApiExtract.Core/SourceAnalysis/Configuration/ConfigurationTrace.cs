@@ -271,11 +271,35 @@ internal sealed class TracedBody
 /// <param name="CallPath">The calls from the entry point to its body, in path order: with the node, its identity.</param>
 /// <param name="Links">Every link of its path from the entry point, in path order.</param>
 /// <param name="Verdict">Its verdict.</param>
+/// <param name="Registration">
+/// The occurrence of the registration its options come from: the registration node and the calls from
+/// the entry point to the body that made it. Two calls of a helper that registers give two occurrences,
+/// and an action a nested helper adds keeps the occurrence of the registration it writes into.
+/// </param>
 internal sealed record TracedAction(
     ConfigurationAction Action,
     IReadOnlyList<SyntaxNode> CallPath,
     IReadOnlyList<ConfigurationLink> Links,
-    ConfigurationVerdict Verdict);
+    ConfigurationVerdict Verdict,
+    RegistrationOccurrence? Registration);
+
+/// <summary>An occurrence of a registration: its node and the call path from the entry point to the body that made it.</summary>
+internal sealed record RegistrationOccurrence(SyntaxNode Registration, IReadOnlyList<SyntaxNode> CallPath)
+{
+    /// <inheritdoc/>
+    public bool Equals(RegistrationOccurrence? other) =>
+        other != null && Registration == other.Registration && CallPath.SequenceEqual(other.CallPath);
+
+    /// <inheritdoc/>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Registration);
+        foreach (var call in CallPath)
+            hash.Add(call);
+        return hash.ToHashCode();
+    }
+}
 
 /// <summary>
 /// The configuration the walk from the entry point reached: the traced bodies in execution order, the
@@ -328,7 +352,7 @@ internal sealed class ConfigurationTrace
     /// sequence is as long as the number of actions the code runs.
     /// </summary>
     public IEnumerable<TracedAction> Actions =>
-        Expand(Root, [], ImmutableList<ConfigurationLink>.Empty, static _ => null);
+        Expand(Root, [], [Root.Node], ImmutableList<ConfigurationLink>.Empty, static _ => null);
 
     /// <summary>
     /// The actions of <paramref name="body"/> on their full paths. <paramref name="removalAfterBody"/>
@@ -337,6 +361,7 @@ internal sealed class ConfigurationTrace
     private IEnumerable<TracedAction> Expand(
         TracedBody body,
         ImmutableList<SyntaxNode> callPath,
+        ImmutableList<SyntaxNode> bodies,
         ImmutableList<ConfigurationLink> prefix,
         Func<OptionsKind, ConfigurationLink?> removalAfterBody)
     {
@@ -350,15 +375,32 @@ internal sealed class ConfigurationTrace
                 case ActionEntry { Action: var action }:
                     var links = prefix.AddRange(action.Links);
                     var removal = action.Options is { } options ? RemovalAfterEntry(options.Kind) : null;
-                    yield return new TracedAction(action, callPath, links, LinkProof.VerdictOf(links, removal, EarlyReadOf(action)));
+                    yield return new TracedAction(action, callPath, links, LinkProof.VerdictOf(links, removal, EarlyReadOf(action)),
+                        Occurrence(action, callPath, bodies));
                     break;
 
                 case CallEntry call:
-                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), prefix.AddRange(call.Links), RemovalAfterEntry))
+                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), bodies.Add(call.Body.Node), prefix.AddRange(call.Links), RemovalAfterEntry))
                         yield return inner;
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// The occurrence of the registration of <paramref name="action"/>: the nearest body on its path that
+    /// holds the registration node (<paramref name="bodies"/>[i] is the body after <paramref name="callPath"/>[..i]).
+    /// </summary>
+    private static RegistrationOccurrence? Occurrence(ConfigurationAction action, ImmutableList<SyntaxNode> callPath, ImmutableList<SyntaxNode> bodies)
+    {
+        if (action.Options?.Registration is not { } registration)
+            return null;
+        for (var i = bodies.Count - 1; i >= 0; i--)
+        {
+            if (bodies[i].SyntaxTree == registration.SyntaxTree && bodies[i].Span.Contains(registration.Span))
+                return new RegistrationOccurrence(registration, callPath.Take(i).ToList());
+        }
+        return new RegistrationOccurrence(registration, callPath);
     }
 
     /// <summary>The first early read of the options of <paramref name="action"/>, if any (ПР-7).</summary>
