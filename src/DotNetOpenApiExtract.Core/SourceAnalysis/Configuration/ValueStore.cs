@@ -1,0 +1,216 @@
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
+
+/// <summary>Why the walk does not compute a value (US-5, «отказ»).</summary>
+internal enum ValueFailureKind
+{
+    /// <summary>A write that does not run on every path (ПР-3), with no unconditional write after it.</summary>
+    ConditionalWrite,
+
+    /// <summary>A variable given another object by a choice (<c>?:</c>, <c>switch</c>, <c>??</c>, <c>?.</c>).</summary>
+    NotStraight,
+
+    /// <summary>The object went to code the tool does not read: a method without a body in the project, a delegate it does not read.</summary>
+    Escaped,
+
+    /// <summary>The variable was passed by <c>ref</c> or <c>out</c>: it may hold another object after the call.</summary>
+    ByReference,
+}
+
+/// <summary>A value read as written at its own place: a literal, a constant, a read of configuration, a call.</summary>
+/// <param name="Expression">The expression, without parentheses and casts.</param>
+internal sealed record ExpressionValue(ExpressionSyntax Expression) : TracedValue;
+
+/// <summary>An object of the document metadata the walk follows: every variable and field that holds it is this object.</summary>
+/// <param name="Object">The object.</param>
+internal sealed record ReferenceValue(TrackedObject Object) : TracedValue;
+
+/// <summary>A value the walk does not compute, and where it stopped computing it.</summary>
+/// <param name="Place">The node that made it unknown: the write, the call, the reassignment.</param>
+/// <param name="Kind">Why.</param>
+internal sealed record FailedValue(SyntaxNode Place, ValueFailureKind Kind) : TracedValue;
+
+/// <summary>
+/// A variable a delegate of a registration reads from the code around it: the host runs the delegate when it
+/// creates the options, after the whole configuration, so the variable is read in its last value (ПР-7).
+/// </summary>
+/// <param name="Cell">The variable.</param>
+internal sealed record CapturedValue(VariableCell Cell) : TracedValue
+{
+    /// <summary>The last value of the variable, through any variable it holds.</summary>
+    public TracedValue Final => ValueStore.Deref(this);
+}
+
+/// <summary>A local variable a delegate captures: its value follows every write until the configuration ends.</summary>
+internal sealed class VariableCell(TracedValue value)
+{
+    /// <summary>The latest value written to the variable before the end of the configuration.</summary>
+    public TracedValue Value { get; set; } = value;
+}
+
+/// <summary>
+/// The state of a <see cref="TrackedObject"/> at one moment: the value of each member written, in the order of the
+/// first write; the entries of a dictionary; and, when the object went to code the tool does not read, where —
+/// every member not written after that is unknown. A state is never changed: a write makes a new one.
+/// </summary>
+internal sealed class ObjectState
+{
+    /// <summary>The state of an object whose creation sets nothing.</summary>
+    public static ObjectState Empty { get; } = new([], [], null, null);
+
+    private ObjectState(
+        ImmutableList<ObjectMember> members, ImmutableList<ObjectEntry> entries, FailedValue? failure, FailedValue? entriesFailure)
+    {
+        Members = members;
+        Entries = entries;
+        Failure = failure;
+        EntriesFailure = entriesFailure;
+    }
+
+    /// <summary>The members written, in the order of their first write, each with its latest value and the place of that write.</summary>
+    public ImmutableList<ObjectMember> Members { get; }
+
+    /// <summary>The entries of a dictionary, in the order of their first write.</summary>
+    public ImmutableList<ObjectEntry> Entries { get; }
+
+    /// <summary>Where the object went to code the tool does not read: every member not written since is unknown.</summary>
+    public FailedValue? Failure { get; }
+
+    /// <summary>Where the entries stopped being known: a change of the dictionary the tool does not follow.</summary>
+    public FailedValue? EntriesFailure { get; }
+
+    /// <summary>The value of the member <paramref name="name"/>, or <see langword="null"/> when it was not written.</summary>
+    public ObjectMember? Member(string name) => Members.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.Ordinal));
+
+    /// <summary>This state with <paramref name="name"/> set to <paramref name="value"/> by <paramref name="place"/>.</summary>
+    public ObjectState With(string name, TracedValue value, SyntaxNode place, ExpressionSyntax written)
+    {
+        var member = new ObjectMember(name, value, place, written);
+        var index = Members.FindIndex(m => string.Equals(m.Name, name, StringComparison.Ordinal));
+        return new ObjectState(index < 0 ? Members.Add(member) : Members.SetItem(index, member), Entries, Failure, EntriesFailure);
+    }
+
+    /// <summary>This state with the entry <paramref name="key"/> set to <paramref name="value"/> by <paramref name="place"/>.</summary>
+    public ObjectState WithEntry(ObjectEntry entry) => new(Members, Entries.Add(entry), Failure, EntriesFailure);
+
+    /// <summary>This state with its entries unknown from <paramref name="failure"/>.</summary>
+    public ObjectState WithEntriesFailed(FailedValue failure) => new(Members, [], Failure, failure);
+
+    /// <summary>The state after the object went to code the tool does not read at <paramref name="failure"/>: nothing written so far is known.</summary>
+    public ObjectState Escaped(FailedValue failure) => new([], [], failure, failure);
+
+    /// <summary>
+    /// The state after code that may or may not have run changed this one into <paramref name="after"/> (ПР-3):
+    /// a member it wrote is unknown at its write, the entries it changed are unknown, an escape stays.
+    /// </summary>
+    public ObjectState Conditionally(ObjectState after)
+    {
+        if (ReferenceEquals(this, after))
+            return this;
+        var members = after.Members.Select(m => Member(m.Name) is { } before && Equals(before.Value, m.Value)
+            ? m
+            : m with { Value = new FailedValue(m.Place, ValueFailureKind.ConditionalWrite) }).ToImmutableList();
+        // A member written before and not after an escape inside the condition: it may be what it was or unknown.
+        if (after.Failure != null && Failure == null)
+            members = [];
+        // Entries are only ever added, or dropped together with a failure: a change without a failure added one.
+        var entriesFailure = after.EntriesFailure;
+        if (entriesFailure == null && !after.Entries.SequenceEqual(Entries))
+            entriesFailure = new FailedValue(after.Entries[^1].Place, ValueFailureKind.ConditionalWrite);
+        return new ObjectState(members, entriesFailure == null ? after.Entries : [], after.Failure ?? Failure, entriesFailure);
+    }
+}
+
+/// <summary>A member of a tracked object and the write that gave it its value.</summary>
+/// <param name="Name">The member.</param>
+/// <param name="Value">Its value.</param>
+/// <param name="Place">The write: the assignment, in an initializer or a statement.</param>
+/// <param name="Written">The expression of the value as written at the write.</param>
+internal sealed record ObjectMember(string Name, TracedValue Value, SyntaxNode Place, ExpressionSyntax Written);
+
+/// <summary>An entry of a tracked dictionary and the write that gave it.</summary>
+/// <param name="Key">The key.</param>
+/// <param name="Value">The value.</param>
+/// <param name="Place">The write: the indexed assignment, the <c>Add</c> call, the entry of the initializer.</param>
+/// <param name="KeyWritten">The key as written.</param>
+/// <param name="Written">The value as written.</param>
+internal sealed record ObjectEntry(TracedValue Key, TracedValue Value, SyntaxNode Place, ExpressionSyntax KeyWritten, ExpressionSyntax Written);
+
+/// <summary>
+/// An object of the document metadata created straight in the walk — an <c>OpenApiInfo</c>, a security scheme,
+/// their nested objects, a dictionary of scopes (US-5). A registration that receives it keeps this object: its
+/// members are read in their state at the end of the configuration (ПР-7). A variable that names it, an alias,
+/// a parameter of a method of the project are the same object.
+/// </summary>
+internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation, long serial)
+{
+    /// <summary>The creation, or <see langword="null"/> for an object the tool knows the type holds without one.</summary>
+    public BaseObjectCreationExpressionSyntax? Creation { get; } = creation;
+
+    /// <summary>The order of the creation in the walk: an object created inside a body has a higher one than any created before it.</summary>
+    public long Serial { get; } = serial;
+
+    /// <summary>The current state. A write replaces it; a state already read stays as it was.</summary>
+    public ObjectState State { get; set; } = ObjectState.Empty;
+}
+
+/// <summary>The rules of the values the walk follows (US-5), shared by the walk and the readers.</summary>
+internal static class ValueStore
+{
+    /// <summary>The names of the types whose objects the walk follows: the document metadata and the security schemes.</summary>
+    private static readonly HashSet<string> TrackedTypes = new(StringComparer.Ordinal)
+    {
+        "OpenApiInfo", "OpenApiContact", "OpenApiLicense", "OpenApiExternalDocs",
+        "OpenApiSecurityScheme", "OpenApiOAuthFlows", "OpenApiOAuthFlow", "Dictionary",
+    };
+
+    /// <summary>
+    /// Whether the walk follows the object <paramref name="creation"/> creates: its type, bound or as written, is
+    /// one of the document metadata, or it is a target-typed <c>new()</c> with an initializer (whose type is
+    /// the member or the parameter it is given to).
+    /// </summary>
+    public static bool IsTracked(BaseObjectCreationExpressionSyntax creation, INamedTypeSymbol? type)
+    {
+        if (type is { TypeKind: not TypeKind.Error })
+            return TrackedTypes.Contains(type.Name);
+        return creation switch
+        {
+            ObjectCreationExpressionSyntax explicitCreation => TrackedTypes.Contains(TypeSyntaxHelper.GetUnqualifiedTypeName(explicitCreation.Type)),
+            _ => creation.Initializer != null,
+        };
+    }
+
+    /// <summary>Whether <paramref name="type"/> is one whose values the walk follows when a variable of it is assigned.</summary>
+    public static bool IsTrackedType(ITypeSymbol? type) => type is INamedTypeSymbol { TypeKind: not TypeKind.Error } named && TrackedTypes.Contains(named.Name);
+
+    /// <summary>Whether <paramref name="value"/> is one the store computes (an expression, an object, a failure, a captured variable).</summary>
+    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue;
+
+    /// <summary><paramref name="value"/> through the captured variables it names: their last value.</summary>
+    public static TracedValue Deref(TracedValue value)
+    {
+        for (var depth = 0; value is CapturedValue captured && depth < 64; depth++)
+            value = captured.Cell.Value;
+        return value is CapturedValue ? TracedValue.Unknown : value;
+    }
+
+    /// <summary>The objects <paramref name="values"/> reach through their members, each once, in a fixed order.</summary>
+    public static IEnumerable<TrackedObject> Reached(IEnumerable<TracedValue> values)
+    {
+        var seen = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TracedValue>(values.Reverse());
+        while (pending.Count > 0)
+        {
+            if (Deref(pending.Pop()) is not ReferenceValue { Object: var tracked } || !seen.Add(tracked))
+                continue;
+            yield return tracked;
+            foreach (var member in tracked.State.Members.Reverse())
+                pending.Push(member.Value);
+            foreach (var entry in tracked.State.Entries.Reverse())
+                pending.Push(entry.Value);
+        }
+    }
+}
