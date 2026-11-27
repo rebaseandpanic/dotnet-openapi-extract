@@ -234,6 +234,11 @@ internal static class OptionsBinding
             }
         }
 
+        // A class of IConfigureNamedOptions<T> is deferred as a whole (US-8): its Configure of the base
+        // IConfigureOptions<T> is not read either.
+        if (type.AllInterfaces.Any(i => ConfigurationSurface.OptionsInterfaceOfSymbol(i) is { Deferred: true }))
+            return new OptionsClasses([], Undecided: false);
+
         var bodies = new List<OptionsClassBody>();
         foreach (var implemented in interfaces)
         {
