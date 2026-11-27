@@ -245,6 +245,7 @@ internal sealed class TracedBody
         Entries = entries;
         OptionsKinds = entries.SelectMany(KindsOf).ToHashSet();
         HasEvents = entries.Any(e => e is EventEntry || e is CallEntry { Body.HasEvents: true });
+        HasRemovals = entries.Any(e => e is EventEntry { Event.Kind: LinkKind.Removal } || e is CallEntry { Body.HasRemovals: true });
     }
 
     /// <summary>The body node: a method body, an expression body, a compilation unit of top-level statements.</summary>
@@ -258,6 +259,9 @@ internal sealed class TracedBody
 
     /// <summary>Whether a removal or an early read happens in it, transitively.</summary>
     public bool HasEvents { get; }
+
+    /// <summary>Whether a removal happens in it, transitively.</summary>
+    public bool HasRemovals { get; }
 
     private static IEnumerable<OptionsKind> KindsOf(TraceEntry entry) => entry switch
     {
@@ -370,7 +374,8 @@ internal sealed class ConfigurationTrace
     /// The actions as the consumers fold them, in execution order: <see cref="Actions"/>, except that a call
     /// repeated right after an equal one is read once. Equal calls lead to one traced body (the same key
     /// of its summary), write their arguments the same way, have links with one verdict and hold no
-    /// removal and no read of options: the second runs the same actions with the same values and verdicts,
+    /// removal: the second runs the same actions with the same values and verdicts (an early read affects
+    /// every action of its options type wherever it stands, so it decides both calls alike),
     /// and every fold of a consumer — the last value wins, the first value wins, an unapplied action makes
     /// a value unknown — ends the same after it. A call graph that calls each helper twice stays linear.
     /// </summary>
@@ -434,12 +439,12 @@ internal sealed class ConfigurationTrace
 
     /// <summary>
     /// Whether <paramref name="repeat"/>, right after <paramref name="previous"/>, runs the same actions
-    /// with the same values and verdicts: one traced body without events, arguments written alike, links
+    /// with the same values and verdicts: one traced body without removals, arguments written alike, links
     /// with one verdict.
     /// </summary>
     private static bool IsRepeat(CallEntry previous, CallEntry repeat) =>
         ReferenceEquals(previous.Body, repeat.Body)
-        && !repeat.Body.HasEvents
+        && !repeat.Body.HasRemovals
         && previous.Call is InvocationExpressionSyntax first && repeat.Call is InvocationExpressionSyntax second
         && Microsoft.CodeAnalysis.CSharp.SyntaxFactory.AreEquivalent(first.ArgumentList, second.ArgumentList)
         && VerdictClass(previous.Links) == VerdictClass(repeat.Links);
