@@ -873,64 +873,79 @@ internal sealed class ConfigurationWalker
         {
             var parameter = ParameterOf(symbol, argument, index);
             if (IsDelegateArgument(argument.Expression, parameter))
-                ReadDelegate(invocation, surface.Name, argument.Expression, optionsValue);
+                ReadDelegate(invocation, surface.Name, argument.Expression, (position, _, _) => position == 0 ? optionsValue : TracedValue.Unknown,
+                    optionsValue, options, Arity(parameter) ?? [1]);
             else
                 Eval(argument.Expression);
         }
     }
 
-    /// <summary>A registration of the host builder: its delegate reads the web host builder or the host collection.</summary>
+    /// <summary>
+    /// The values a delegate's parameters receive from the host that runs it: by the position of the
+    /// parameter, the number of parameters, and its bound type when it has one.
+    /// </summary>
+    private delegate TracedValue DelegateArguments(int position, int count, ITypeSymbol? type);
+
+    /// <summary>
+    /// A registration of the host builder: its delegate — a lambda, a method group, a delegate variable —
+    /// receives the host collection (<c>ConfigureServices</c>) or the web host builder
+    /// (<c>ConfigureWebHostDefaults</c>, <c>ConfigureWebHost</c>), by its type or, without one, as its last
+    /// parameter.
+    /// </summary>
     private void EvalHostRegistration(InvocationExpressionSyntax invocation, SurfaceCall surface, TracedValue receiver, IMethodSymbol? symbol)
     {
         var origin = (receiver as ReceiverValue)?.Origin ?? new Origin(OriginKind.Unknown, invocation);
-        foreach (var argument in invocation.ArgumentList.Arguments)
+        var provenance = Provenance.Through(invocation, receiver.Provenance);
+        var wanted = surface.Name == "ConfigureServices" ? ReceiverKind.Services : ReceiverKind.WebHostBuilder;
+        TracedValue Arguments(int position, int count, ITypeSymbol? type)
         {
-            if (ObjectView.Strip(argument.Expression) is not AnonymousFunctionExpressionSyntax lambda)
-            {
-                Eval(argument.Expression);
-                continue;
-            }
+            var kind = type is { } bound and not IErrorTypeSymbol ? ConfigurationSurface.KindOfType(bound) : null;
+            return kind == wanted || kind == null && (type == null || type is IErrorTypeSymbol) && position == count - 1
+                ? new ReceiverValue(wanted, origin, provenance)
+                : TracedValue.Unknown;
+        }
 
-            var parameters = ParametersOf(lambda);
-            var provenance = Provenance.Through(invocation, receiver.Provenance);
-            WalkLambda(lambda, parameter =>
-            {
-                var type = (Model(parameter.SyntaxTree)?.GetDeclaredSymbol(parameter) as IParameterSymbol)?.Type;
-                var kind = type != null ? ConfigurationSurface.KindOfType(type) : null;
-                var isLast = parameter == parameters[^1];
-                return surface.Name == "ConfigureServices"
-                    ? kind == ReceiverKind.Services || (kind == null && isLast)
-                        ? new ReceiverValue(ReceiverKind.Services, origin, provenance)
-                        : TracedValue.Unknown
-                    : kind == ReceiverKind.WebHostBuilder || (kind == null && isLast)
-                        ? new ReceiverValue(ReceiverKind.WebHostBuilder, origin, provenance)
-                        : TracedValue.Unknown;
-            });
+        foreach (var (argument, index) in invocation.ArgumentList.Arguments.Select((a, i) => (a, i)))
+        {
+            var parameter = ParameterOf(symbol, argument, index);
+            if (IsDelegateArgument(argument.Expression, parameter))
+                ReadDelegate(invocation, surface.Name, argument.Expression, Arguments, receiver, options: null, Arity(parameter) ?? [1, 2]);
+            else
+                Eval(argument.Expression);
         }
     }
 
+    /// <summary>The number of parameters of the delegate type of <paramref name="parameter"/>, when it binds.</summary>
+    private static IReadOnlyList<int>? Arity(IParameterSymbol? parameter) =>
+        parameter?.Type is INamedTypeSymbol { TypeKind: TypeKind.Delegate, DelegateInvokeMethod: { } invoke } ? [invoke.Parameters.Length] : null;
+
     /// <summary>
     /// Reads a delegate a registration receives: a lambda or an anonymous method where it stands; an
-    /// argument chosen by a condition, each candidate under the link of the choice. A delegate of another
-    /// form is read by the call targets.
+    /// argument chosen by a condition, each candidate under the link of the choice; a delegate variable or
+    /// a method group by the call targets. <paramref name="arguments"/> gives what its parameters receive;
+    /// <paramref name="arity"/> the numbers of parameters it may have.
     /// </summary>
-    private void ReadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, OptionsValue options)
+    private void ReadDelegate(
+        InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, DelegateArguments arguments,
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
     {
         var value = ObjectView.Strip(argument);
         if (IsChoice(value) != null)
         {
             foreach (var candidate in Candidates(value))
-                ReadDelegate(registration, name, candidate, options);
+                ReadDelegate(registration, name, candidate, arguments, receiver, options, arity);
             return;
         }
 
         if (value is AnonymousFunctionExpressionSyntax lambda)
         {
-            WalkDelegateBody(lambda, options);
+            var parameters = ParametersOf(lambda);
+            WalkLambda(lambda, parameter => arguments(IndexOf(parameters, parameter), parameters.Count,
+                (Model(parameter.SyntaxTree)?.GetDeclaredSymbol(parameter) as IParameterSymbol)?.Type));
             return;
         }
 
-        ReadOtherDelegate(registration, name, value, options);
+        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity);
     }
 
     /// <summary>Walks the body of <paramref name="lambda"/> with its first parameter bound to <paramref name="options"/>.</summary>
@@ -938,6 +953,16 @@ internal sealed class ConfigurationWalker
     {
         var first = ParametersOf(lambda).FirstOrDefault();
         WalkLambda(lambda, parameter => parameter == first ? options : TracedValue.Unknown);
+    }
+
+    private static int IndexOf(IReadOnlyList<ParameterSyntax> parameters, ParameterSyntax parameter)
+    {
+        for (var i = 0; i < parameters.Count; i++)
+        {
+            if (parameters[i] == parameter)
+                return i;
+        }
+        return -1;
     }
 
     /// <summary>
@@ -1161,17 +1186,19 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// A delegate of a registration that is not a lambda (ПР-4): a delegate variable with one straight value
-    /// is read by that value; a method group by the rule of a call, the options being its argument; any
-    /// other form is not read, and the registration is not applied for each area its options set.
+    /// is read by that value; a method group by the rule of a call, its parameters receiving what
+    /// <paramref name="arguments"/> gives; any other form is not read, and the registration is not applied.
     /// </summary>
-    private void ReadOtherDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options)
+    private void ReadOtherDelegate(
+        InvocationExpressionSyntax registration, string name, ExpressionSyntax value, DelegateArguments arguments,
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
     {
         var model = Model(value.SyntaxTree);
         var info = model?.GetSymbolInfo(value);
         var bound = info?.Symbol;
 
         // A delegate variable: a local, read by its one value.
-        if (value is IdentifierNameSyntax variable && (bound is ILocalSymbol || bound == null && _targets.MatchingDeclarations(variable, 1).Count() == 0))
+        if (value is IdentifierNameSyntax variable && (bound is ILocalSymbol || bound == null && !arity.Any(a => _targets.MatchingDeclarations(variable, a).Any())))
         {
             if (_readingVariables.Contains(variable.Identifier.Text))
                 return;
@@ -1180,7 +1207,7 @@ internal sealed class ConfigurationWalker
                 _readingVariables.Add(variable.Identifier.Text);
                 try
                 {
-                    ReadDelegate(registration, name, single, options);
+                    ReadDelegate(registration, name, single, arguments, receiver, options, arity);
                 }
                 finally
                 {
@@ -1189,44 +1216,61 @@ internal sealed class ConfigurationWalker
                 return;
             }
 
-            UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: bound != null);
+            UnreadDelegate(registration, name, value, receiver, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: bound != null);
             return;
         }
 
         if (value is IdentifierNameSyntax or MemberAccessExpressionSyntax)
         {
             var group = bound as IMethodSymbol ?? (info?.CandidateSymbols is [IMethodSymbol only] ? only : null);
-            var receiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
-            if (_targets.OfGroup(value, bound as IMethodSymbol, receiver, parameters: 1) is { } target)
+            var groupReceiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
+            var target = arity.Select(count => (Count: count, Target: _targets.OfGroup(value, bound as IMethodSymbol, groupReceiver, parameters: count)))
+                .FirstOrDefault(t => t.Target != null);
+            if (target.Target is { } found)
             {
-                var link = LinkProof.Prove(LinkKind.Call, value, target.BySymbol ? target.Outcome : null, target.Outcome,
-                    () => BindingInputAt(registration, options));
-                var optionsPosition = target.ReceiverIsThis ? 1 : 0;
-                foreach (var candidate in target.Candidates)
+                var link = LinkProof.Prove(LinkKind.Call, value, found.BySymbol ? found.Outcome : null, found.Outcome,
+                    () => BindingInputAt(registration, receiver));
+                var offset = found.ReceiverIsThis ? 1 : 0;
+                foreach (var candidate in found.Candidates)
                 {
-                    EnterDeclaration(value, link, candidate, position => position == optionsPosition
-                        ? options
-                        : position == 0 && target.ReceiverIsThis ? receiver : TracedValue.Unknown);
+                    var types = ParameterTypes(candidate);
+                    var count = types.Count - offset;
+                    EnterDeclaration(value, link, candidate, position => position < offset
+                        ? groupReceiver
+                        : arguments(position - offset, count, position < types.Count ? types[position] : null));
                 }
                 return;
             }
 
-            UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: group != null);
+            UnreadDelegate(registration, name, value, receiver, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: group != null);
             return;
         }
 
         Eval(value);
-        UnreadDelegate(registration, name, value, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: true);
+        UnreadDelegate(registration, name, value, receiver, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: true);
+    }
+
+    /// <summary>The bound types of the parameters of a method or local function declaration, in order (null where they do not bind).</summary>
+    private IReadOnlyList<ITypeSymbol?> ParameterTypes(SyntaxNode declaration)
+    {
+        var parameters = declaration switch
+        {
+            MethodDeclarationSyntax method => method.ParameterList.Parameters,
+            LocalFunctionStatementSyntax function => function.ParameterList.Parameters,
+            _ => default,
+        };
+        return parameters.Select(p => (Model(p.SyntaxTree)?.GetDeclaredSymbol(p) as IParameterSymbol)?.Type).ToList();
     }
 
     /// <summary>
     /// A delegate that is not read: what it sets is not known, so the registration gives one action without
     /// an area, not applied for <paramref name="outcome"/> at the delegate.
     /// </summary>
-    private void UnreadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options, LinkOutcome outcome, bool bound)
+    private void UnreadDelegate(
+        InvocationExpressionSyntax registration, string name, ExpressionSyntax value, TracedValue receiver, OptionsRef? options, LinkOutcome outcome, bool bound)
     {
-        var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, options));
-        RecordWith(link, value, name, ActionKind.Registration, [], field: null, options.Ref, []);
+        var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, receiver));
+        RecordWith(link, value, name, ActionKind.Registration, [], field: null, options, []);
     }
 
     /// <summary>
