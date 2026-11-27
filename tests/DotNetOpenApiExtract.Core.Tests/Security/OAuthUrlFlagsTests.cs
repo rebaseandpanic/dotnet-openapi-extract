@@ -389,7 +389,9 @@ public class OAuthUrlFlagsTests
     private static readonly string WithRequirements = Definitions(
         ImplicitScheme("oauth", $"AuthorizationUrl = {NotComputed},"),
         """c.AddSecurityDefinition("key", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });""",
-        """c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("oauth", document)] = [], [new OpenApiSecuritySchemeReference("key", document)] = [] });""");
+        """c.AddSecurityDefinition("other", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Other" });""",
+        """c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("oauth", document)] = [], [new OpenApiSecuritySchemeReference("key", document)] = [] });""",
+        """c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("other", document)] = [] });""");
 
     private static IReadOnlyList<IReadOnlyList<string>> OperationRequirements(JsonNode document, string path) =>
         TraceBuild.At(document, $"/paths/{path.Replace("/", "~1")}/get/security") is JsonArray security
@@ -402,8 +404,9 @@ public class OAuthUrlFlagsTests
         var (document, _) = Build(WithRequirements, new Flags(Authorization: For("oauth")),
             defaultScheme: "oauth", map: new Dictionary<string, string> { ["Undeclared"] = "oauth" });
 
-        TraceBuild.Requirements(document).Should().ContainSingle().Which.Should().BeEquivalentTo(["oauth", "key"]);
-        OperationRequirements(document, "/roles/oauth").Should().ContainSingle(r => r.Contains("oauth"));
+        // SC-004: both groups of the document whole (AND inside, OR between), both alternatives of the operation.
+        TraceBuild.Requirements(document).Should().BeEquivalentTo(new[] { new[] { "oauth", "key" }, new[] { "other" } }, o => o.WithStrictOrdering());
+        OperationRequirements(document, "/roles/oauth").Should().BeEquivalentTo(new[] { new[] { "oauth" }, new[] { "key" } }, o => o.WithStrictOrdering());
         OperationRequirements(document, "/roles/inherited").SelectMany(r => r).Should().Contain("oauth");
         OperationRequirements(document, "/consumers/search").Should().ContainSingle().Which.Should().Equal("oauth");
     }
@@ -413,8 +416,9 @@ public class OAuthUrlFlagsTests
     {
         var (document, _) = Build(WithRequirements);
 
-        TraceBuild.Requirements(document).Should().ContainSingle().Which.Should().Equal("key");
-        OperationRequirements(document, "/roles/oauth").SelectMany(r => r).Should().NotContain("oauth");
+        // SC-004: only the group and the alternative that name the omitted scheme shrink.
+        TraceBuild.Requirements(document).Should().BeEquivalentTo(new[] { new[] { "key" }, new[] { "other" } }, o => o.WithStrictOrdering());
+        OperationRequirements(document, "/roles/oauth").Should().BeEquivalentTo(new[] { new[] { "key" } }, o => o.WithStrictOrdering());
 
         Throwing(WithRequirements, null, defaultScheme: "oauth").Error.Should().BeOfType<OpenApiConfigurationException>();
         Throwing(WithRequirements, null, map: new Dictionary<string, string> { ["Undeclared"] = "oauth" }).Error.Should().BeOfType<OpenApiConfigurationException>();
