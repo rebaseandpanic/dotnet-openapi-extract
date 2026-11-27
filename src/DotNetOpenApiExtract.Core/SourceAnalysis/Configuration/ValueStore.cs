@@ -44,6 +44,14 @@ internal sealed record CapturedValue(VariableCell Cell) : TracedValue
     public TracedValue Final => ValueStore.Deref(this);
 }
 
+/// <summary>
+/// A member of an object read through a variable a delegate of a registration captures: the host runs the delegate
+/// after the configuration, so the member is read in the state the configuration leaves the object in (ПР-7).
+/// </summary>
+/// <param name="Owner">The captured variable, or a member read through it.</param>
+/// <param name="Member">The member.</param>
+internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : TracedValue;
+
 /// <summary>A local variable a delegate captures: its value follows every write until the configuration ends.</summary>
 internal sealed class VariableCell(TracedValue value)
 {
@@ -211,14 +219,31 @@ internal static class ValueStore
     public static bool IsTrackedType(ITypeSymbol? type) => type is INamedTypeSymbol { TypeKind: not TypeKind.Error } named && TrackedTypes.Contains(named.Name);
 
     /// <summary>Whether <paramref name="value"/> is one the store computes (an expression, an object, a failure, a captured variable).</summary>
-    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue;
+    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue;
 
-    /// <summary><paramref name="value"/> through the captured variables it names: their last value.</summary>
+    /// <summary>
+    /// <paramref name="value"/> through the captured variables it names, their last value, and the members read
+    /// through them, in the state the object is in.
+    /// </summary>
     public static TracedValue Deref(TracedValue value)
     {
-        for (var depth = 0; value is CapturedValue captured && depth < 64; depth++)
-            value = captured.Cell.Value;
-        return value is CapturedValue ? TracedValue.Unknown : value;
+        for (var depth = 0; depth < 64; depth++)
+        {
+            switch (value)
+            {
+                case CapturedValue captured:
+                    value = captured.Cell.Value;
+                    continue;
+                case DeferredMemberValue deferred:
+                    value = Deref(deferred.Owner) is ReferenceValue { Object.State: var state }
+                        ? state.Member(deferred.Member)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown
+                        : TracedValue.Unknown;
+                    continue;
+                default:
+                    return value;
+            }
+        }
+        return TracedValue.Unknown;
     }
 
     /// <summary>The objects <paramref name="values"/> reach through their members, each once, in a fixed order.</summary>

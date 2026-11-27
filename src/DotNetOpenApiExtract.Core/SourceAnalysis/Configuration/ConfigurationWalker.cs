@@ -776,7 +776,10 @@ internal sealed class ConfigurationWalker
                 return new NestedOptionsValue(options.Ref, name, Provenance.Through(node, options.From));
         }
 
-        // A member of an object the walk follows reads the value its last write gave it (US-5).
+        // A member of an object a delegate reads through a captured variable is read as the configuration leaves
+        // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
+        if (receiver is CapturedValue or DeferredMemberValue && ValueStore.Deref(receiver) is ReferenceValue)
+            return new DeferredMemberValue(receiver, name);
         if (ValueStore.Deref(receiver) is ReferenceValue { Object.State: var state })
         {
             if (state.Member(name) is { } member)
@@ -2008,6 +2011,9 @@ internal sealed class ConfigurationWalker
     private TracedValue ValueOfPath(ExpressionSyntax expression) => ObjectView.Strip(expression) switch
     {
         IdentifierNameSyntax identifier => Lookup(identifier),
+        MemberAccessExpressionSyntax member when ValueOfPath(member.Expression) is var owner and (CapturedValue or DeferredMemberValue)
+                                                 && ValueStore.Deref(owner) is ReferenceValue =>
+            new DeferredMemberValue(owner, member.Name.Identifier.Text),
         MemberAccessExpressionSyntax member when ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object.State: var state } =>
             state.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown,
         _ => TracedValue.Unknown,
@@ -2026,7 +2032,7 @@ internal sealed class ConfigurationWalker
         var value = ValueOfPath(stripped);
         var computed = value switch
         {
-            ReferenceValue or FailedValue or CapturedValue => true,
+            ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
             // A local holding an expression, or a member of an object the walk follows; a parameter is read by its call path.
             ExpressionValue => stripped is MemberAccessExpressionSyntax || Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
             _ => false,

@@ -201,6 +201,23 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/version").Should().Be("2");
     }
 
+    [Fact]
+    public void MemberOfACapturedObject_IsReadAsTheConfigurationLeavesTheObject()
+    {
+        // ПР-7: the delegate runs after the configuration, when the version is "second".
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "T", Version = "first" };
+            builder.Services.AddSwaggerGen(c =>
+                c.AddSecurityDefinition(info.Version!, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" }));
+            info.Version = "second";
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("second");
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
