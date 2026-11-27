@@ -76,9 +76,14 @@ internal static class OptionsBinding
     {
         if (surface.Options is not { } kind || !ConfigurationSurface.IsNameFiltered(kind) || surface.Entry.AllNames)
             return LinkOutcome.Yes;
-        if (NameArgument(invocation, symbol) is not { } argument)
-            return LinkOutcome.Yes;
+        return NameOutcome(NameArgument(invocation, symbol), compilation);
+    }
 
+    /// <summary>The outcome of an options name written as <paramref name="argument"/>; no argument is the default name.</summary>
+    private static LinkOutcome NameOutcome(ExpressionSyntax? argument, CSharpCompilation compilation)
+    {
+        if (argument == null)
+            return LinkOutcome.Yes;
         if (ObjectView.Strip(argument) is MemberAccessExpressionSyntax { Name.Identifier.Text: "DefaultName" })
             return LinkOutcome.Yes;
         return InvocationMatcher.GetStringValue(argument, compilation) switch
@@ -87,6 +92,20 @@ internal static class OptionsBinding
             DefaultName => LinkOutcome.Yes,
             _ => LinkOutcome.Elsewhere(LinkReason.ForeignName),
         };
+    }
+
+    /// <summary>
+    /// The outcome of the name an <c>OptionsBuilder&lt;T&gt;</c> is created for by <c>AddOptions&lt;T&gt;(name)</c>,
+    /// by the same rule as a registration's name; <see langword="null"/> for another builder.
+    /// </summary>
+    public static LinkOutcome? BuilderName(InvocationExpressionSyntax invocation, SurfaceCall surface, IMethodSymbol? symbol, CSharpCompilation compilation)
+    {
+        if (surface.Name != "AddOptions" || surface.Options is not { } kind || !ConfigurationSurface.IsNameFiltered(kind))
+            return null;
+        var argument = symbol != null
+            ? NameArgument(invocation, symbol)
+            : invocation.ArgumentList.Arguments is [var only] ? only.Expression : null;
+        return argument == null ? LinkOutcome.Yes : NameOutcome(argument, compilation);
     }
 
     /// <summary>

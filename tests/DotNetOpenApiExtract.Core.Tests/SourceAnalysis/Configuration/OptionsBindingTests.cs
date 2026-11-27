@@ -153,4 +153,27 @@ public class OptionsBindingTests
             (ProgramLine(program, "// base branch"), "security"),
         ]);
     }
+
+    [Fact]
+    public void OptionsBuilderName_GoesWithItsConfigure()
+    {
+        // ПР-5: the JSON options of the document are those of the default name; an OptionsBuilder created
+        // for another constant name registers elsewhere, for a name that is not a constant its
+        // applicability is unknown.
+        var program = ProgramHeader + """
+            builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>("internal").Configure(o => o.JsonSerializerOptions.WriteIndented = true); // named
+            var optionsName = builder.Configuration["OptionsName"];
+            builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>(optionsName!).PostConfigure(o => o.JsonSerializerOptions.WriteIndented = true); // unknown
+            builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>().Configure(o => o.JsonSerializerOptions.WriteIndented = false); // default
+            builder.Build().Run();
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Feature, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// named"), "json", "foreign-name"),
+            (ProgramLine(program, "// unknown"), "json", "unknown-applicability"),
+        ]);
+    }
 }

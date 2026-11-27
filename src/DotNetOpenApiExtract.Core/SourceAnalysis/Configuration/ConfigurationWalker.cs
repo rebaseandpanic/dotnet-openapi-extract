@@ -887,7 +887,9 @@ internal sealed class ConfigurationWalker
         }
 
         return surface.Entry.Result is { } result && receiver is ReceiverValue owner
-            ? new ReceiverValue(result, owner.Origin, provenance, surface.Kind == SurfaceKind.Builder ? surface.Options : owner.Options)
+            ? new ReceiverValue(result, owner.Origin, provenance,
+                surface.Kind == SurfaceKind.Builder ? surface.Options : owner.Options,
+                surface.Kind == SurfaceKind.Builder ? OptionsBinding.BuilderName(invocation, surface, symbol, _compilation) : owner.Name)
             : surface.Entry.Result == ReceiverKind.ServiceProvider ? new ServiceProviderValue(provenance) : TracedValue.Unknown;
     }
 
@@ -1374,8 +1376,11 @@ internal sealed class ConfigurationWalker
         if (!origin.Proved)
             yield return LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? origin : null, origin, Binding);
 
-        if (surface.Kind is SurfaceKind.Registration or SurfaceKind.SectionBinding
-            && OptionsBinding.Name(invocation, surface, symbol, _compilation) is { Proved: false } name)
+        // On an OptionsBuilder<T>, the name it was created for; elsewhere, the name the registration passes.
+        var named = receiver is ReceiverValue { Kind: ReceiverKind.OptionsBuilder, Name: { } builderName }
+            ? builderName
+            : OptionsBinding.Name(invocation, surface, symbol, _compilation);
+        if (surface.Kind is SurfaceKind.Registration or SurfaceKind.SectionBinding && named is { Proved: false } name)
             yield return LinkProof.Prove(LinkKind.Registration, invocation, surface.BySymbol ? name : null, name, Binding);
     }
 

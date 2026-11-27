@@ -58,9 +58,11 @@ internal sealed record UnknownValue : TracedValue;
 /// <summary>
 /// A service collection, a host builder or an intermediate builder: the receiver of registrations.
 /// <paramref name="Options"/> is the options type of an <c>OptionsBuilder&lt;T&gt;</c> or of an options object
-/// the walk did not get from a registration.
+/// the walk did not get from a registration. <paramref name="Name"/> is the outcome of the options name
+/// an <c>OptionsBuilder&lt;T&gt;</c> was created for (<c>AddOptions&lt;T&gt;("name")</c>): its
+/// <c>Configure</c> and <c>PostConfigure</c> register for that name.
 /// </summary>
-internal sealed record ReceiverValue(ReceiverKind Kind, Origin Origin, Provenance? From, OptionsKind? Options = null) : TracedValue
+internal sealed record ReceiverValue(ReceiverKind Kind, Origin Origin, Provenance? From, OptionsKind? Options = null, LinkOutcome? Name = null) : TracedValue
 {
     /// <inheritdoc/>
     public override Provenance? Provenance => From;
