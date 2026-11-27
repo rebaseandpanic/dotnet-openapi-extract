@@ -241,7 +241,8 @@ public static class JsonOptionsExtractor
         private JsonNamingPolicy? _dictionaryKeyPolicy;
         private JsonIgnoreCondition? _defaultIgnoreCondition;
         private JsonNumberHandling? _numberHandling;
-        private readonly List<(string Type, EnumConverterNaming? Policy)> _converters = [];
+        /// <summary>The converters in order; <c>Reference</c> is the variable a converter was added through, if any.</summary>
+        private readonly List<(string Type, EnumConverterNaming? Policy, ISymbol? Reference)> _converters = [];
         private bool _applied;
 
         public JsonContextOptions Result() => new()
@@ -339,28 +340,62 @@ public static class JsonOptionsExtractor
             switch (method)
             {
                 case "Add" when view is [var added]:
-                    if (Converter(added.Expression, context, onDiagnostic) is { } converter)
+                    if (Added(added.Expression, context, onDiagnostic) is { } converter)
                         _converters.Add(converter);
                     break;
                 case "Insert" when view is [var index, var inserted]:
-                    if (Converter(inserted.Expression, context, onDiagnostic) is { } insertedConverter)
+                    if (Added(inserted.Expression, context, onDiagnostic) is { } insertedConverter)
                         _converters.Insert(Math.Clamp(Index(index.Expression) ?? _converters.Count, 0, _converters.Count), insertedConverter);
                     break;
                 case "Clear":
                     _converters.Clear();
                     break;
                 case "Remove" when view is [var removed]:
-                    if (Converter(removed.Expression, context, onDiagnostic: null) is { } removedConverter)
-                    {
-                        var at = _converters.FindIndex(c => c.Type == removedConverter.Type);
-                        if (at >= 0)
-                            _converters.RemoveAt(at);
-                    }
+                    // A converter is removed by reference: the one added through the same variable. A new instance,
+                    // or a variable the tool did not see added, removes a converter it cannot tell.
+                    var reference = VariableOf(removed.Expression, context);
+                    var at = reference == null ? -1 : _converters.FindIndex(c => SymbolEqualityComparer.Default.Equals(c.Reference, reference));
+                    if (at >= 0)
+                        _converters.RemoveAt(at);
+                    else
+                        Unknown(removed.Expression, onDiagnostic);
                     break;
                 case "RemoveAt" when view is [var position] && Index(position.Expression) is { } removeAt && removeAt >= 0 && removeAt < _converters.Count:
                     _converters.RemoveAt(removeAt);
                     break;
             }
+        }
+
+        /// <summary>The converter a <c>new X(…)</c> or a variable initialized with one adds, with the variable.</summary>
+        private static (string Type, EnumConverterNaming? Policy, ISymbol? Reference)? Added(
+            ExpressionSyntax expression, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+        {
+            var reference = VariableOf(expression, context);
+            var creation = reference?.DeclaringSyntaxReferences is [var declared]
+                           && declared.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var initializer }
+                ? ObjectView.Strip(initializer)
+                : expression;
+            return Converter(creation, context, onDiagnostic) is { } converter ? (converter.Type, converter.Policy, reference) : null;
+        }
+
+        /// <summary>The local variable <paramref name="expression"/> names, when it binds to one.</summary>
+        private static ILocalSymbol? VariableOf(ExpressionSyntax expression, SourceAnalysisContext context) =>
+            expression is IdentifierNameSyntax identifier
+            && context.CompilationResult?.Compilation is { } compilation && compilation.ContainsSyntaxTree(identifier.SyntaxTree)
+                ? compilation.GetSemanticModel(identifier.SyntaxTree).GetSymbolInfo(identifier).Symbol as ILocalSymbol
+                : null;
+
+        /// <summary>The converters can no longer be told: they are left out, with one warning.</summary>
+        private void Unknown(ExpressionSyntax removed, Action<ExtractionDiagnostic>? onDiagnostic)
+        {
+            _converters.Clear();
+            DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+            {
+                Code     = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
+                Message  = $"JsonOptions.Converters.Remove({removed}) — which converter it removes cannot be determined statically; " +
+                           "the converters are left out.",
+                Subjects = ["Converters"],
+            });
         }
 
         private static int? Index(ExpressionSyntax expression) =>

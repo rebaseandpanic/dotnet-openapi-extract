@@ -476,4 +476,26 @@ public class JsonOptionsOnTraceTests
 
         TraceBuild.At(document, "/components/schemas/ItemDto/properties/item_id").Should().NotBeNull();
     }
+
+    [Theory]
+    [InlineData("var c = new JsonStringEnumConverter(); o.JsonSerializerOptions.Converters.Add(c); o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()); o.JsonSerializerOptions.Converters.Remove(c);", 1, false)]
+    [InlineData("o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()); o.JsonSerializerOptions.Converters.Remove(new JsonStringEnumConverter());", 0, true)]
+    public void RemoveOfAConverter_IsByReference_ANewInstanceLeavesThemUnknown(string statements, int count, bool warned)
+    {
+        // Ф10: JsonConverter is compared by reference — Remove(c) removes the converter added through c; what
+        // Remove(new X()) removes cannot be told, so the converters are left out with one warning.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers().AddJsonOptions(o => { STATEMENTS });
+            """.Replace("STATEMENTS", statements);
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, diagnostics.Add).Mvc;
+
+        mvc.GlobalConverterTypeNames.Should().HaveCount(count);
+        diagnostics.Any(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Should().Be(warned);
+    }
 }
