@@ -175,26 +175,23 @@ public static class SecuritySchemeExtractor
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
         foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
         {
-            // Possible signatures:
-            //   .AddJwtBearer(options => { ... })                      ← name defaults to "Bearer"
-            //   .AddJwtBearer("SchemeName", options => { ... })        ← explicit name
+            // The overloads: AddJwtBearer(), AddJwtBearer(configure) — the name "Bearer" — and
+            // AddJwtBearer(authenticationScheme, [displayName,] configure): a call with one argument passes the
+            // delegate (a lambda, a method group, a variable), one with more passes the name first (or by name).
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             var args = invocation.ArgumentList.Arguments;
-            string schemeName = "Bearer";
-
-            if (args.Count >= 1)
-            {
-                // First arg may be a string literal (scheme name) or a lambda (options).
-                var firstLiteral = InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation);
-                if (!string.IsNullOrWhiteSpace(firstLiteral))
-                    schemeName = firstLiteral!;
-            }
+            var nameArgument = args.Count < 2
+                ? null
+                : (args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "authenticationScheme")
+                   ?? (args[0].NameColon == null ? args[0] : null))?.Expression;
+            // A parameter of a helper is the argument of its call on the path of this registration.
+            var givenName = nameArgument == null ? null : InvocationMatcher.GetStringValue(ArgumentValues.Resolve(nameArgument, traced.CallPath), compilation);
+            string schemeName = string.IsNullOrWhiteSpace(givenName) ? "Bearer" : givenName!;
 
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
                 // A name that is not a constant may be any name: every name not decided before it is unknown.
-                if (args.Count >= 1 && ObjectView.Strip(args[0].Expression) is not AnonymousFunctionExpressionSyntax
-                    && string.IsNullOrWhiteSpace(InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation)))
+                if (nameArgument != null && string.IsNullOrWhiteSpace(givenName))
                     anyNameUnknown = true;
                 else
                     decided.TryAdd(schemeName, null);

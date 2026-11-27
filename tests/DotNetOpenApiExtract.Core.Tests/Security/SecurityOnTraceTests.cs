@@ -629,4 +629,32 @@ public class SecurityOnTraceTests
         TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["First", "Second"]);
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityDuplicateScheme);
     }
+
+    [Theory]
+    [InlineData("if (flag) { builder.Services.AddAuthentication().AddJwtBearer(ConfigureJwt); }")]
+    [InlineData("Action<Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerOptions> configure = ConfigureJwt; if (flag) { builder.Services.AddAuthentication().AddJwtBearer(configure); }")]
+    [InlineData("if (flag) { Setup.Jwt(builder.Services, \"Partner\"); }")]
+    public void ConditionalJwtBearerOfAKnownName_LeavesTheOtherNamesKnown(string statements)
+    {
+        // ПР-6 (Р5): the overload with one argument registers Bearer whatever the delegate is written as, and a
+        // name a helper receives is the argument of its call — the conditional registration leaves that one
+        // name unknown, the independent ApiKey stays.
+        var program = ProgramHeader + statements + """
+
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("ApiKey", Scheme("X-Api-Key")));
+            builder.Build().Run();
+
+            static void ConfigureJwt(Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerOptions options) { }
+
+            static class Setup
+            {
+                public static void Jwt(IServiceCollection services, string scheme) =>
+                    services.AddAuthentication().AddJwtBearer(scheme, o => { });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("ApiKey");
+    }
 }
