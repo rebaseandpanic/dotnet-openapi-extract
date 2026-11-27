@@ -333,10 +333,22 @@ public static class DocumentTagsExtractor
         if (declarations.TakeWhile(a => a != first).Any(a => KeyOf(a) is not { } key || !string.Equals(key, selected, StringComparison.Ordinal)))
             return NoDocument;
 
+        // After the choice only the settings of the package of the document built count: a declaration or a
+        // registration of the other package never sets its fields, whatever its key (table of consumers).
+        static OptionsKind? PackageOf(ActionRuns traced) => traced.Action.Name switch
+        {
+            "SwaggerDoc" => OptionsKind.SwaggerGen,
+            "AddOpenApi" => OptionsKind.OpenApi,
+            _ => traced.Action.Kind == ActionKind.Transformer ? OptionsKind.OpenApi : traced.Action.Options?.Kind,
+        };
+        var package = PackageOf(first);
+
         var contributions = new List<Contribution>();
         var applied = new List<AppliedDeclaration>();
         foreach (var traced in ordered)
         {
+            if (PackageOf(traced) != package)
+                continue;
             if (KeyOf(traced) is { } key && !string.Equals(key, selected, StringComparison.Ordinal)
                 || KeyOf(traced) == null && traced.Action.Kind != ActionKind.Registration)
                 continue;

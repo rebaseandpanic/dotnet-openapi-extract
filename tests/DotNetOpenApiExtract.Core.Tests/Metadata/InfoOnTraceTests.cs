@@ -186,4 +186,36 @@ public class InfoOnTraceTests
 
         TraceBuild.Text(document, "/info/title").Should().Be("Declared");
     }
+
+    [Fact]
+    public void UnreadRegistrationOfSwashbuckleAfterTheChoiceOfAnOpenApiDocument_DoesNotSetItsFields()
+    {
+        // Table of consumers «документы не смешиваются» (Р8): AddOpenApi("v1") is chosen first; a registration of
+        // SwaggerGenOptions whose writes are not seen cannot set the fields of that document, so the info of
+        // its transformer is written.
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.AddOpenApi("v1");
+            Action<SwaggerGenOptions> configure = c => c.SwaggerDoc("other", new OpenApiInfo { Title = "Other", Version = "1" });
+            configure = c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Unseen", Version = "1" });
+            builder.Services.AddSwaggerGen(configure);
+            builder.Services.AddOpenApi("v1", o => o.AddDocumentTransformer((document, context, ct) =>
+            {
+                document.Info = new OpenApiInfo { Title = "Built", Version = "1" };
+                return Task.CompletedTask;
+            }));
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Built");
+    }
 }
