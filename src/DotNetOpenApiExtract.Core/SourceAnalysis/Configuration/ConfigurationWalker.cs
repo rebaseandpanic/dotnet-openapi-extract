@@ -61,6 +61,9 @@ internal sealed class ConfigurationWalker
     /// <summary>Every object of the document metadata the walk created, in the order of creation (US-5).</summary>
     private readonly List<TrackedObject> _objects = [];
 
+    /// <summary>The object each creation made, its latest one.</summary>
+    private readonly Dictionary<SyntaxNode, TrackedObject> _created = [];
+
     /// <summary>The delegates of registrations being read: the host runs them after the configuration (ПР-7).</summary>
     private readonly List<(AnonymousFunctionExpressionSyntax Lambda, int Frame)> _hostDelegates = [];
 
@@ -2048,6 +2051,12 @@ internal sealed class ConfigurationWalker
     private ObjectView View(ExpressionSyntax expression)
     {
         var stripped = ObjectView.Strip(expression);
+        // A creation written at the call is read as written, unless a member of it holds a value of other statements
+        // (a variable of an object, a local, a member): then as the walk computed it, with that value (US-5).
+        if (stripped is BaseObjectCreationExpressionSyntax creation)
+            return _created.TryGetValue(creation, out var made) && HoldsComputed(made.State, [])
+                ? ObjectView.Accumulated(expression, new ReferenceValue(made))
+                : ObjectView.Of(expression);
         if (stripped is not (IdentifierNameSyntax or MemberAccessExpressionSyntax))
             return ObjectView.Of(expression);
         var value = ValueOfPath(stripped);
@@ -2062,6 +2071,30 @@ internal sealed class ConfigurationWalker
         return computed ? ObjectView.Accumulated(expression, value) : ObjectView.Of(expression);
     }
 
+    /// <summary>
+    /// Whether a member or an entry of <paramref name="state"/>, at any depth of the objects its creation nests, holds
+    /// a value of other statements than its own initializer: an object, a captured variable, a value not computed, or
+    /// the expression a local or a member holds. A parameter is read by its call path either way.
+    /// </summary>
+    private bool HoldsComputed(ObjectState state, HashSet<ObjectState> seen)
+    {
+        if (!seen.Add(state))
+            return false;
+        bool Computed(TracedValue value, ExpressionSyntax written)
+        {
+            var stripped = ObjectView.Strip(written);
+            return value switch
+            {
+                ReferenceValue { Object: var nested } when stripped is BaseObjectCreationExpressionSyntax => HoldsComputed(nested.State, seen),
+                ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
+                ExpressionValue => stripped is MemberAccessExpressionSyntax { Expression: var owner } && ValueStore.Deref(ValueOfPath(owner)) is ReferenceValue
+                                   || stripped is IdentifierNameSyntax && Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
+                _ => false,
+            };
+        }
+        return state.Members.Any(m => Computed(m.Value, m.Written)) || state.Entries.Any(e => Computed(e.Key, e.KeyWritten) || Computed(e.Value, e.Written));
+    }
+
     /// <summary>The views of the arguments of <paramref name="invocation"/>, in order.</summary>
     private IReadOnlyList<ObjectView> Views(InvocationExpressionSyntax invocation) =>
         invocation.ArgumentList.Arguments.Select(a => View(a.Expression)).ToList();
@@ -2074,6 +2107,7 @@ internal sealed class ConfigurationWalker
     {
         var tracked = new TrackedObject(creation);
         _objects.Add(tracked);
+        _created[creation] = tracked;
         var state = ObjectState.Empty;
         foreach (var expression in creation.Initializer?.Expressions ?? [])
         {

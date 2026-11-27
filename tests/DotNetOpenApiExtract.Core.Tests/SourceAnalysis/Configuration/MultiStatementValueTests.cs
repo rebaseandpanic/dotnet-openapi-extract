@@ -291,6 +291,25 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
+    public static TheoryData<string> NestedReferenceForms => new()
+    {
+        "c.SwaggerDoc(\"v1\", new OpenApiInfo { Title = \"T\", Version = \"1\", Contact = contact });",
+        "var info = new OpenApiInfo { Title = \"T\", Version = \"1\", Contact = contact };\nc.SwaggerDoc(\"v1\", info);",
+    };
+
+    [Theory]
+    [MemberData(nameof(NestedReferenceForms))]
+    public void NestedObjectOfACreation_IsReadAsTheConfigurationLeavesIt_WrittenAtTheCallOrNot(string declaration)
+    {
+        // US-5 «псевдоним и вложенные»: the contact is the object the variable holds, written again later.
+        var program = InSwaggerGen("var contact = new OpenApiContact { Name = \"First\" };\n" + declaration + "\ncontact.Name = \"Last\";");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Last");
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M079 · US-5 «отказ», R-12
     // =========================================================================
