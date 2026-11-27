@@ -313,4 +313,53 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
         warning.Feature.Should().Be(feature);
         warning.Subjects.Should().Equal("conditional", call);
     }
+
+    [Fact]
+    public void Jumps_ConditionLastsUntilTheLabelAndAnUnreachedStatementIsNotRead()
+    {
+        // ПР-3: code after a conditional goto is conditional up to its label, for every goto to it, in a
+        // nested block too; code an unconditional goto jumps over is not reached; the condition of a do
+        // runs only when the body did not break out.
+        var program = ProgramHeader + """
+            goto Skip;
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_Skipped", Scheme("X-J1")));
+            Skip:
+            if (flag) { goto Join; } // first goto
+            if (!flag) { goto Join; }
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_Between", Scheme("X-J2")));
+            Join:
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_AfterJoin", Scheme("X-J3")));
+            {
+                if (flag) { goto Out; } // nested goto
+                builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_InBlock", Scheme("X-J4")));
+            }
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_BeforeOut", Scheme("X-J5")));
+            Out:
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("J_AfterOut", Scheme("X-J6")));
+            do
+            {
+                if (flag) { break; } // do break
+            } while (Helpers.Register(builder.Services));
+            builder.Build().Run();
+            """ + SchemeFactory + """
+
+            static class Helpers
+            {
+                public static bool Register(IServiceCollection services)
+                {
+                    services.AddSwaggerGen(c => c.AddSecurityDefinition("J_Predicate", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-J7" }));
+                    return false;
+                }
+            }
+            """;
+
+        var notApplied = BuildWithProgram(Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// first goto"), "conditional"),
+            (ProgramLine(program, "// nested goto"), "conditional"),
+            (ProgramLine(program, "// do break"), "conditional"),
+        ]);
+    }
 }

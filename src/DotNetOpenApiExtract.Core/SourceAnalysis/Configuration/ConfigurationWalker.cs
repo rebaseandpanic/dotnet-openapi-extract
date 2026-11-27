@@ -218,41 +218,85 @@ internal sealed class ConfigurationWalker
     /// <summary>
     /// Walks <paramref name="statements"/> in order. After a statement that may exit under a condition,
     /// the rest of the list is conditional (its link is the exit); after an exit taken always, the rest is
-    /// not reached. A <c>goto</c> ends its link at its label. Returns the exits that leave the list.
+    /// not reached. A forward <c>goto</c> ends at its label: an unconditional one skips the statements
+    /// before it, the link of every conditional one to that label ends there, in this list or in a block
+    /// nested in it. Returns the exits that leave the list.
     /// </summary>
     private List<Exit> WalkStatements(IEnumerable<StatementSyntax> statements)
     {
         var exits = new List<Exit>();
         var saved = _links;
-        var gotoLinks = new Dictionary<string, ConfigurationLink>(StringComparer.Ordinal);
+        var resolvedBefore = _frame.ResolvedLabels.ToHashSet(StringComparer.Ordinal);
+        var pushed = new List<(ConfigurationLink Link, string Label)>();
+        string? skipUntil = null;
         foreach (var statement in statements)
         {
-            if (statement is LabeledStatementSyntax labeled && gotoLinks.Remove(labeled.Identifier.Text, out var gotoLink))
-                _links = _links.Remove(gotoLink);
+            if (statement is LabeledStatementSyntax labeled)
+            {
+                var label = labeled.Identifier.Text;
+                if (skipUntil == label)
+                    skipUntil = null;
+                ReachLabel(label);
+            }
+
+            // After an unconditional forward goto, the statements before its label are not reached.
+            if (skipUntil != null)
+                continue;
 
             var leaving = WalkStatement(statement);
+
+            // A label reached inside the statement ends the links of the gotos to it.
+            foreach (var entry in pushed.Where(p => _frame.ResolvedLabels.Contains(p.Label)).ToList())
+            {
+                _links = _links.Remove(entry.Link);
+                pushed.Remove(entry);
+            }
+
             var reachable = true;
             foreach (var exit in leaving)
             {
                 exits.Add(exit);
+                var forward = exit.Kind == SyntaxKind.GotoStatement && exit.Label != null && !_frame.SeenLabels.Contains(exit.Label);
                 if (!exit.Conditional)
                 {
-                    reachable = exit.Kind == SyntaxKind.GotoStatement;
+                    if (forward)
+                        skipUntil = exit.Label;
+                    else
+                        reachable = false;
                     continue;
                 }
 
                 var link = LinkProof.Conditional(LinkKind.AfterExit, exit.Node);
                 _links = _links.Add(link);
-                if (exit.Kind == SyntaxKind.GotoStatement && exit.Label != null)
-                    gotoLinks.TryAdd(exit.Label, link);
+                if (forward)
+                {
+                    if (!_frame.PendingGotos.TryGetValue(exit.Label!, out var links))
+                        _frame.PendingGotos[exit.Label!] = links = [];
+                    links.Add(link);
+                    pushed.Add((link, exit.Label!));
+                }
             }
 
             if (!reachable)
                 break;
         }
 
+        // A goto whose label this list reached does not leave it.
+        exits.RemoveAll(e => e.Kind == SyntaxKind.GotoStatement && e.Label != null
+                             && _frame.ResolvedLabels.Contains(e.Label) && !resolvedBefore.Contains(e.Label));
         _links = saved;
         return exits;
+    }
+
+    /// <summary>A label is reached: the links of the conditional gotos to it end here.</summary>
+    private void ReachLabel(string label)
+    {
+        _frame.SeenLabels.Add(label);
+        if (!_frame.PendingGotos.Remove(label, out var links))
+            return;
+        foreach (var link in links)
+            _links = _links.Remove(link);
+        _frame.ResolvedLabels.Add(label);
     }
 
     private List<Exit> WalkStatement(StatementSyntax statement)
@@ -341,9 +385,15 @@ internal sealed class ConfigurationWalker
 
             case DoStatementSyntax loop:
             {
-                // The body runs at least once; a break or continue ends at the loop.
+                // The body runs at least once; a break or continue ends at the loop. The condition runs
+                // only when the body did not break out: under the condition of a conditional break, never
+                // after an unconditional one.
                 var exits = WalkStatement(loop.Statement);
-                Eval(loop.Condition);
+                var breaks = exits.Where(e => e.Kind == SyntaxKind.BreakStatement).ToList();
+                if (breaks.Count == 0)
+                    Eval(loop.Condition);
+                else if (breaks.All(b => b.Conditional))
+                    Conditionally(LinkKind.AfterExit, breaks[0].Node, () => Eval(loop.Condition));
                 return exits.Where(e => e.Kind is not (SyntaxKind.BreakStatement or SyntaxKind.ContinueStatement)).ToList();
             }
 
@@ -1605,6 +1655,15 @@ internal sealed class ConfigurationWalker
         public List<TraceEntry> Entries { get; } = [];
 
         public List<TracedValue> Returns { get; } = [];
+
+        /// <summary>The links of the conditional forward gotos whose label is not reached yet, by label.</summary>
+        public Dictionary<string, List<ConfigurationLink>> PendingGotos { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The labels the walk of the body has passed.</summary>
+        public HashSet<string> SeenLabels { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The labels that ended the links of conditional gotos.</summary>
+        public HashSet<string> ResolvedLabels { get; } = new(StringComparer.Ordinal);
 
         /// <summary>The bodies the walk of this one entered, itself included.</summary>
         public HashSet<SyntaxNode> Entered { get; } = [];
