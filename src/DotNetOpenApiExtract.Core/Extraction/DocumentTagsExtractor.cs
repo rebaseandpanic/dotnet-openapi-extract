@@ -396,7 +396,7 @@ public static class DocumentTagsExtractor
     /// <summary>
     /// The fields the <c>OpenApiInfo</c> creations of a declaration write — whatever their values are: a value
     /// the tool cannot read is still written when the declaration runs. A nested object that is not a
-    /// creation may write every field of it.
+    /// creation may write every field of it; one known to be absent (<c>null</c>, <c>default</c>) writes none.
     /// </summary>
     private static IReadOnlyList<string> WrittenFields(IEnumerable<BaseObjectCreationExpressionSyntax> creations)
     {
@@ -406,9 +406,11 @@ public static class DocumentTagsExtractor
             foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
             {
                 var nested = ObjectCreations.Of(assignment.Right);
+                // A nested object that is known to be absent (null, default) sets none of its fields (InfoMetadata.OrElse);
+                // one that is not a creation may set every one of them.
                 IEnumerable<string> Members(params (string Member, string Field)[] map) =>
                     nested == null
-                        ? map.Select(m => m.Field)
+                        ? IsNoValue(assignment.Right) ? [] : map.Select(m => m.Field)
                         : nested.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>()
                               .Select(a => (a.Left as IdentifierNameSyntax)?.Identifier.Text)
                               .SelectMany(member => map.Where(m => m.Member == member).Select(m => m.Field)) ?? [];

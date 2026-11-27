@@ -218,4 +218,44 @@ public class InfoOnTraceTests
 
         TraceBuild.Text(document, "/info/title").Should().Be("Built");
     }
+
+    [Theory]
+    [InlineData("Contact = null")]
+    [InlineData("Contact = default")]
+    public void UnappliedDeclarationWithANestedObjectKnownToBeAbsent_LeavesItsFieldsKnown(string member)
+    {
+        // ПР-6, «первое побеждает» по полю (Р10): the conditional declaration sets no field of a contact it gives
+        // as absent, so the email of the later declaration is written.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "First", Version = "1" }));
+            if (flag) { builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { MEMBER })); }
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Contact = new OpenApiContact { Email = "team@example.com" } }));
+            builder.Build().Run();
+            """.Replace("MEMBER", member);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/email").Should().Be("team@example.com");
+    }
+
+    [Fact]
+    public void UnappliedDeclarationWithANestedObjectThatIsNotRead_LeavesItsFieldsUnknown()
+    {
+        // ПР-6 (Р10): a contact that is not a creation may set the email first — the later email is unknown.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "First", Version = "1" }));
+            if (flag) { builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Contact = Contacts.Team() })); }
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Contact = new OpenApiContact { Email = "team@example.com" } }));
+            builder.Build().Run();
+
+            static class Contacts
+            {
+                public static OpenApiContact Team() => new() { Email = "other@example.com" };
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/email").Should().BeNull();
+    }
 }
