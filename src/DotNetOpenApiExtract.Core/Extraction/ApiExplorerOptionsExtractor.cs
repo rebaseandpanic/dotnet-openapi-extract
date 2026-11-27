@@ -109,9 +109,11 @@ public static class ApiExplorerOptionsExtractor
             }
 
             var where = SourceLocations.Of(assignment, context);
+            // A parameter of a helper is the argument of its call on the path of this write.
+            var value = ArgumentValues.Resolve(assignment.Right, traced.CallPath);
             if (action.Field == SubstituteName)
             {
-                substitute = BoolConstant(assignment.Right, compilation);
+                substitute = BoolConstant(value, compilation);
                 substituteLocation = substitute == null ? null : where;
                 if (substitute == null)
                 {
@@ -121,7 +123,7 @@ public static class ApiExplorerOptionsExtractor
                 continue;
             }
 
-            format = InvocationMatcher.GetStringValue(assignment.Right, compilation);
+            format = InvocationMatcher.GetStringValue(value, compilation);
             if (format == null)
             {
                 unreadable = true;

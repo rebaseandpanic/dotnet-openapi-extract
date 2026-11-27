@@ -207,7 +207,9 @@ public static class SecuritySchemeExtractor
         foreach (var traced in definitions)
         {
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
-            var name = InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation);
+            // A parameter of a helper is the argument of its call on the path of this definition.
+            var view = traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList();
+            var name = view.Count > 0 ? InvocationMatcher.GetStringValue(view[0].Expression, compilation) : null;
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
                 // It may run: a name it defines before the first applied definition is unknown.
@@ -229,7 +231,7 @@ public static class SecuritySchemeExtractor
             }
 
             locations.TryAdd(name!, where);
-            var scheme = TryParseSecurityScheme(traced.Action.View, name!, compilation, out var notStatic, out var invalidUri, out var skippedFields);
+            var scheme = TryParseSecurityScheme(view, name!, compilation, out var notStatic, out var invalidUri, out var skippedFields);
             if (decided.TryGetValue(name!, out var known) && known == null)
                 continue;
 

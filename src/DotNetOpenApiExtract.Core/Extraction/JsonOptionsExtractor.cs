@@ -248,7 +248,7 @@ public static class JsonOptionsExtractor
                 if (applied && traced.Action.Node is InvocationExpressionSyntax invocation)
                 {
                     _applied = true;
-                    ChangeConverters(invocation, traced.Action.View, context, onDiagnostic);
+                    ChangeConverters(invocation, traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList(), context, onDiagnostic);
                 }
                 return;
             }
@@ -263,27 +263,29 @@ public static class JsonOptionsExtractor
             }
 
             _applied = true;
+            // A parameter of a helper is the argument of its call on the path of this write.
+            var value = ArgumentValues.Resolve(assignment.Right, traced.CallPath);
             switch (setting)
             {
                 case "PropertyNamingPolicy":
-                    _propertyNamingPolicy = ParseNamingPolicy(assignment.Right);
+                    _propertyNamingPolicy = ParseNamingPolicy(value);
                     if (_propertyNamingPolicy == null)
-                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                        WarnNonLiteral(onDiagnostic, setting, value);
                     break;
                 case "DictionaryKeyPolicy":
-                    _dictionaryKeyPolicy = ParseNamingPolicy(assignment.Right);
+                    _dictionaryKeyPolicy = ParseNamingPolicy(value);
                     if (_dictionaryKeyPolicy == null)
-                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                        WarnNonLiteral(onDiagnostic, setting, value);
                     break;
                 case "DefaultIgnoreCondition":
-                    _defaultIgnoreCondition = ParseIgnoreCondition(assignment.Right);
+                    _defaultIgnoreCondition = ParseIgnoreCondition(value);
                     if (_defaultIgnoreCondition == null)
-                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                        WarnNonLiteral(onDiagnostic, setting, value);
                     break;
                 case "NumberHandling":
-                    _numberHandling = ParseNumberHandling(assignment.Right);
+                    _numberHandling = ParseNumberHandling(value);
                     if (_numberHandling == null)
-                        WarnNonLiteral(onDiagnostic, setting, assignment.Right);
+                        WarnNonLiteral(onDiagnostic, setting, value);
                     break;
             }
         }
