@@ -2380,28 +2380,43 @@ internal sealed class ConfigurationWalker
     /// The captures of <paramref name="body"/>: none unless it is the body of a local function. A local function it
     /// calls reads and writes for it: its captures from outside this one are this one's too.
     /// </summary>
-    private Captures CapturesOf(SyntaxNode body) => CapturesOf(body, []);
+    private Captures CapturesOf(SyntaxNode body) => CapturesOf(body, [], out _);
 
-    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting)
+    /// <summary>
+    /// The captures of <paramref name="body"/>; <paramref name="partial"/> when a cycle of local functions cut the
+    /// answer short (the body that closes it is on <paramref name="visiting"/>): such an answer is not kept.
+    /// </summary>
+    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting, out bool partial)
     {
+        partial = false;
         if (_captures.TryGetValue(body, out var known))
             return known;
+        if (!visiting.Add(body))
+        {
+            partial = true;
+            return Captures.None;
+        }
+
         var captures = Captures.None;
-        if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model && visiting.Add(body))
+        if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model)
         {
             var symbols = new List<ISymbol>();
             var writes = false;
+            var called = new HashSet<SyntaxNode>();
             bool Inside(ISymbol symbol) => symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span));
             foreach (var identifier in body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
             {
                 if (model.GetSymbolInfo(identifier).Symbol is not { } symbol)
                     continue;
 
-                if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } called
-                    && called.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is LocalFunctionStatementSyntax declaration
+                if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } localFunction
+                    && localFunction.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is LocalFunctionStatementSyntax declaration
                     && ((SyntaxNode?)declaration.Body ?? declaration.ExpressionBody) is { } calledBody)
                 {
-                    var nested = CapturesOf(calledBody, visiting);
+                    if (!called.Add(calledBody))
+                        continue;
+                    var nested = CapturesOf(calledBody, visiting, out var cut);
+                    partial |= cut;
                     foreach (var captured in nested.Symbols.Where(c => !Inside(c) && !symbols.Contains(c, SymbolEqualityComparer.Default)))
                         symbols.Add(captured);
                     writes |= nested.Writes;
@@ -2421,10 +2436,10 @@ internal sealed class ConfigurationWalker
                 };
             }
             captures = new Captures(symbols, writes);
-            visiting.Remove(body);
         }
-        // A cycle of local functions is completed by the outermost call; the inner, partial answer is not kept.
-        if (visiting.Count == 0)
+
+        visiting.Remove(body);
+        if (!partial)
             _captures[body] = captures;
         return captures;
     }
