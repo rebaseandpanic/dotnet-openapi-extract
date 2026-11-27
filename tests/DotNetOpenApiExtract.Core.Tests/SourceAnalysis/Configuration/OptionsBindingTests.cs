@@ -229,4 +229,25 @@ public class OptionsBindingTests
         notApplied.Should().ContainSingle().Which.SourceLocation.Should().Be(ProgramLine(program, "// read"));
         notApplied[0].Subjects[0].Should().Be("early-read");
     }
+
+    [Fact]
+    public void ValueOfAnOptionsObjectOfItsOwn_IsNotAnEarlyRead()
+    {
+        // ПР-7 counts a read of the options of the host during the configuration; Options.Create and an
+        // OptionsWrapper read the object they were given. The conditional registration is the one warning.
+        var program = ProgramHeader + """
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true);
+            _ = Microsoft.Extensions.Options.Options.Create(new Microsoft.AspNetCore.Mvc.JsonOptions()).Value;
+            var wrapped = new Microsoft.Extensions.Options.OptionsWrapper<Microsoft.AspNetCore.Mvc.JsonOptions>(new Microsoft.AspNetCore.Mvc.JsonOptions());
+            _ = wrapped.Value;
+            if (flag) { // branch
+                builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = false);
+            }
+            builder.Build().Run();
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// branch"), "conditional")]);
+    }
 }

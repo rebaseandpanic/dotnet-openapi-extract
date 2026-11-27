@@ -652,6 +652,8 @@ internal sealed class ConfigurationWalker
         var name = type is { TypeKind: not TypeKind.Error }
             ? type.Name
             : creation is ObjectCreationExpressionSyntax explicitCreation ? TypeSyntaxHelper.GetUnqualifiedTypeName(explicitCreation.Type) : string.Empty;
+        if (name is "OptionsWrapper")
+            return new DetachedOptionsValue();
         if (name is "ServiceCollection")
             return new ReceiverValue(ReceiverKind.Services, new Origin(OriginKind.Foreign, creation), Provenance.Through(creation, null));
         if (type is { TypeKind: TypeKind.Class } && ConfigurationSurface.IsDeclaredInSource(type))
@@ -819,6 +821,12 @@ internal sealed class ConfigurationWalker
         if (name == ConfigurationSurface.BuildMethodName
             && receiver is ReceiverValue { Kind: ReceiverKind.ApplicationBuilder or ReceiverKind.HostBuilder or ReceiverKind.WebHostBuilder })
             _configurationEnded = true;
+
+        // Options.Create(value) wraps an object of its own, not the options of the host.
+        if (name == "Create" && (symbol?.ContainingType is { Name: "Options" } options
+                                     ? options.ContainingNamespace?.ToDisplayString() == "Microsoft.Extensions.Options"
+                                     : symbol == null && invocation.Expression is MemberAccessExpressionSyntax { Expression: var owner } && LastName(owner) == "Options"))
+            return new DetachedOptionsValue();
 
         if (BuilderFactory(invocation, symbol) is { } factory)
             return new ReceiverValue(factory, Origin.Host, Provenance.Through(invocation, null));
@@ -1519,6 +1527,9 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private TracedValue? OnMemberRead(ExpressionSyntax node, string name, TracedValue receiver)
     {
+        // A wrapper of an object of its own reads that object, not the host's options.
+        if (receiver is DetachedOptionsValue)
+            return null;
         if (!_configurationEnded && OptionsBinding.EarlyRead(node, name, Model(node.SyntaxTree)) is { } kind)
         {
             _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, kind,

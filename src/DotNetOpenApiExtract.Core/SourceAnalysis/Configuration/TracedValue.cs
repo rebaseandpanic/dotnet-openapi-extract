@@ -91,3 +91,9 @@ internal sealed record ServiceProviderValue(Provenance? From) : TracedValue
     /// <inheritdoc/>
     public override Provenance? Provenance => From;
 }
+
+/// <summary>
+/// An options accessor made from an object of its own (<c>Options.Create(…)</c>, <c>new OptionsWrapper&lt;T&gt;(…)</c>):
+/// reading its value reads that object, not the options of the host.
+/// </summary>
+internal sealed record DetachedOptionsValue : TracedValue;
