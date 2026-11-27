@@ -351,6 +351,9 @@ internal static class ConfigurationSurface
 
         // Registrations on the intermediate builders.
         new("AddJsonOptions", ReceiverKind.MvcBuilder, SurfaceKind.Registration, Result: ReceiverKind.MvcBuilder, ImpliedOptions: OptionsKind.MvcJson),
+        // Without a symbol, by its name on the host collection too (ПР-8): AddJsonOptions binds only on an
+        // MVC builder, so a call that binds never reaches this entry.
+        new("AddJsonOptions", ReceiverKind.Services, SurfaceKind.Registration, Result: ReceiverKind.MvcBuilder, ImpliedOptions: OptionsKind.MvcJson),
         new("AddJwtBearer", ReceiverKind.AuthenticationBuilder, SurfaceKind.ConfigurationCall, ConfigurationArea.Security, Result: ReceiverKind.AuthenticationBuilder),
         new("AddMvc", ReceiverKind.ApiVersioningBuilder, SurfaceKind.Builder, Result: ReceiverKind.ApiVersioningBuilder),
         new("AddApiExplorer", ReceiverKind.ApiVersioningBuilder, SurfaceKind.Registration, Result: ReceiverKind.ApiVersioningBuilder, ImpliedOptions: OptionsKind.ApiExplorer),
