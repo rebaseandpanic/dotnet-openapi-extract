@@ -864,6 +864,12 @@ internal sealed class ConfigurationWalker
             && (symbol == null || symbol.ReturnType is { } returnType && ConfigurationSurface.KindOfType(returnType) == ReceiverKind.Services))
             return services with { From = Provenance.Through(invocation, services.From) };
 
+        // A method of the framework on a host builder that returns a builder of the same kind
+        // (web.UseKestrel(), host.ConfigureLogging(…)) returns that builder: its origin stays the host's.
+        if (receiver is ReceiverValue { Kind: ReceiverKind.WebHostBuilder or ReceiverKind.HostBuilder } host
+            && symbol?.ReturnType is { } builderType && ConfigurationSurface.KindOfType(builderType) == host.Kind)
+            return host with { From = Provenance.Through(invocation, host.From) };
+
         return Typed(TracedValue.Unknown, symbol?.ReturnType, invocation);
     }
 
@@ -951,6 +957,13 @@ internal sealed class ConfigurationWalker
         {
             case SurfaceKind.ConfigurationCall:
             {
+                // A call on options that are not those of a registration (an options object made apart) is
+                // not a configuration of the document: it is not read (ПР-8).
+                if (surface.Entry.Receiver == ReceiverKind.Options && receiver is not OptionsValue)
+                {
+                    EvalArguments(invocation, delegates: false);
+                    break;
+                }
                 var options = (receiver as OptionsValue)?.Ref;
                 EvalArguments(invocation, delegates: false);
                 Record(invocation, surface.Name, ActionKind.Call, [surface.Entry.Area!.Value], field: null, options,
@@ -1246,13 +1259,27 @@ internal sealed class ConfigurationWalker
         var target = _targets.OfCall(invocation, symbol, receiver);
         if (target == null)
         {
-            if (symbol != null || !CarriesConfiguration(invocation, receiver) || !_targets.LeadsOutsideCompilation(invocation))
+            if (symbol != null || !CarriesConfiguration(invocation, receiver) || ConfigurationSurface.MethodName(invocation.Expression) is not { } name)
                 return false;
 
+            // The call hands configuration to a body the walk does not find: a body the target assembly
+            // declares outside the compilation (ПР-2); else, with an error of the binding class at the call,
+            // a call not applied for binding and named in the aggregate (ПР-8). A call whose result is the
+            // receiver of the next one leaves it to that call, which the binding explains.
+            var outside = _targets.LeadsOutsideCompilation(invocation);
+            var (attributed, input) = outside || invocation.Parent is MemberAccessExpressionSyntax { Expression: var chained } && chained == invocation
+                ? (false, null)
+                : BindingInputAt(invocation, receiver);
+            if (!attributed && !outside)
+                return false;
+
+            var handed = invocation.ArgumentList.Arguments.Select(a => Peek(a.Expression)).Select(OptionsOf).FirstOrDefault(o => o != null);
             EvalArguments(invocation, delegates: false);
-            var name = ConfigurationSurface.MethodName(invocation.Expression)!;
-            RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.NotCompiled, Subjects: [name]),
-                invocation, name, ActionKind.Registration, [], field: null, options: null, []);
+            var unproved = attributed
+                ? new ConfigurationLink(LinkKind.Call, invocation, LinkReason.Binding, Input: input)
+                : new ConfigurationLink(LinkKind.Call, invocation, LinkReason.NotCompiled, Subjects: [name]);
+            RecordWith(unproved, invocation, name, ActionKind.Registration,
+                attributed && handed != null ? ConfigurationSurface.AreasOf(handed.Kind) : [], field: null, options: attributed ? handed : null, []);
             return true;
         }
 
@@ -1281,6 +1308,14 @@ internal sealed class ConfigurationWalker
             return true;
         return invocation.ArgumentList.Arguments.Any(a => IsConfigurationValue(Peek(a.Expression)));
     }
+
+    /// <summary>The options a traced value is or belongs to, if any.</summary>
+    private static OptionsRef? OptionsOf(TracedValue value) => value switch
+    {
+        OptionsValue options => options.Ref,
+        NestedOptionsValue nested => nested.Ref,
+        _ => null,
+    };
 
     private static bool IsConfigurationValue(TracedValue value) =>
         value is ReceiverValue { Origin.Kind: not OriginKind.Foreign } or OptionsValue or NestedOptionsValue;
@@ -1533,7 +1568,7 @@ internal sealed class ConfigurationWalker
                 var saved = _links;
                 if (surface.Kind == SurfaceKind.TryAddRegistration)
                     _links = _links.Add(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.TryAdd));
-                ReadOptionsClasses(invocation, receiver);
+                ReadOptionsClasses(invocation, receiver, surface.Options);
                 _links = saved;
                 return true;
 
@@ -1561,9 +1596,19 @@ internal sealed class ConfigurationWalker
     /// The options classes a registration registers, each read with the registered options at the place
     /// of the registration (Р-4): the body of its <c>Configure</c> or <c>PostConfigure</c>.
     /// </summary>
-    private void ReadOptionsClasses(InvocationExpressionSyntax invocation, TracedValue receiver)
+    private void ReadOptionsClasses(InvocationExpressionSyntax invocation, TracedValue receiver, OptionsKind? registered)
     {
         var classes = OptionsBinding.ClassBodies(invocation, _compilation);
+        if (registered is { } kind && !classes.Undecided && classes.Bodies.Count == 0
+            && BindingInputAt(invocation, receiver) is { Attributed: true } binding)
+        {
+            // A class registered for options of the document (IConfigureOptions<SwaggerGenOptions>, …) that does
+            // not bind and that the sources do not declare: not applied for binding.
+            RecordWith(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.Binding, Input: binding.Input),
+                invocation, ConfigurationSurface.MethodName(invocation.Expression) ?? string.Empty, ActionKind.Registration,
+                ConfigurationSurface.AreasOf(kind), field: null, options: null, []);
+        }
+
         if (classes.Undecided)
         {
             RecordWith(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.UnknownBody),
