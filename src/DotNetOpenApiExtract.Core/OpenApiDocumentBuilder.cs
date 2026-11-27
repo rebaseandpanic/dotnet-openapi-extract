@@ -2834,7 +2834,7 @@ public sealed class OpenApiDocumentBuilder
 
             // 3. Locate entry-point syntax node.
             var candidates = EntryPointFinder.FindAll(loader.Assembly.EntryPoint, compilationResult.Compilation);
-            var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, diagnostics);
+            var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, record.PdbMatchedFiles, diagnostics);
 
             return new SourceAnalysisContext(compilationResult, entryPointNode, record, configurationReadable: true);
         }
@@ -2866,13 +2866,18 @@ public sealed class OpenApiDocumentBuilder
 
     /// <summary>
     /// The entry point among <paramref name="candidates"/>. One is the entry point. Several happen only when
-    /// the compiled files are unknown and the source root holds files the assembly was not built from (a
-    /// <c>Program.Old.cs</c> copy, a file excluded with <c>&lt;Compile Remove&gt;</c>): the <c>Program.cs</c>
-    /// nearest to the source root is taken, with a warning naming the candidates; when there is no such
-    /// single file, none is taken — a guess could read the configuration of code the assembly does not
-    /// contain.
+    /// the compiled files are not confirmed and the source root holds files the assembly was not built from
+    /// (a <c>Program.Old.cs</c> copy, a file excluded with <c>&lt;Compile Remove&gt;</c>): a warning names the
+    /// candidates, and the one file among them the PDB names (<paramref name="pdbFiles"/>, a partial match)
+    /// is taken; without such a file, the <c>Program.cs</c> nearest to the source root; when there is no
+    /// such single file, none is taken — a guess could read the configuration of code the assembly does
+    /// not contain.
     /// </summary>
-    private static SyntaxNode? ChooseEntryPoint(IReadOnlyList<SyntaxNode> candidates, string sourceRoot, DiagnosticBag diagnostics)
+    private static SyntaxNode? ChooseEntryPoint(
+        IReadOnlyList<SyntaxNode> candidates,
+        string sourceRoot,
+        IReadOnlyList<string> pdbFiles,
+        DiagnosticBag diagnostics)
     {
         if (candidates.Count <= 1)
             return candidates.FirstOrDefault();
@@ -2883,16 +2888,19 @@ public sealed class OpenApiDocumentBuilder
         var programs = candidates
             .Where(c => string.Equals(Path.GetFileName(c.SyntaxTree.FilePath), "Program.cs", StringComparison.OrdinalIgnoreCase))
             .ToList();
+        var named = candidates
+            .Where(c => pdbFiles.Contains(c.SyntaxTree.FilePath, StringComparer.Ordinal))
+            .ToList();
         var nearest = programs.Count == 0 ? [] : programs.Where(p => Depth(p) == programs.Min(Depth)).ToList();
-        var chosen = nearest.Count == 1 ? nearest[0] : null;
+        var chosen = named.Count == 1 ? named[0] : nearest.Count == 1 ? nearest[0] : null;
 
         var names = candidates.Select(Relative).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
         diagnostics.Report(new ExtractionDiagnostic
         {
             Code     = ExtractionDiagnosticCodes.SourceEntryPointAmbiguous,
             Message  = chosen != null
-                ? $"Several source files can be the entry point ({string.Join(", ", names)}) and the portable PDB that names the files compiled into the assembly is missing or does not match the source root: {Relative(chosen)} is read. Remove copies that are not compiled, or keep the PDB next to the assembly."
-                : $"Several source files can be the entry point ({string.Join(", ", names)}) and the portable PDB that names the files compiled into the assembly is missing or does not match the source root: none is read, Program.cs configuration is missing from the document. Remove copies that are not compiled, or keep the PDB next to the assembly.",
+                ? $"Several source files can be the entry point ({string.Join(", ", names)}) and the portable PDB that names the files compiled into the assembly is missing or does not confirm them: {Relative(chosen)} is read. Remove copies that are not compiled, or keep the PDB next to the assembly."
+                : $"Several source files can be the entry point ({string.Join(", ", names)}) and the portable PDB that names the files compiled into the assembly is missing or does not confirm them: none is read, Program.cs configuration is missing from the document. Remove copies that are not compiled, or keep the PDB next to the assembly.",
             Subjects = chosen != null ? [.. names, Relative(chosen)] : [.. names],
         });
         return chosen;

@@ -73,6 +73,7 @@ internal sealed class BuildRecord
         IReadOnlyList<string> changedFiles,
         IReadOnlyList<string> ambiguousFiles,
         IReadOnlyList<string> missingGeneratedFiles,
+        IReadOnlyList<string> pdbMatchedFiles,
         IReadOnlyList<string>? preprocessorSymbols,
         LanguageVersion? languageVersion)
     {
@@ -81,6 +82,7 @@ internal sealed class BuildRecord
         ChangedFiles = changedFiles;
         AmbiguousFiles = ambiguousFiles;
         MissingGeneratedFiles = missingGeneratedFiles;
+        PdbMatchedFiles = pdbMatchedFiles;
         PreprocessorSymbols = preprocessorSymbols;
         LanguageVersion = languageVersion;
     }
@@ -107,6 +109,14 @@ internal sealed class BuildRecord
     public IReadOnlyList<string> MissingGeneratedFiles { get; }
 
     /// <summary>
+    /// Full paths of the files under the root that matched documents of the PDB, in ordinal order; empty
+    /// for <see cref="CompiledFilesState.NoPdb"/>, <see cref="CompiledFilesState.NoMatch"/> and
+    /// <see cref="CompiledFilesState.Ambiguous"/>. In <see cref="CompiledFilesState.Partial"/> the file set
+    /// is wider, but the entry point is still the file the PDB names.
+    /// </summary>
+    public IReadOnlyList<string> PdbMatchedFiles { get; }
+
+    /// <summary>
     /// The preprocessor symbols of the build: the <c>define</c> key of a readable Compilation Options
     /// record; an empty list when the record has no such key (the compiler omits it for an empty set);
     /// <see langword="null"/> when there is no record or it is damaged — the symbols are unknown.
@@ -131,7 +141,7 @@ internal sealed class BuildRecord
 
         var match = CompiledSourceFiles.Match(pdb.Documents, sourceRoot, all);
         if (match.AmbiguousFiles is { } ambiguous)
-            return new BuildRecord(CompiledFilesState.Ambiguous, all, [], Ordered(ambiguous), [], symbols, languageVersion);
+            return new BuildRecord(CompiledFilesState.Ambiguous, all, [], Ordered(ambiguous), [], [], symbols, languageVersion);
         if (match.Files is not { } matched || match.Prefix is not { } prefix)
             return Unconfirmed(CompiledFilesState.NoMatch, all, [], symbols, languageVersion);
 
@@ -170,6 +180,7 @@ internal sealed class BuildRecord
             Changed(confirmed),
             [],
             Ordered(missingGenerated),
+            Ordered(matched.Select(f => f.Full)),
             symbols,
             languageVersion);
     }
@@ -184,7 +195,7 @@ internal sealed class BuildRecord
         IReadOnlyList<(string Full, PdbDocument Document)> matched,
         IReadOnlyList<string>? symbols,
         LanguageVersion? languageVersion) =>
-        new(state, Ordered(all), Changed(matched), [], [], symbols, languageVersion);
+        new(state, Ordered(all), Changed(matched), [], [], Ordered(matched.Select(f => f.Full)), symbols, languageVersion);
 
     private static IReadOnlyList<string> Changed(IEnumerable<(string Full, PdbDocument Document)> files) =>
         Ordered(files.Where(f => CompiledSourceFiles.HasCompiledContent(f.Full, f.Document) == false).Select(f => f.Full));
