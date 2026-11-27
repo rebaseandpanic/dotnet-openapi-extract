@@ -32,8 +32,62 @@ public static class ExtractionDiagnosticCodes
     /// </summary>
     public const string SourceFileChangedSinceBuild = "source.file-changed-since-build";
 
+    /// <summary>
+    /// The PDB of the assembly does not confirm which source files were compiled into it: there is no
+    /// readable portable PDB, its documents match no file under the source root, or they match only
+    /// partly (a source document of the PDB has no file under the source root). Every source file under
+    /// the source root is then taken as compiled into the assembly, without generated files. One per
+    /// extraction. No source location. Subjects: the reason — <c>no-pdb</c>, <c>no-match</c> or
+    /// <c>partial-match</c>. Feature: empty.
+    /// </summary>
+    public const string SourceCompiledFilesUnconfirmed = "source.compiled-files-unconfirmed";
+
+    /// <summary>
+    /// An input the configuration types need is missing, so the source compilation does not bind them:
+    /// the ASP.NET Core shared framework is not installed, the DLL of Swashbuckle.AspNetCore.SwaggerGen,
+    /// Microsoft.AspNetCore.OpenApi or Microsoft.OpenApi the assembly references is absent from its
+    /// directory or cannot be read, the assembly uses implicit <c>using</c> directives and their file is
+    /// absent, the compilation with the full reference set cannot be built, or a type, namespace or member
+    /// of the configuration surface does not bind. Configuration calls are then recognized by name, and a
+    /// configuration step that cannot be proved without binding is not applied. A missing DLL of another
+    /// package is not an input. One per extraction. No source location. Subjects: the missing inputs, then
+    /// the names of the configuration calls not applied because of them. Feature: empty.
+    /// </summary>
+    public const string SourceReferencesIncomplete = "source.references-incomplete";
+
+    /// <summary>
+    /// A configuration call, or a call registering an options class (<c>ConfigureOptions&lt;T&gt;</c>,
+    /// <c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of <c>IConfigureOptions&lt;…&gt;</c>,
+    /// <c>IPostConfigureOptions&lt;…&gt;</c> or <c>IConfigureNamedOptions&lt;…&gt;</c>), stands in a branch of
+    /// <c>#if</c> / <c>#elif</c> / <c>#else</c> that is inactive under the preprocessor symbols the assembly
+    /// was built with: it gives no configuration. One per call.
+    /// <see cref="ExtractionDiagnostic.SourceLocation"/>: the call. Subjects: the name of the call.
+    /// Feature: the area of the call — <c>info</c>, <c>security</c>, <c>json</c> or <c>paths</c>.
+    /// </summary>
+    public const string SourceInactivePreprocessorBranch = "source.inactive-preprocessor-branch";
+
+    /// <summary>
+    /// The preprocessor symbols the assembly was built with are unknown — its PDB has no Compilation
+    /// Options record or the record cannot be read — and a configuration call stands inside a conditional
+    /// compilation directive. The sources are read without symbols, and
+    /// <see cref="SourceInactivePreprocessorBranch"/> is not reported. One per extraction. No source
+    /// location. No subjects. Feature: empty.
+    /// </summary>
+    public const string SourcePreprocessorSymbolsUnknown = "source.preprocessor-symbols-unknown";
+
     /// <summary>A security scheme name is registered more than once; the first registration wins. Subjects: the scheme name.</summary>
     public const string SecurityDuplicateScheme = "security.duplicate-scheme";
+
+    /// <summary>
+    /// An address flag (<c>--oauth-authorization-url</c>, <c>--oauth-token-url</c>,
+    /// <c>--oauth-refresh-url</c>, <c>--openid-connect-url</c>) is not applied: it names a scheme the
+    /// document does not have, a scheme of another type, an OAuth 2 scheme without a flow that has the
+    /// field, its value is not a URI reference, or the scheme it names is omitted for another reason.
+    /// The flag sets no address. One per flag. No source location; <see cref="ExtractionDiagnostic.Location"/>
+    /// is the scheme in the document when there is one. Subjects: the flag, the scheme name and the
+    /// reason; never the address. Feature: <c>security</c>.
+    /// </summary>
+    public const string SecurityUrlFlagUnused = "security.url-flag-unused";
 
     /// <summary>
     /// <c>AddSecurityDefinition</c> is called with a name that is neither a literal nor a constant; the call is skipped.
@@ -426,18 +480,45 @@ public static class ExtractionDiagnosticCodes
     public const string DocumentInfoSourcesDiffer = "document.info-sources-differ";
 
     /// <summary>
-    /// The assembly references Swashbuckle.AspNetCore.SwaggerGen or Microsoft.AspNetCore.OpenApi, but the
-    /// entry point holds no configuration of them: no <c>SwaggerDoc</c>, <c>AddSecurityDefinition</c>,
-    /// <c>AddSecurityRequirement</c> or <c>AddTag</c>, and <c>AddSwaggerGen</c> / <c>AddOpenApi</c> is either
-    /// not called there, called with a delegate or lambda handing the options to code declared outside the
-    /// entry point, or called without arguments next to an options class registered for it. The
-    /// configuration is then outside the entry point — an extension method, a <c>Startup</c> class, an
-    /// <c>IConfigureOptions&lt;SwaggerGenOptions&gt;</c> — which is not read: the document lacks the
-    /// metadata and security it declares. <see cref="ExtractionDiagnostic.SourceLocation"/>: the call that
-    /// hands the configuration elsewhere (the registration, the options-class registration, or the first
-    /// call named after Swagger / OpenApi), else the entry point. Subjects: the referenced packages.
+    /// The configuration was not reached from the entry point. Either a configuration call or options
+    /// class of the project — <c>SwaggerDoc</c>, <c>AddOpenApi</c>, <c>AddSecurityDefinition</c>,
+    /// <c>AddSecurityRequirement</c>, <c>AddJwtBearer</c>, <c>AddSwaggerGen</c> with a delegate,
+    /// <c>AddJsonOptions</c>, <c>ConfigureHttpJsonOptions</c>, <c>AddApiExplorer</c> with a delegate,
+    /// <c>Configure&lt;T&gt;</c> / <c>PostConfigure&lt;T&gt;</c> / <c>ConfigureAll&lt;T&gt;</c> /
+    /// <c>PostConfigureAll&lt;T&gt;</c> and classes <c>IConfigureOptions&lt;T&gt;</c> /
+    /// <c>IPostConfigureOptions&lt;T&gt;</c> / <c>IConfigureNamedOptions&lt;T&gt;</c> for the document,
+    /// JSON and API explorer options — stands in an active branch of the sources, but the walk from the
+    /// entry point does not reach it (registration through reflection or assembly scanning, a delegate
+    /// handed to another method of another assembly, an uncalled local function, an unsupported form of
+    /// registration): one per such call or class, whether or not the assembly references a package. Or
+    /// the assembly references Swashbuckle.AspNetCore.SwaggerGen or Microsoft.AspNetCore.OpenApi and the
+    /// sources of the project hold no reached registration (the configuration is delegated to the package
+    /// or to another assembly, an unreached <c>AddSwaggerGen()</c> without a delegate); not reported when
+    /// the same registration already has a <see cref="SourceInactivePreprocessorBranch"/>, an unreached
+    /// configuration or a <see cref="DocumentConfigurationNotApplied"/> warning. A configuration the walk
+    /// reached but did not apply is <see cref="DocumentConfigurationNotApplied"/> instead.
+    /// <see cref="ExtractionDiagnostic.SourceLocation"/>: the unreached call or class; for the package
+    /// check, the call that hands the configuration elsewhere, else the entry point. Subjects: the name
+    /// of the call or class; for the package check, the referenced packages.
     /// </summary>
     public const string DocumentConfigurationNotInEntryPoint = "document.configuration-not-in-entry-point";
+
+    /// <summary>
+    /// The walk from the entry point reached a configuration action but did not apply it, because it is
+    /// not proved to run on every start of the assembly: a conditional step (<c>if</c>, <c>switch</c>,
+    /// <c>?:</c>, a loop, <c>catch</c>, <c>&amp;&amp;</c> / <c>||</c> / <c>??</c>, <c>?.</c>, code after a
+    /// conditional exit), a call whose receiver or body is not known, <c>UseStartup</c> into a class with
+    /// environment methods or by assembly name, a registration on another service collection or options
+    /// name, <c>RemoveAll</c> / <c>Replace</c> of the options type, a transformer form that is not read, an
+    /// options read during configuration. The value it could give is not taken from the sources. One per
+    /// deciding step and area: the first step from the entry point with the reason of highest priority;
+    /// a step without a known area (<c>UseStartup</c> by assembly name) gives one warning.
+    /// <see cref="ExtractionDiagnostic.SourceLocation"/>: the deciding step; the message names its kind and
+    /// <c>file:line:column</c>. Subjects: the reason, then the names of the configuration calls it
+    /// affects (for a step without an area, the name of the call). Feature: the area — <c>info</c>,
+    /// <c>security</c> or <c>json</c>; empty for a step without an area.
+    /// </summary>
+    public const string DocumentConfigurationNotApplied = "document.configuration-not-applied";
 
     /// <summary>
     /// A descriptive field of an <c>AddSecurityDefinition</c> declaration (<c>Description</c>,
