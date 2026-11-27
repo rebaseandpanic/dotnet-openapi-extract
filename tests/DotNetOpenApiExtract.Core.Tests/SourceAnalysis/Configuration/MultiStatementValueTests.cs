@@ -752,6 +752,21 @@ public class MultiStatementValueTests
         warning.Subjects.Should().Contain("--contact-email").And.Contain("--contact-url").And.NotContain("--contact-name");
     }
 
+    [Fact]
+    public void ValueKnownToBeAbsentThroughALocal_IsNoLoss()
+    {
+        // A known absence (null) is not a value that cannot be resolved: no warning, as written at the call.
+        var program = InSwaggerGen("""
+            string? summary = null;
+            var info = new OpenApiInfo { Title = "T", Version = "1", Summary = summary };
+            c.SwaggerDoc("v1", info);
+            """);
+
+        var (_, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================

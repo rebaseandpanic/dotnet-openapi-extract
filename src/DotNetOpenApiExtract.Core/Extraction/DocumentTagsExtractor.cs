@@ -1172,7 +1172,8 @@ public static class DocumentTagsExtractor
                     ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped,
                         [.. NotComputedFields([creation]).Where(f => f.StartsWith(member.Name + ".", StringComparison.Ordinal))
                             .SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
-                else if (!member.Value.IsObject)
+                // A value known to be absent (null, default — through a variable too) is no loss.
+                else if (!member.Value.IsObject && !IsNoValue(member.Value.Value))
                     ReportCreation($"{owner}.{member.Name}", Written(member), known.Flags);
             }
         }
@@ -1195,7 +1196,7 @@ public static class DocumentTagsExtractor
                 var value = field.IsUri
                     ? TryExtractUriLiteral(member.Value.Value, compilation)
                     : InvocationMatcher.GetStringValue(member.Value.Value, compilation);
-                if (value == null)
+                if (value == null && !IsNoValue(member.Value.Value))
                     ReportValue($"{owner}.{member.Name}", Written(member), field.Flags);
             }
         }
