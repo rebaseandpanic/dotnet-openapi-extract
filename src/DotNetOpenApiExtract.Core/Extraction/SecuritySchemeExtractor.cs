@@ -840,6 +840,10 @@ public static class SecuritySchemeExtractor
             };
             if (needed.Any(m => !written.Contains(m)))
                 issues.NotComputed(escaped);
+            // The metadata address of OAuth 2 is a value the scheme needs resolved (no flag sets it): not written again,
+            // it is not known, and the scheme stays out.
+            if (scheme.Type == SecuritySchemeType.OAuth2 && !written.Contains("OAuth2MetadataUrl"))
+                issues.NotComputed(escaped);
             foreach (var descriptive in new[] { "Description", "BearerFormat" }.Where(m => !written.Contains(m)))
                 issues.SkippedFields.Add(new SkippedField(descriptive, view.Expression, escaped.Place));
             if (scheme.Type == SecuritySchemeType.OpenIdConnect && !written.Contains("OpenIdConnectUrl"))

@@ -664,6 +664,35 @@ public class MultiStatementValueTests
         diagnostics.Where(d => d.Code == code).Select(d => d.SourceLocation).Should().Contain(ProgramLine(program, "// MARK"), TraceBuild.Seen(diagnostics));
     }
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("scheme.OAuth2MetadataUrl = null;", true)]
+    public void OAuthSchemeWrittenAgainAfterUnreadCode_NeedsItsMetadataAddressWrittenAgain(string metadata, bool written)
+    {
+        // US-5 «отказ»: the metadata address is a value the scheme needs; after unread code only a write of it again
+        // makes it known. No flag sets it, so the warning names none.
+        var program = InSwaggerGen($$"""
+            var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.OAuth2 };
+            ArgumentNullException.ThrowIfNull(scheme); // MARK
+            scheme.Type = SecuritySchemeType.OAuth2;
+            scheme.Flows = new OpenApiOAuthFlows { ClientCredentials = new OpenApiOAuthFlow { TokenUrl = new Uri("https://login.example.com/token"), Scopes = new Dictionary<string, string>() } };
+            {{metadata}}
+            c.AddSecurityDefinition("S", scheme);
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        if (written)
+        {
+            TraceBuild.Text(document, "/components/securitySchemes/S/type").Should().Be("oauth2");
+            return;
+        }
+        TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic).Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        warning.Subjects.Should().Equal("S");
+    }
+
     [Fact]
     public void InfoWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfTheFieldsStillUnknown()
     {
