@@ -268,7 +268,6 @@ internal static class OptionsBinding
 
     private static bool IsJson(OptionsKind kind) => kind is OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext;
 
-    /// <summary>The class a registration registers and the options interface it registers it as, if named.</summary>
     /// <summary>
     /// The declarations of the class a registration of an options class names (every partial part), by its
     /// symbol or, without one, by its name; empty when it names none.
@@ -283,6 +282,7 @@ internal static class OptionsBinding
             : Declarations(classType, compilation);
     }
 
+    /// <summary>The class a registration registers and the options interface it registers it as, if named.</summary>
     private static (TypeSyntax? Class, TypeSyntax? Service) ClassAndService(InvocationExpressionSyntax invocation)
     {
         var typeArguments = invocation.Expression switch
