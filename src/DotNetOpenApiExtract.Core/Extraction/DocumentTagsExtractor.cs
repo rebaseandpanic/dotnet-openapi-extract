@@ -217,7 +217,7 @@ public static class DocumentTagsExtractor
             var metadata = TryExtractInfoMetadata(creations, compilation, context.CompilationResult?.SourceRoot);
             if (!contribution.Applied)
             {
-                var fields = contribution.Fields ?? FieldsOf(metadata, url, desc);
+                var fields = contribution.Fields ?? WrittenFields(creations);
                 foreach (var field in fields)
                 {
                     if (!IsSet(field, infoMetadata, rootExternalDocsUrl, rootExternalDocsDesc))
@@ -381,25 +381,46 @@ public static class DocumentTagsExtractor
         _              => member,
     };
 
-    /// <summary>The fields <paramref name="metadata"/> and the root external docs set.</summary>
-    private static IReadOnlyList<string> FieldsOf(InfoMetadata metadata, string? url, string? description)
+    /// <summary>
+    /// The fields the <c>OpenApiInfo</c> creations of a declaration write — whatever their values are: a value
+    /// the tool cannot read is still written when the declaration runs. A nested object that is not a
+    /// creation may write every field of it.
+    /// </summary>
+    private static IReadOnlyList<string> WrittenFields(IEnumerable<BaseObjectCreationExpressionSyntax> creations)
     {
         var fields = new List<string>();
-        if (metadata.Title != null) fields.Add(InfoFieldTitle);
-        if (metadata.Description != null) fields.Add(InfoFieldDescription);
-        if (metadata.Version != null) fields.Add("Version");
-        if (metadata.Summary != null) fields.Add("Summary");
-        if (metadata.TermsOfService != null) fields.Add("TermsOfService");
-        if (metadata.Contact?.Name != null) fields.Add(InfoFieldContactName);
-        if (metadata.Contact?.Email != null) fields.Add(FieldContactEmail);
-        if (metadata.Contact?.Url != null) fields.Add(FieldContactUrl);
-        if (metadata.License?.Name != null) fields.Add(FieldLicenseName);
-        if (metadata.License is { Url: not null } or { Identifier: not null }) fields.Add(FieldLicenseLink);
-        if (!string.IsNullOrWhiteSpace(url))
+        foreach (var creation in creations)
         {
-            fields.Add(FieldExternalDocsUrl);
-            if (description != null)
-                fields.Add(FieldExternalDocsDescription);
+            foreach (var assignment in creation.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>() ?? [])
+            {
+                var nested = ObjectCreations.Of(assignment.Right);
+                IEnumerable<string> Members(params (string Member, string Field)[] map) =>
+                    nested == null
+                        ? map.Select(m => m.Field)
+                        : nested.Initializer?.Expressions.OfType<AssignmentExpressionSyntax>()
+                              .Select(a => (a.Left as IdentifierNameSyntax)?.Identifier.Text)
+                              .SelectMany(member => map.Where(m => m.Member == member).Select(m => m.Field)) ?? [];
+                switch ((assignment.Left as IdentifierNameSyntax)?.Identifier.Text)
+                {
+                    case "Title":          fields.Add(InfoFieldTitle); break;
+                    case "Description":    fields.Add(InfoFieldDescription); break;
+                    case "Version":        fields.Add("Version"); break;
+                    case "Summary":        fields.Add("Summary"); break;
+                    case "TermsOfService": fields.Add("TermsOfService"); break;
+                    case "Contact":
+                        fields.AddRange(Members(("Name", InfoFieldContactName), ("Email", FieldContactEmail), ("Url", FieldContactUrl)));
+                        break;
+                    case "License":
+                        fields.AddRange(Members(("Name", FieldLicenseName), ("Url", FieldLicenseLink), ("Identifier", FieldLicenseLink)));
+                        break;
+                    case "ExternalDocs":
+                        // Only a declaration that gives a url takes part in the root externalDocs.
+                        var docs = Members(("Url", FieldExternalDocsUrl), ("Description", FieldExternalDocsDescription)).ToList();
+                        if (docs.Contains(FieldExternalDocsUrl))
+                            fields.AddRange(docs);
+                        break;
+                }
+            }
         }
         return fields;
     }

@@ -145,4 +145,26 @@ public class InfoOnTraceTests
 
         TraceBuild.Text(document, "/info/title").Should().NotBe("Declared").And.NotBe("Unseen");
     }
+
+    [Fact]
+    public void UnappliedDeclarationWithAValueThatIsNotStatic_MakesThatFieldUnknown()
+    {
+        // ПР-6 (Ф3): the conditional declaration writes Description, though its value is not a constant; when it
+        // runs it sets the field first, so the later description is unknown.
+        var program = ProgramHeader + """
+            var text = builder.Configuration["Description"];
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "Declared", Version = "1" });
+                if (flag) { c.SwaggerDoc("v1", new OpenApiInfo { Description = text }); }
+                c.SwaggerDoc("v1", new OpenApiInfo { Description = "Later description" });
+            });
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Declared");
+        TraceBuild.At(document, "/info/description").Should().BeNull();
+    }
 }
