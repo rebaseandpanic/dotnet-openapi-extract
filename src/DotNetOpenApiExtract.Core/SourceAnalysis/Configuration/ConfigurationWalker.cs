@@ -1409,13 +1409,14 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// A delegate that is not read: what it sets is not known, so the registration gives one action without
-    /// an area, not applied for <paramref name="outcome"/> at the delegate.
+    /// an area, not applied for <paramref name="outcome"/> at the registration.
     /// </summary>
     private void UnreadDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax value, TracedValue receiver, OptionsRef? options, LinkOutcome outcome, bool bound)
     {
-        var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, receiver));
-        RecordWith(link, value, name, ActionKind.Registration, [], field: null, options, []);
+        // The warning stands on the registration, which the delegate may be lines away from.
+        var link = LinkProof.Prove(LinkKind.Registration, registration, bound ? outcome : null, outcome, () => BindingInputAt(registration, receiver));
+        RecordWith(link, registration, name, ActionKind.Registration, [], field: null, options, []);
     }
 
     /// <summary>

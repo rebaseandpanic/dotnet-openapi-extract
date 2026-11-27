@@ -266,4 +266,26 @@ public class CallTargetsTests
         notApplied.Select(d => (d.SourceLocation, string.Join(",", d.Subjects))).Should().Equal(
             [(ProgramLine(program, "// nested"), "not-compiled,AddLinkedSwagger")]);
     }
+
+    [Fact]
+    public void UnreadDelegateOnAnotherLine_IsReportedAtTheRegistration()
+    {
+        // ПР-9 and the edge cases of the spec: a reached registration with a delegate the tool does not
+        // read gives document.configuration-not-applied on the registration.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen( // registration
+                Factory.Create());
+            builder.Build().Run();
+
+            static class Factory
+            {
+                public static Action<SwaggerGenOptions> Create() => _ => { };
+            }
+            """;
+
+        var warning = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied().Should().ContainSingle().Subject;
+
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// registration"));
+        warning.Subjects.Should().Equal("unreadable-delegate", "AddSwaggerGen");
+    }
 }
