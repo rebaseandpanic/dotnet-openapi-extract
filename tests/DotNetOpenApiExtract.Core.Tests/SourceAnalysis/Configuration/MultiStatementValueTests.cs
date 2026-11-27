@@ -773,6 +773,28 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["first", "second"]);
     }
 
+    public static TheoryData<string> ForeignWrites => new()
+    {
+        "foreign.AddSwaggerGen(c => info.Title = \"Foreign\");",
+        "foreign.AddSwaggerGen(c => Foreign.Set(info));",
+        "foreign.AddSwaggerGen(c => title = \"Foreign\");",
+    };
+
+    [Theory]
+    [MemberData(nameof(ForeignWrites))]
+    public void WriteOfARegistrationOnAnotherCollection_ThroughAHelperOrToAVariable_ChangesNothingOfTheHost(string registration)
+    {
+        // ПР-5: a registration on another collection, and every method it calls, does not configure the host.
+        var program = ProgramHeader + "var title = \"Host\";\nvar info = new OpenApiInfo { Title = \"Host\", Version = \"1\" };\n"
+            + "var foreign = new ServiceCollection();\n" + registration + "\n"
+            + "builder.Services.AddSwaggerGen(c => { info.Title = title; c.SwaggerDoc(\"v1\", info); });\nbuilder.Build().Run();\n"
+            + "static class Foreign { public static void Set(OpenApiInfo info) => info.Title = \"Foreign\"; }\n";
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Host");
+    }
+
     [Fact]
     public void WriteOfARegistrationOnAnotherCollection_DoesNotChangeTheObjectOfTheHost()
     {

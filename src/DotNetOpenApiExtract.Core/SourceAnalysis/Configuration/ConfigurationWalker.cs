@@ -93,6 +93,12 @@ internal sealed class ConfigurationWalker
     private TracedValue _conditionalReceiver = TracedValue.Unknown;
     private bool _configurationEnded;
 
+    /// <summary>Whether the body being read is called under a registration proved to configure other options.</summary>
+    private bool _inForeign;
+
+    /// <summary>Whether the code being read runs only for other options (ПР-5): a proved foreign link on its path.</summary>
+    private bool InForeign => _inForeign || _links.Any(l => l is { Failure: not null, Foreign: true });
+
     private ConfigurationWalker(SourceAnalysisContext context)
     {
         _context = context;
@@ -180,7 +186,10 @@ internal sealed class ConfigurationWalker
         var bound = parameters.Select(arguments).ToImmutableArray();
         var captures = CapturesOf(body);
         var captured = captures.Symbols.Select(CapturedLocal).ToImmutableArray();
-        var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(bound.Concat(captured)));
+        // A body called under a registration proved to configure other options makes no write (ПР-5), and its summary
+        // says so: the same body called on the host's path is another summary.
+        var foreign = InForeign || callLink is { Failure: not null, Foreign: true };
+        var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(bound.Concat(captured))) { Foreign = foreign };
         if (!_summaries.TryGetValue(key, out var summary) || summary.Entered.Any(_stack.Contains))
             summary = Summarize(key, parameters);
         else
@@ -204,6 +213,8 @@ internal sealed class ConfigurationWalker
         var callerLinks = _links;
         var callerReceiver = _conditionalReceiver;
         var callerEnded = _configurationEnded;
+        var callerForeign = _inForeign;
+        _inForeign = key.Foreign;
 
         var frame = new Frame(key.Body, _stack.Count);
         var before = Snapshot();
@@ -225,6 +236,7 @@ internal sealed class ConfigurationWalker
             _frame = caller;
             _links = callerLinks;
             _conditionalReceiver = callerReceiver;
+            _inForeign = callerForeign;
         }
 
         frame.Entered.Add(key.Body);
@@ -1967,7 +1979,7 @@ internal sealed class ConfigurationWalker
         frame.Env[key] = value;
         if (place != null)
             frame.LastWrite[key] = place;
-        if (_configurationEnded || !frame.Cells.TryGetValue(key, out var cells))
+        if (_configurationEnded || InForeign || !frame.Cells.TryGetValue(key, out var cells))
             return;
         foreach (var cell in cells)
         {
@@ -2206,7 +2218,7 @@ internal sealed class ConfigurationWalker
     private void Write(TrackedObject tracked, ObjectState state)
     {
         // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made.
-        if (_configurationEnded || _links.Any(l => l is { Failure: not null, Foreign: true }))
+        if (_configurationEnded || InForeign)
             return;
         tracked.State = state;
     }
@@ -2223,7 +2235,7 @@ internal sealed class ConfigurationWalker
         var name = target.Name.Identifier.Text;
         var previous = tracked.State.Member(name)?.Value ?? (TracedValue?)tracked.State.Failure;
         Write(tracked, tracked.State.With(name, held, assignment, assignment.Right));
-        if (_configurationEnded || _links.Any(l => l is { Failure: not null, Foreign: true }))
+        if (_configurationEnded || InForeign)
             return;
         foreach (var host in _hostDelegates)
             host.Members[(tracked, name)] = held;
@@ -2464,8 +2476,11 @@ internal sealed class ConfigurationWalker
     private sealed record SummaryKey(
         SyntaxNode Body, ImmutableArray<TracedValue> Arguments, ImmutableArray<TracedValue> Captured, bool ConfigurationEnded, ImmutableArray<object> State)
     {
+        /// <summary>Whether the body is called under a registration proved to configure other options.</summary>
+        public bool Foreign { get; init; }
+
         public bool Equals(SummaryKey? other) =>
-            other != null && Body == other.Body && ConfigurationEnded == other.ConfigurationEnded
+            other != null && Body == other.Body && ConfigurationEnded == other.ConfigurationEnded && Foreign == other.Foreign
             && Arguments.SequenceEqual(other.Arguments) && Captured.SequenceEqual(other.Captured)
             && State.SequenceEqual(other.State);
 
