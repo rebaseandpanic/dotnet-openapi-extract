@@ -153,6 +153,32 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void CapturedVariablePassedToAMethodInTheDelegate_IsItsValueAtTheCall()
+    {
+        // ПР-7: the host runs the delegate after the configuration; the method gets the variable as it is at its
+        // call, before the delegate writes it again.
+        var (document, diagnostics) = BuildModernApi("""
+            var policy = JsonNamingPolicy.CamelCase;
+            builder.Services.AddControllers().AddJsonOptions(o =>
+            {
+                Json.Apply(o, policy);
+                policy = JsonNamingPolicy.SnakeCaseLower;
+            });
+            """, """
+            static class Json
+            {
+                public static void Apply(Microsoft.AspNetCore.Mvc.JsonOptions o, JsonNamingPolicy policy) =>
+                    o.JsonSerializerOptions.PropertyNamingPolicy = policy;
+            }
+            """);
+
+        var name = PropertyName(document, "OrderSummaryHttp");
+        name.Should().NotContain("_");
+        char.IsLower(name[0]).Should().BeTrue(name);
+        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
@@ -441,10 +467,10 @@ public class MultiStatementValueTests
         """;
 
     /// <summary>ModernApi built with <paramref name="body"/> in its Program.cs, the only file under the source root.</summary>
-    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildModernApi(string body)
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildModernApi(string body, string after = "")
     {
         using var root = new TempDirectory();
-        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), JsonHeader + body + "\nvar app = builder.Build();\napp.MapControllers();\napp.Run();\n");
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), JsonHeader + body + "\nvar app = builder.Build();\napp.MapControllers();\napp.Run();\n" + after);
         var (document, diagnostics) = VersionedDocumentHarness.BuildCollecting(onDiagnostic => new OpenApiDocumentOptions
         {
             AssemblyPath   = TestPaths.ModernApiDll,

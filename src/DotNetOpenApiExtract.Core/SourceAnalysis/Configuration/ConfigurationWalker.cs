@@ -62,7 +62,10 @@ internal sealed class ConfigurationWalker
     private readonly List<TrackedObject> _objects = [];
 
     /// <summary>The delegates of registrations being read: the host runs them after the configuration (ПР-7).</summary>
-    private readonly List<AnonymousFunctionExpressionSyntax> _hostDelegates = [];
+    private readonly List<(AnonymousFunctionExpressionSyntax Lambda, int Frame)> _hostDelegates = [];
+
+    /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
+    private readonly Dictionary<VariableCell, List<VariableCell>> _cellHomes = new(ReferenceEqualityComparer.Instance);
 
     private Frame _frame = null!;
     private ImmutableList<ConfigurationLink> _links = ImmutableList<ConfigurationLink>.Empty;
@@ -1241,7 +1244,7 @@ internal sealed class ConfigurationWalker
             Bind(parameter, values(parameter));
 
         // The host runs the delegate when it creates the options: a variable it reads from around it is read in its last value.
-        _hostDelegates.Add(lambda);
+        _hostDelegates.Add((lambda, _frame.Index));
         try
         {
             switch (lambda.Body)
@@ -1475,7 +1478,7 @@ internal sealed class ConfigurationWalker
         for (var i = 0; i < arguments.Count; i++)
         {
             var argument = arguments[i];
-            var value = ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : Held(argument.Expression, Eval(argument.Expression));
+            var value = ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : AtTheCall(Held(argument.Expression, Eval(argument.Expression)));
             var position = argument.NameColon is { } named
                 ? definition.Parameters.IndexOf(definition.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text)!)
                 : i + (reduced ? 1 : 0);
@@ -1497,7 +1500,7 @@ internal sealed class ConfigurationWalker
         if (receiverIsThis)
             values.Add(receiver);
         foreach (var argument in invocation.ArgumentList.Arguments)
-            values.Add(ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : Held(argument.Expression, Eval(argument.Expression)));
+            values.Add(ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : AtTheCall(Held(argument.Expression, Eval(argument.Expression))));
         return position => position >= 0 && position < values.Count ? values[position] : TracedValue.Unknown;
     }
 
@@ -1919,8 +1922,14 @@ internal sealed class ConfigurationWalker
         frame.Env[key] = value;
         if (place != null)
             frame.LastWrite[key] = place;
-        if (!_configurationEnded && frame.Cells.TryGetValue(key, out var cell))
-            cell.Value = value;
+        if (_configurationEnded || !frame.Cells.TryGetValue(key, out var cells))
+            return;
+        foreach (var cell in cells)
+        {
+            // A cell pinned at a call in a delegate does not see the writes that delegate makes after the call.
+            if (cell.Owner == null || !_hostDelegates.Any(h => h.Lambda == cell.Owner))
+                cell.Value = value;
+        }
     }
 
     /// <summary>
@@ -1960,12 +1969,36 @@ internal sealed class ConfigurationWalker
     {
         if (_hostDelegates.Count == 0 || value is CapturedValue || !ValueStore.IsStored(value) || symbol is not (ILocalSymbol or IParameterSymbol))
             return value;
-        var lambda = _hostDelegates[^1];
+        // Only a variable of the body the delegate is read in, or of one around it, is captured: a parameter or a
+        // local of a method the delegate calls is that method's own.
+        var (lambda, delegateFrame) = _hostDelegates[^1];
+        if (frame.Index > delegateFrame)
+            return value;
         if (symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
             return value;
-        if (!frame.Cells.TryGetValue(key, out var cell))
-            frame.Cells[key] = cell = new VariableCell(value);
+        if (!frame.Cells.TryGetValue(key, out var cells))
+            frame.Cells[key] = cells = [];
+        if (cells.FirstOrDefault(c => c.Owner == null) is not { } cell)
+        {
+            cells.Add(cell = new VariableCell(value));
+            _cellHomes[cell] = cells;
+        }
         return new CapturedValue(cell);
+    }
+
+    /// <summary>
+    /// The value an argument of a call in a delegate of a registration passes to a method of the project: a
+    /// captured variable in its value at the call (ПР-7, US-5) — the writes the configuration makes after the
+    /// registration, which run before the delegate, are seen; the writes the delegate makes after the call are not.
+    /// </summary>
+    private TracedValue AtTheCall(TracedValue value)
+    {
+        if (value is not CapturedValue { Cell: var cell } || _hostDelegates.Count == 0 || !_cellHomes.TryGetValue(cell, out var cells))
+            return value;
+        var pinned = new VariableCell(cell.Value) { Owner = _hostDelegates[^1].Lambda };
+        cells.Add(pinned);
+        _cellHomes[pinned] = cells;
+        return new CapturedValue(pinned);
     }
 
     /// <summary>
@@ -2243,7 +2276,7 @@ internal sealed class ConfigurationWalker
         public Dictionary<object, SyntaxNode> LastWrite { get; } = new(KeyComparer.Instance);
 
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
-        public Dictionary<object, VariableCell> Cells { get; } = new(KeyComparer.Instance);
+        public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
     }
 
     /// <summary>

@@ -49,6 +49,12 @@ internal sealed class VariableCell(TracedValue value)
 {
     /// <summary>The latest value written to the variable before the end of the configuration.</summary>
     public TracedValue Value { get; set; } = value;
+
+    /// <summary>
+    /// For the value an argument passes at a call in a delegate (ПР-7): the delegate, whose writes after the call
+    /// this cell does not take; <see langword="null"/> for the variable itself.
+    /// </summary>
+    public AnonymousFunctionExpressionSyntax? Owner { get; init; }
 }
 
 /// <summary>
