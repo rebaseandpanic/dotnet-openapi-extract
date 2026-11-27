@@ -186,9 +186,10 @@ internal static class EntryPointConfigurationCheck
     /// Microsoft.AspNetCore.OpenApi and no configuration of that package in the sources is reached (no
     /// registration, no <c>SwaggerDoc</c> or security call, no options of it) — the configuration lives where
     /// the tool does not see it (a shared library, an extension method without a declaration). Each package is
-    /// checked on its own; the warning names the packages without a reached configuration. It is not given
-    /// when the call it stands on has its own warning of US-8; the configuration of JSON or of the API
-    /// explorer does not count.
+    /// checked on its own: one warning per package without a reached configuration, named in its subjects, at
+    /// the first call of the entry point named after it (else the entry point). It is not given when a node of
+    /// that package at that call has its own warning of US-8; the configuration of JSON or of the API explorer
+    /// does not count.
     /// </summary>
     private static void PackageCheck(
         SourceAnalysisContext context, Assembly assembly, SyntaxNode entryPoint,
@@ -204,33 +205,34 @@ internal static class EntryPointConfigurationCheck
 
         // Each package is checked on its own: it is configured when a configuration node of it is reached, or a
         // registration of it without arguments (AddSwaggerGen()) that configures nothing.
-        var missing = packages
-            .Where(package => !nodes.Any(n => n.Package == package && !unreached.Contains(n)) && !ReachedBareRegistration(context, package))
-            .ToList();
-        if (missing.Count == 0)
-            return;
-        packages = missing;
-
-        // The place: the first call named after Swagger / OpenApi (an extension method such as AddApiSwagger()), else
-        // the entry point. A node with its own warning of US-8 there says it already: the check is that warning.
-        var place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name
-                && (name.Contains("Swagger", StringComparison.OrdinalIgnoreCase) || name.Contains("OpenApi", StringComparison.OrdinalIgnoreCase)))
-            ?? entryPoint;
-        if (unreached.Any(n => n.Node == place))
-            return;
-        var where = SourceLocations.Of(place, context);
-        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+        foreach (var package in packages)
         {
-            Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint,
-            Message        = $"{where}: no Swagger / OpenAPI configuration is reached from the entry point ({string.Join(", ", packages)} is " +
-                             "referenced). If it is in code the tool does not read (a library, a method without a declaration in the " +
-                             "sources), the document lacks its title, description, license, security schemes and requirements. Set them " +
-                             "with --title, --version, --description, --summary, --contact-name, --contact-email, --contact-url, " +
-                             "--license-name, --license-url, --license-identifier and --terms-of-service.",
-            SourceLocation = where,
-            Subjects       = [.. packages],
-        });
+            if (nodes.Any(n => n.Package == package && !unreached.Contains(n)) || ReachedBareRegistration(context, package))
+                continue;
+
+            // The place: the first call of the entry point named after the package (an extension method such as
+            // AddApiSwagger(), AddApiOpenApi()), else the entry point. A node of this package with its own warning
+            // of US-8 there says it already: the check of this package is that warning; another package keeps its own.
+            var marker = package == Swashbuckle ? "Swagger" : "OpenApi";
+            var place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
+                .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name && name.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                ?? entryPoint;
+            if (unreached.Any(n => n.Node == place && n.Package == package))
+                continue;
+
+            var where = SourceLocations.Of(place, context);
+            DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+            {
+                Code           = ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint,
+                Message        = $"{where}: no Swagger / OpenAPI configuration is reached from the entry point ({package} is " +
+                                 "referenced). If it is in code the tool does not read (a library, a method without a declaration in the " +
+                                 "sources), the document lacks its title, description, license, security schemes and requirements. Set them " +
+                                 "with --title, --version, --description, --summary, --contact-name, --contact-email, --contact-url, " +
+                                 "--license-name, --license-url, --license-identifier and --terms-of-service.",
+                SourceLocation = where,
+                Subjects       = [package],
+            });
+        }
     }
 
     /// <summary>

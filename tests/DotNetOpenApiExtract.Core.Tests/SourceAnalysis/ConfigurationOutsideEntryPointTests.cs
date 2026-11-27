@@ -394,4 +394,55 @@ public class ConfigurationOutsideEntryPointTests
         TraceBuild.SchemeNames(document).Should().Contain(["FromBase", "FromSplit"]);
         NotReached(diagnostics).Should().NotContain(d => d.SourceLocation != null && d.SourceLocation.StartsWith("Program.cs:", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void UnreachedRegistrationOfOnePackage_DoesNotHideTheCheckOfTheOther()
+    {
+        // US-8, пакетная проверка (Р15): AddOpenApi in an uncalled local function has its own warning; the
+        // delegation of Swashbuckle to another assembly gets the check of its package at its own call.
+        var program = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.AddExternalSwagger(); // delegation
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+
+            static void Uncalled(IServiceCollection services) => services.AddOpenApi("v1", o => o.ShouldInclude = _ => true); // uncalled
+            """;
+        var (_, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
+
+        // The fixture holds uncalled helpers of its own in other files; the warnings of Program.cs are these two.
+        var warnings = NotReached(diagnostics).Where(d => d.SourceLocation?.StartsWith("Program.cs:", StringComparison.Ordinal) == true);
+        warnings.Select(d => (d.SourceLocation, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// uncalled"), "AddOpenApi"),
+            (ProgramLine(program, "// delegation"), "Swashbuckle.AspNetCore.SwaggerGen"),
+        ]);
+        warnings.Single(d => d.SourceLocation == ProgramLine(program, "// delegation")).Subjects.Should().Equal("Swashbuckle.AspNetCore.SwaggerGen");
+    }
+
+    [Fact]
+    public void TwoPackagesWithoutAReachedConfiguration_GiveOneCheckEach()
+    {
+        // US-8, пакетная проверка (Р15): neither package is configured — a check per package, each at its call.
+        var program = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.AddExternalSwagger(); // swagger
+            builder.Services.AddExternalOpenApi(); // openapi
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+            """;
+        var (_, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
+
+        // The fixture holds uncalled helpers of its own in other files; the checks of the packages stand in Program.cs.
+        NotReached(diagnostics).Where(d => d.SourceLocation?.StartsWith("Program.cs:", StringComparison.Ordinal) == true)
+            .Select(d => (d.SourceLocation, string.Join(",", d.Subjects))).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// swagger"), "Swashbuckle.AspNetCore.SwaggerGen"),
+            (ProgramLine(program, "// openapi"), "Microsoft.AspNetCore.OpenApi"),
+        ]);
+    }
 }
