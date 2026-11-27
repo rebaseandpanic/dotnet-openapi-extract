@@ -489,7 +489,8 @@ public class MultiStatementValueTests
         mvc.NumberHandling.Should().Be(JsonNumberHandling.AllowReadingFromString);
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Subject;
         warning.SourceLocation.Should().Be("<source>:" + ProgramLine(source, "// MARK").Split(':')[1]);
-        warning.Subjects.Should().Contain("--naming-policy");
+        // The write runs, so --naming-policy does not stand in for it (US-4): the warning names no flag.
+        warning.Subjects.Should().Equal("PropertyNamingPolicy");
     }
 
     [Fact]

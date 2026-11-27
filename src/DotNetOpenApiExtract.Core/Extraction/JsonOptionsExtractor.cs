@@ -959,21 +959,20 @@ public static class JsonOptionsExtractor
     /// <summary>
     /// A JSON setting whose value the walk did not compute from several statements (US-5): a captured variable
     /// written again under a condition, a variable chosen by a condition. Reported at the place that made it
-    /// unknown, with the flag that sets it instead, if any.
+    /// unknown. The write is applied — it runs — so <c>--naming-policy</c> does not stand in for it (US-4): no flag
+    /// is named.
     /// </summary>
     private static void WarnNotComputed(
         Action<ExtractionDiagnostic>? onDiagnostic, string setting, ObjectView value, FailedValue failure, SourceAnalysisContext context)
     {
         var where = SourceLocations.Of(failure.Place, context);
-        string[] flags = setting == "PropertyNamingPolicy" ? ["--naming-policy"] : [];
-        var hint = flags.Length == 0 ? "" : $" Set it with {string.Join(" / ", flags)}.";
         DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
         {
             Code           = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
             Message        = $"{where}: JsonOptions.{setting} = {value.Expression} — the value is not one the extractor can follow " +
-                             $"(it may be written on some paths only), skipped.{hint}",
+                             "(it may be written on some paths only), skipped; the setting is the default.",
             SourceLocation = where,
-            Subjects       = [setting, .. flags],
+            Subjects       = [setting],
         });
     }
 
