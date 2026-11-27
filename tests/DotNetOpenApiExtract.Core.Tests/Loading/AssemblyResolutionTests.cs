@@ -28,4 +28,20 @@ public sealed class AssemblyResolutionTests
         Path.GetDirectoryName(first).Should().Be(outputDirectory);
         second.Should().Be(first);
     }
+
+    /// <summary>
+    /// The file that wins an identity is found by its assembly name, not its file name: a renamed copy of
+    /// the application's System.Text.Json is still the one reflection loads.
+    /// </summary>
+    [Fact]
+    public void RenamedApplicationCopyOfAnAssembly_IsTheOneLoaded()
+    {
+        using var output = BuildOutputVariants.CopyOf(TestPaths.PackageJsonApiDll)
+            .WithRenamedFile("System.Text.Json.dll", "Renamed.Json.dll");
+        var renamed = Path.Combine(Path.GetDirectoryName(output.AssemblyPath)!, "Renamed.Json.dll");
+
+        using var loader = new AssemblyLoader(output.AssemblyPath);
+
+        loader.FindType("System.Text.Json.JsonSerializer")!.Assembly.Location.Should().Be(renamed);
+    }
 }

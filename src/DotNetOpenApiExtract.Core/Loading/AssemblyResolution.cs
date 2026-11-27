@@ -39,9 +39,11 @@ internal sealed class AssemblyResolution
         string targetPath,
         string runtimeDirectory,
         string? aspNetCoreDirectory,
-        IReadOnlyList<string> paths,
+        IReadOnlyList<ResolvedAssembly> assemblies,
         IReadOnlyList<ResolutionInput> missingInputs)
     {
+        Assemblies = assemblies;
+        var paths = assemblies.Select(a => a.Path).ToList();
         TargetPath = targetPath;
         RuntimeDirectory = runtimeDirectory;
         AspNetCoreDirectory = aspNetCoreDirectory;
@@ -64,6 +66,12 @@ internal sealed class AssemblyResolution
     /// the first one.
     /// </summary>
     public IReadOnlyList<string> Paths { get; }
+
+    /// <summary>
+    /// The resolved files with their assembly names, in resolution order: what the reflection reader
+    /// resolves a reference by name against, so a file whose name differs from its assembly is found.
+    /// </summary>
+    public IReadOnlyList<ResolvedAssembly> Assemblies { get; }
 
     /// <summary>The resolved files without the target assembly: the references of the source compilation.</summary>
     public IReadOnlyList<string> ReferencePaths { get; }
@@ -94,7 +102,7 @@ internal sealed class AssemblyResolution
         var identities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var resolvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unreadableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var paths = new List<string>();
+        var assemblies = new List<ResolvedAssembly>();
         foreach (var path in candidates)
         {
             if (!seenPaths.Add(path)) continue;
@@ -103,7 +111,7 @@ internal sealed class AssemblyResolution
                 var name = AssemblyName.GetAssemblyName(path);
                 if (identities.Add(name.FullName))
                 {
-                    paths.Add(path);
+                    assemblies.Add(new ResolvedAssembly(path, name));
                     if (name.Name is { } simpleName)
                         resolvedNames.Add(simpleName);
                 }
@@ -135,7 +143,7 @@ internal sealed class AssemblyResolution
                 unreadableNames.Contains(name) ? ResolutionInputProblem.Unreadable : ResolutionInputProblem.Missing));
         }
 
-        return new AssemblyResolution(targetPath, runtimeDir, aspNetCoreDir, paths, missing);
+        return new AssemblyResolution(targetPath, runtimeDir, aspNetCoreDir, assemblies, missing);
     }
 
     /// <summary>The DLL files of <paramref name="directory"/>, ordered by ordinal file name.</summary>
@@ -196,6 +204,11 @@ internal sealed class AssemblyResolution
             .FirstOrDefault();
     }
 }
+
+/// <summary>A resolved assembly file and the assembly name its metadata declares.</summary>
+/// <param name="Path">Full path of the file.</param>
+/// <param name="Name">The assembly name read from the file.</param>
+internal sealed record ResolvedAssembly(string Path, AssemblyName Name);
 
 /// <summary>An input of configuration binding that is not resolved.</summary>
 /// <param name="Name">Simple assembly name, or the shared framework name.</param>

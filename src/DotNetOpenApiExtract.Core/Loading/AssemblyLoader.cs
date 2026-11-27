@@ -43,7 +43,7 @@ public sealed class AssemblyLoader : IDisposable
         _runtimeDir = Resolution.RuntimeDirectory;
         var aspNetCoreDir = Resolution.AspNetCoreDirectory;
 
-        var resolver = new PathAssemblyResolver(Resolution.Paths);
+        var resolver = new ResolvedAssemblyResolver(Resolution);
         _context = new MetadataLoadContext(resolver);
         _assembly = _context.LoadFromAssemblyPath(assemblyPath);
 

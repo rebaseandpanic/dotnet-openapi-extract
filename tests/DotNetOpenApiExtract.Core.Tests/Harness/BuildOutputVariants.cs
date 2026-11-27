@@ -86,6 +86,13 @@ internal static class BuildOutputVariants
             return this;
         }
 
+        /// <summary>Renames <paramref name="fileName"/> in the output directory to <paramref name="newName"/>.</summary>
+        public BuildOutput WithRenamedFile(string fileName, string newName)
+        {
+            File.Move(Path.Combine(_directory.Path, fileName), Path.Combine(_directory.Path, newName));
+            return this;
+        }
+
         /// <summary>Leaves <paramref name="fileName"/> in place but takes every permission off it.</summary>
         public BuildOutput WithUnreadableFile(string fileName)
         {
