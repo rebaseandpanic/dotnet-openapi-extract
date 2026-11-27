@@ -274,6 +274,8 @@ public static class JsonOptionsExtractor
         private JsonNumberHandling? _numberHandling;
         /// <summary>The converters in order; <c>Reference</c> is the variable a converter was added through, if any.</summary>
         private readonly List<(string Type, EnumConverterNaming? Policy, ISymbol? Reference)> _converters = [];
+        /// <summary>The list cannot be told: an operation the tool cannot follow came, and no Clear since.</summary>
+        private bool _convertersUnknown;
         private bool _applied;
 
         public JsonContextOptions Result() => new()
@@ -282,8 +284,8 @@ public static class JsonOptionsExtractor
             DictionaryKeyPolicy      = _dictionaryKeyPolicy,
             DefaultIgnoreCondition   = _defaultIgnoreCondition,
             NumberHandling           = _numberHandling,
-            GlobalConverterTypeNames = _converters.Select(c => c.Type).ToList(),
-            GlobalConverterEnumNamingPolicies = _converters.Select(c => c.Policy).ToList(),
+            GlobalConverterTypeNames = _convertersUnknown ? [] : _converters.Select(c => c.Type).ToList(),
+            GlobalConverterEnumNamingPolicies = _convertersUnknown ? [] : _converters.Select(c => c.Policy).ToList(),
             HasAppliedSetting        = _applied,
         };
 
@@ -344,6 +346,7 @@ public static class JsonOptionsExtractor
         {
             _applied = true;
             _converters.Clear();
+            _convertersUnknown = true;
         }
 
         /// <summary>The context applies a setting of JSON whose value is not read.</summary>
@@ -377,28 +380,48 @@ public static class JsonOptionsExtractor
         private void ChangeConverters(InvocationExpressionSyntax invocation, IReadOnlyList<ObjectView> view, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
         {
             var method = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
+            // Once the list cannot be told, only Clear makes it known again (empty): a later Add is not its first.
+            if (_convertersUnknown && method != "Clear")
+                return;
             switch (method)
             {
                 case "Add" when view is [var added]:
-                    if (Added(added.Expression, context, onDiagnostic) is { } converter)
-                        _converters.Add(converter);
+                    switch (Added(added.Expression, context, onDiagnostic))
+                    {
+                        case { Unknown: true }:
+                            Unknown(invocation, added.Expression, context, onDiagnostic);
+                            break;
+                        case { Converter: { } converter }:
+                            _converters.Add(converter);
+                            break;
+                    }
                     break;
                 case "Insert" when view is [var index, var inserted]:
-                    if (Added(inserted.Expression, context, onDiagnostic) is { } insertedConverter)
-                        _converters.Insert(Math.Clamp(Index(index.Expression) ?? _converters.Count, 0, _converters.Count), insertedConverter);
+                    switch (Added(inserted.Expression, context, onDiagnostic))
+                    {
+                        case { Unknown: true }:
+                            Unknown(invocation, inserted.Expression, context, onDiagnostic);
+                            break;
+                        case { Converter: { } converter }:
+                            _converters.Insert(Math.Clamp(Index(index.Expression) ?? _converters.Count, 0, _converters.Count), converter);
+                            break;
+                    }
                     break;
                 case "Clear":
                     _converters.Clear();
+                    _convertersUnknown = false;
                     break;
                 case "Remove" when view is [var removed]:
-                    // A converter is removed by reference: the one added through the same variable. A new instance,
-                    // or a variable the tool did not see added, removes a converter it cannot tell.
-                    var reference = VariableOf(removed.Expression, context);
-                    var at = reference == null ? -1 : _converters.FindIndex(c => SymbolEqualityComparer.Default.Equals(c.Reference, reference));
+                    // A converter is removed by reference: the one added through the same object. A new instance, or
+                    // an object the tool did not see added, removes a converter it cannot tell.
+                    var reference = ReferenceOf(removed.Expression, context);
+                    var at = reference is { Object: { } removedObject }
+                        ? _converters.FindIndex(c => SymbolEqualityComparer.Default.Equals(c.Reference, removedObject))
+                        : -1;
                     if (at >= 0)
                         _converters.RemoveAt(at);
                     else
-                        Unknown(removed.Expression, onDiagnostic);
+                        Unknown(invocation, removed.Expression, context, onDiagnostic);
                     break;
                 case "RemoveAt" when view is [var position] && Index(position.Expression) is { } removeAt && removeAt >= 0 && removeAt < _converters.Count:
                     _converters.RemoveAt(removeAt);
@@ -406,35 +429,85 @@ public static class JsonOptionsExtractor
             }
         }
 
-        /// <summary>The converter a <c>new X(…)</c> or a variable initialized with one adds, with the variable.</summary>
-        private static (string Type, EnumConverterNaming? Policy, ISymbol? Reference)? Added(
+        /// <summary>
+        /// The converter an argument of <c>Add</c> / <c>Insert</c> adds, with the object it is: a <c>new X(…)</c>,
+        /// or a local variable whose value at the call is proved to be one; <c>Unknown</c> for a local variable
+        /// whose value at the call is not proved (it is written again, or by reference).
+        /// </summary>
+        private static ((string Type, EnumConverterNaming? Policy, ISymbol? Reference)? Converter, bool Unknown) Added(
             ExpressionSyntax expression, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
         {
-            var reference = VariableOf(expression, context);
-            var creation = reference?.DeclaringSyntaxReferences is [var declared]
-                           && declared.GetSyntax() is VariableDeclaratorSyntax { Initializer.Value: var initializer }
-                ? ObjectView.Strip(initializer)
-                : expression;
-            return Converter(creation, context, onDiagnostic) is { } converter ? (converter.Type, converter.Policy, reference) : null;
+            var reference = ReferenceOf(expression, context);
+            if (reference is { Object: null, Local: true })
+                return (null, true);
+            var creation = reference?.Creation ?? expression;
+            return (Converter(creation, context, onDiagnostic) is { } converter ? (converter.Type, converter.Policy, reference?.Object) : null, false);
         }
 
-        /// <summary>The local variable <paramref name="expression"/> names, when it binds to one.</summary>
-        private static ILocalSymbol? VariableOf(ExpressionSyntax expression, SourceAnalysisContext context) =>
-            expression is IdentifierNameSyntax identifier
-            && context.CompilationResult?.Compilation is { } compilation && compilation.ContainsSyntaxTree(identifier.SyntaxTree)
-                ? compilation.GetSemanticModel(identifier.SyntaxTree).GetSymbolInfo(identifier).Symbol as ILocalSymbol
-                : null;
+        /// <summary>
+        /// The object a local variable names at its use: the variable whose only write is its initializer, through
+        /// straight aliases (<c>var d = c;</c>) to the one initialized with an object creation — that variable
+        /// stands for the object, and the creation gives it. <c>Object</c> is <see langword="null"/> for a local
+        /// whose value is not proved (written again, passed by reference, initialized otherwise);
+        /// <see langword="null"/> altogether for an expression that is not a local.
+        /// </summary>
+        private static (ISymbol? Object, ExpressionSyntax? Creation, bool Local)? ReferenceOf(ExpressionSyntax expression, SourceAnalysisContext context)
+        {
+            if (expression is not IdentifierNameSyntax identifier
+                || context.CompilationResult?.Compilation is not { } compilation || !compilation.ContainsSyntaxTree(identifier.SyntaxTree))
+                return null;
+            var model = compilation.GetSemanticModel(identifier.SyntaxTree);
+            if (model.GetSymbolInfo(identifier).Symbol is not ILocalSymbol local)
+                return null;
 
-        /// <summary>The converters can no longer be told: they are left out, with one warning.</summary>
-        private void Unknown(ExpressionSyntax removed, Action<ExtractionDiagnostic>? onDiagnostic)
+            for (var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default); seen.Add(local);)
+            {
+                if (local.DeclaringSyntaxReferences is not [var declared]
+                    || declared.GetSyntax() is not VariableDeclaratorSyntax { Initializer.Value: var initializer } declarator
+                    || local.IsRef || WrittenAgain(local, declarator, model))
+                    return (null, null, true);
+                var value = ObjectView.Strip(initializer);
+                if (value is BaseObjectCreationExpressionSyntax)
+                    return (local, value, true);
+                if (value is not IdentifierNameSyntax alias || model.GetSymbolInfo(alias).Symbol is not ILocalSymbol aliased)
+                    return (null, null, true);
+                local = aliased;
+            }
+            return (null, null, true);
+        }
+
+        /// <summary>Whether <paramref name="local"/> is written anywhere but its initializer, or handed out by reference.</summary>
+        private static bool WrittenAgain(ILocalSymbol local, VariableDeclaratorSyntax declarator, SemanticModel model)
+        {
+            var scope = declarator.Ancestors().FirstOrDefault(a => a is BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax
+                            or AnonymousFunctionExpressionSyntax or CompilationUnitSyntax or AccessorDeclarationSyntax) ?? declarator.SyntaxTree.GetRoot();
+            bool Names(ExpressionSyntax e) => SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(ObjectView.Strip(e)).Symbol, local);
+            return scope.DescendantNodes().Any(node => node switch
+            {
+                AssignmentExpressionSyntax assignment => Names(assignment.Left),
+                ArgumentSyntax { RefKindKeyword.RawKind: not 0 } argument => Names(argument.Expression),
+                RefExpressionSyntax reference => Names(reference.Expression),
+                _ => false,
+            });
+        }
+
+        /// <summary>
+        /// The converters can no longer be told: they are left out, with one warning at the operation, until a
+        /// <c>Clear</c> makes the list known (empty) again.
+        /// </summary>
+        private void Unknown(InvocationExpressionSyntax operation, ExpressionSyntax argument, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
         {
             _converters.Clear();
+            _convertersUnknown = true;
+            var where = SourceLocations.Of(operation, context);
+            var name = InvocationMatcher.GetSimpleMethodName(operation.Expression);
             DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
             {
-                Code     = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
-                Message  = $"JsonOptions.Converters.Remove({removed}) — which converter it removes cannot be determined statically; " +
-                           "the converters are left out.",
-                Subjects = ["Converters"],
+                Code           = ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting,
+                Message        = $"{where}: JsonOptions.Converters.{name}({argument}) — which converter it {(name == "Remove" ? "removes" : "adds")} cannot be " +
+                                 "determined statically; the converters are left out.",
+                SourceLocation = where,
+                Subjects       = ["Converters"],
             });
         }
 

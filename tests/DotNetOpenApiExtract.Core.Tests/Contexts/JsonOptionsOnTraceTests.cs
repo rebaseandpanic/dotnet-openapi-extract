@@ -604,4 +604,40 @@ public class JsonOptionsOnTraceTests
 
         TraceBuild.At(document, "/components/schemas/ItemDto/properties/item_id").Should().NotBeNull();
     }
+
+    [Theory]
+    // Р12: a straight alias names the same object — the first converter is removed, the second stays
+    [InlineData("var a = new FirstConverter(); var b = new SecondConverter(); json.Converters.Add(a); json.Converters.Add(b); var alias = a; json.Converters.Remove(alias);", new[] { "SecondConverter" }, false)]
+    // Р12: the variable is written again before the removal — which object it holds is not proved
+    [InlineData("var c = new FirstConverter(); json.Converters.Add(c); c = new FirstConverter(); json.Converters.Remove(c);", new string[0], true)]
+    // Р12: the variable is written again before it is added
+    [InlineData("var c = new FirstConverter(); c = new SecondConverter(); json.Converters.Add(c);", new string[0], true)]
+    // Р13: after a removal the tool cannot follow, a later Add is not the first converter
+    [InlineData("json.Converters.Add(new FirstConverter()); json.Converters.Remove(Holder.Instance); json.Converters.Add(new SecondConverter());", new string[0], true)]
+    // Р13: Clear makes the list known again
+    [InlineData("json.Converters.Add(new FirstConverter()); json.Converters.Remove(Holder.Instance); json.Converters.Clear(); json.Converters.Add(new SecondConverter());", new[] { "SecondConverter" }, true)]
+    public void ConverterOfAVariable_IsTheObjectItHoldsAtTheCall_AndAnUnfollowedChangeLeavesTheListUnknown(string statements, string[] converters, bool warned)
+    {
+        // Table of consumers «конвертеры — в порядке исполнения»; JsonConverter is compared by reference.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers().AddJsonOptions(o => { var json = o.JsonSerializerOptions; STATEMENTS });
+
+            static class Holder
+            {
+                public static System.Text.Json.Serialization.JsonConverter Instance = new FirstConverter();
+            }
+            """.Replace("STATEMENTS", statements);
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, diagnostics.Add).Mvc;
+
+        mvc.GlobalConverterTypeNames.Select(n => n.Split('.').Last()).Should().Equal(converters);
+        var warnings = diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).ToList();
+        warnings.Should().HaveCount(warned ? 1 : 0);
+        warnings.Should().AllSatisfy(w => w.SourceLocation.Should().NotBeNullOrEmpty());
+    }
 }
