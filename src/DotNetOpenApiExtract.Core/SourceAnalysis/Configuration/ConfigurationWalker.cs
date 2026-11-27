@@ -2329,20 +2329,39 @@ internal sealed class ConfigurationWalker
 
     private readonly Dictionary<SyntaxNode, Captures> _captures = [];
 
-    /// <summary>The captures of <paramref name="body"/>: none unless it is the body of a local function.</summary>
-    private Captures CapturesOf(SyntaxNode body)
+    /// <summary>
+    /// The captures of <paramref name="body"/>: none unless it is the body of a local function. A local function it
+    /// calls reads and writes for it: its captures from outside this one are this one's too.
+    /// </summary>
+    private Captures CapturesOf(SyntaxNode body) => CapturesOf(body, []);
+
+    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting)
     {
         if (_captures.TryGetValue(body, out var known))
             return known;
         var captures = Captures.None;
-        if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model)
+        if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model && visiting.Add(body))
         {
             var symbols = new List<ISymbol>();
             var writes = false;
+            bool Inside(ISymbol symbol) => symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span));
             foreach (var identifier in body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
             {
-                if (model.GetSymbolInfo(identifier).Symbol is not { } symbol || symbol is not (ILocalSymbol or IParameterSymbol)
-                    || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span)))
+                if (model.GetSymbolInfo(identifier).Symbol is not { } symbol)
+                    continue;
+
+                if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } called
+                    && called.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is LocalFunctionStatementSyntax declaration
+                    && ((SyntaxNode?)declaration.Body ?? declaration.ExpressionBody) is { } calledBody)
+                {
+                    var nested = CapturesOf(calledBody, visiting);
+                    foreach (var captured in nested.Symbols.Where(c => !Inside(c) && !symbols.Contains(c, SymbolEqualityComparer.Default)))
+                        symbols.Add(captured);
+                    writes |= nested.Writes;
+                    continue;
+                }
+
+                if (symbol is not (ILocalSymbol or IParameterSymbol) || Inside(symbol))
                     continue;
                 if (!symbols.Contains(symbol, SymbolEqualityComparer.Default))
                     symbols.Add(symbol);
@@ -2355,8 +2374,11 @@ internal sealed class ConfigurationWalker
                 };
             }
             captures = new Captures(symbols, writes);
+            visiting.Remove(body);
         }
-        _captures[body] = captures;
+        // A cycle of local functions is completed by the outermost call; the inner, partial answer is not kept.
+        if (visiting.Count == 0)
+            _captures[body] = captures;
         return captures;
     }
 

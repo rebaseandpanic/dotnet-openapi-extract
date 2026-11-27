@@ -492,6 +492,25 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/version").Should().Be("deep");
     }
 
+    [Fact]
+    public void LocalFunctionCallingAnotherThatReadsTheObject_ReadsEachState()
+    {
+        // F reads nothing itself; G, which F calls, reads the version: the second call of F sees the second state.
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "T", Version = "first" };
+            c.SwaggerDoc("v1", info);
+            void G() => c.AddSecurityDefinition(info.Version, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            void F() => G();
+            F();
+            info.Version = "second";
+            F();
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["first", "second"]);
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================
