@@ -104,7 +104,18 @@ internal static class BuildOutputVariants
         /// <summary>Rewrites the PDB with the same documents and identity and no Compilation Options record.</summary>
         public BuildOutput WithPdbWithoutCompilationOptions()
         {
-            RewritePdb(compilationOptions: null);
+            RewritePdb(compilationOptions: CompilationOptions.None, extraDocuments: []);
+            return this;
+        }
+
+        /// <summary>
+        /// Rewrites the PDB with one more document, named <paramref name="relativeToProject"/> under the
+        /// build-side project directory (the directory of the PDB's <c>Program.cs</c> document), keeping
+        /// the other documents, the identity and the Compilation Options record.
+        /// </summary>
+        public BuildOutput WithAddedPdbDocument(string relativeToProject)
+        {
+            RewritePdb(compilationOptions: CompilationOptions.Keep, extraDocuments: [relativeToProject]);
             return this;
         }
 
@@ -114,16 +125,19 @@ internal static class BuildOutputVariants
         /// </summary>
         public BuildOutput WithDamagedCompilationOptions()
         {
-            RewritePdb(compilationOptions: [(byte)'d', (byte)'e', (byte)'f', (byte)'i', (byte)'n', (byte)'e']);
+            RewritePdb(CompilationOptions.Damaged, extraDocuments: []);
             return this;
         }
 
+        private enum CompilationOptions { None, Keep, Damaged }
+
         /// <summary>
         /// Writes a new portable PDB carrying the documents of the current one (names, checksums,
-        /// languages) under the same PDB id, so the assembly still finds it, with
-        /// <paramref name="compilationOptions"/> as its only Compilation Options blob, or none.
+        /// languages) plus <paramref name="extraDocuments"/> under the same PDB id, so the assembly still
+        /// finds it, with the Compilation Options record left out, kept, or replaced by a blob that does
+        /// not read as null-terminated key/value pairs.
         /// </summary>
-        private void RewritePdb(byte[]? compilationOptions)
+        private void RewritePdb(CompilationOptions compilationOptions, IReadOnlyList<string> extraDocuments)
         {
             ImmutableArray<int> rowCounts;
             using (var peStream = File.OpenRead(AssemblyPath))
@@ -138,29 +152,55 @@ internal static class BuildOutputVariants
             var builder = new MetadataBuilder();
             BlobContentId id;
             MethodDefinitionHandle entryPoint;
+            byte[]? keptOptions = null;
             using (var pdbStream = File.OpenRead(PdbPath))
             using (var provider = MetadataReaderProvider.FromPortablePdbStream(pdbStream))
             {
                 var pdb = provider.GetMetadataReader();
                 id = new BlobContentId(pdb.DebugMetadataHeader!.Id);
                 entryPoint = pdb.DebugMetadataHeader.EntryPoint;
+                string? projectPrefix = null;
+                GuidHandle language = default;
                 foreach (var handle in pdb.Documents)
                 {
                     var document = pdb.GetDocument(handle);
+                    var name = pdb.GetString(document.Name);
+                    language = document.Language.IsNil ? default : builder.GetOrAddGuid(pdb.GetGuid(document.Language));
                     builder.AddDocument(
-                        builder.GetOrAddDocumentName(pdb.GetString(document.Name)),
+                        builder.GetOrAddDocumentName(name),
                         document.HashAlgorithm.IsNil ? default : builder.GetOrAddGuid(pdb.GetGuid(document.HashAlgorithm)),
                         document.Hash.IsNil ? default : builder.GetOrAddBlob(pdb.GetBlobBytes(document.Hash)),
-                        document.Language.IsNil ? default : builder.GetOrAddGuid(pdb.GetGuid(document.Language)));
+                        language);
+                    if (name.EndsWith("/Program.cs", StringComparison.Ordinal))
+                        projectPrefix = name[..^"Program.cs".Length];
+                }
+
+                foreach (var extra in extraDocuments)
+                {
+                    var prefix = projectPrefix ?? throw new InvalidOperationException("The PDB has no Program.cs document.");
+                    builder.AddDocument(builder.GetOrAddDocumentName(prefix + extra), default, default, language);
+                }
+
+                foreach (var handle in pdb.GetCustomDebugInformation(EntityHandle.ModuleDefinition))
+                {
+                    var information = pdb.GetCustomDebugInformation(handle);
+                    if (pdb.GetGuid(information.Kind) == CompilationOptionsKind)
+                        keptOptions = pdb.GetBlobBytes(information.Value);
                 }
             }
 
-            if (compilationOptions != null)
+            var blobValue = compilationOptions switch
+            {
+                CompilationOptions.Keep    => keptOptions,
+                CompilationOptions.Damaged => [(byte)'d', (byte)'e', (byte)'f', (byte)'i', (byte)'n', (byte)'e'],
+                _                          => null,
+            };
+            if (blobValue != null)
             {
                 builder.AddCustomDebugInformation(
                     EntityHandle.ModuleDefinition,
                     builder.GetOrAddGuid(CompilationOptionsKind),
-                    builder.GetOrAddBlob(compilationOptions));
+                    builder.GetOrAddBlob(blobValue));
             }
 
             var pdbBuilder = new PortablePdbBuilder(builder, rowCounts, entryPoint, _ => id);

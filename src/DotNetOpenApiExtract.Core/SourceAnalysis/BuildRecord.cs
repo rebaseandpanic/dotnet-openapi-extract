@@ -159,7 +159,10 @@ internal sealed class BuildRecord
             var relative = document.Name[prefix.Length..];
             if (IsUnderIntermediateDirectory(relative))
             {
-                var full = Path.Combine(sourceRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+                // The document name comes from the PDB: '..' segments or a rooted tail must not lead the
+                // read outside the source root. Such a document is neither compiled nor missing.
+                if (UnderRoot(sourceRoot, relative) is not { } full)
+                    continue;
                 if (File.Exists(full))
                     generated.Add((full, document));
                 else
@@ -202,6 +205,20 @@ internal sealed class BuildRecord
 
     private static IReadOnlyList<string> Ordered(IEnumerable<string> files) =>
         files.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+
+    /// <summary>
+    /// The full path of <paramref name="relative"/> (a document path relative to the matched prefix)
+    /// under <paramref name="sourceRoot"/>; <see langword="null"/> when it resolves outside the root.
+    /// </summary>
+    private static string? UnderRoot(string sourceRoot, string relative)
+    {
+        var root = Path.GetFullPath(sourceRoot);
+        if (!Path.EndsInDirectorySeparator(root))
+            root += Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return full.StartsWith(root, comparison) ? full : null;
+    }
 
     /// <summary>
     /// Whether a document path relative to the matched prefix lies under an <c>obj/</c> directory at any

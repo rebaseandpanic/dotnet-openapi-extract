@@ -185,6 +185,27 @@ public sealed class BuildRecordSelectionTests
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SourceEntryPointAmbiguous);
     }
 
+    /// <summary>
+    /// A generated document whose PDB name leads out of the source root with <c>..</c> is not read: the
+    /// file it names, a top-level program declaring <c>Stray</c>, stays out of the compilation.
+    /// </summary>
+    [Fact]
+    public void GeneratedDocumentNamingAFileOutsideTheRoot_IsNotRead()
+    {
+        using var output = BuildOutputVariants.CopyOf(TestPaths.StrayEntryApiDll).WithAddedPdbDocument("obj/../../Outside.cs");
+        using var parent = new TempDirectory();
+        var sourceRoot = Path.Combine(parent.Path, "src");
+        Directory.CreateDirectory(Path.Combine(sourceRoot, "Controllers"));
+        File.WriteAllText(Path.Combine(sourceRoot, "Program.cs"), RealProgram);
+        File.WriteAllText(Path.Combine(sourceRoot, "Controllers", "ItemsController.cs"), Controller);
+        File.WriteAllText(Path.Combine(parent.Path, "Outside.cs"), StrayProgram);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, sourceRoot);
+
+        SchemeNames(document).Should().Equal("Real");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SourceEntryPointAmbiguous);
+    }
+
     // ── M013: incomplete inputs do not empty the extraction ──────────────────
 
     [Fact]
