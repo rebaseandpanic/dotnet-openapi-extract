@@ -2095,6 +2095,10 @@ internal sealed class ConfigurationWalker
         return state.Members.Any(m => Computed(m.Value, m.Written)) || state.Entries.Any(e => Computed(e.Key, e.KeyWritten) || Computed(e.Value, e.Written));
     }
 
+    /// <summary>The text of a key of a dictionary when it is a constant string, or <see langword="null"/>.</summary>
+    private string? KeyText(TracedValue key) =>
+        ValueStore.Deref(key) is ExpressionValue { Expression: var expression } ? InvocationMatcher.GetStringValue(expression, _compilation) : null;
+
     /// <summary>The views of the arguments of <paramref name="invocation"/>, in order.</summary>
     private IReadOnlyList<ObjectView> Views(InvocationExpressionSyntax invocation) =>
         invocation.ArgumentList.Arguments.Select(a => View(a.Expression)).ToList();
@@ -2119,13 +2123,13 @@ internal sealed class ConfigurationWalker
                 case AssignmentExpressionSyntax { Left: ImplicitElementAccessSyntax { ArgumentList.Arguments: [var key] } } indexed:
                 {
                     var keyValue = Held(key.Expression, Eval(key.Expression));
-                    state = state.WithEntry(new ObjectEntry(keyValue, Held(indexed.Right, Eval(indexed.Right)), indexed, key.Expression, indexed.Right));
+                    state = state.WithEntry(new ObjectEntry(keyValue, Held(indexed.Right, Eval(indexed.Right)), indexed, key.Expression, indexed.Right, KeyText(keyValue)));
                     break;
                 }
                 case InitializerExpressionSyntax { Expressions: [var key, var value] } pair:
                 {
                     var keyValue = Held(key, Eval(key));
-                    state = state.WithEntry(new ObjectEntry(keyValue, Held(value, Eval(value)), pair, key, value));
+                    state = state.WithEntry(new ObjectEntry(keyValue, Held(value, Eval(value)), pair, key, value, KeyText(keyValue)));
                     break;
                 }
                 default:
@@ -2172,7 +2176,8 @@ internal sealed class ConfigurationWalker
     {
         if (ValueStore.Deref(ValueOfPath(dictionary)) is ReferenceValue { Object: var tracked })
         {
-            Write(tracked, tracked.State.WithEntry(new ObjectEntry(Held(key, ValueOfPath(key)), Held(written, value), place, key, written)));
+            var keyValue = Held(key, ValueOfPath(key));
+            Write(tracked, tracked.State.WithEntry(new ObjectEntry(keyValue, Held(written, value), place, key, written, KeyText(keyValue))));
             return;
         }
 

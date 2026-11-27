@@ -310,6 +310,32 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void ScopeWrittenAgain_TakesItsLastValue_AndAConditionalScopeLeavesItsNeighbourKnown()
+    {
+        // US-5, ПР-7: the last unconditional write of a key gives its value; a key written under a condition is
+        // unknown until written again, without touching another key.
+        var program = InSwaggerGen("""
+            var scopes = new Dictionary<string, string> { ["admin"] = "Administration" };
+            scopes["read"] = Environment.GetEnvironmentVariable("READ")!;
+            scopes["read"] = "Read access";
+            if (flag) scopes["write"] = "Conditional";
+            scopes["write"] = "Write access";
+            c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.OAuth2,
+                Flows = new OpenApiOAuthFlows { Implicit = new OpenApiOAuthFlow { AuthorizationUrl = new Uri("https://login.example.com/authorize"), Scopes = scopes } },
+            });
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        var scopes = TraceBuild.At(document, "/components/securitySchemes/OAuth/flows/implicit/scopes") as JsonObject;
+        scopes.Should().NotBeNull();
+        scopes!.Select(s => (s.Key, s.Value!.GetValue<string>())).Should().BeEquivalentTo(
+            [("admin", "Administration"), ("read", "Read access"), ("write", "Write access")]);
+    }
+
     // =========================================================================
     // M079 · US-5 «отказ», R-12
     // =========================================================================

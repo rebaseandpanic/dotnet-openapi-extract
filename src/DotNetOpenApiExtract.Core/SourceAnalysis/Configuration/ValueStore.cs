@@ -128,8 +128,12 @@ internal sealed class ObjectState
         return new ObjectState(index < 0 ? Members.Add(member) : Members.SetItem(index, member), Entries, Failure, EntriesFailure);
     }
 
-    /// <summary>This state with the entry <paramref name="key"/> set to <paramref name="value"/> by <paramref name="place"/>.</summary>
-    public ObjectState WithEntry(ObjectEntry entry) => new(Members, Entries.Add(entry), Failure, EntriesFailure);
+    /// <summary>This state with <paramref name="entry"/>: it replaces the entry of the same constant key, if any.</summary>
+    public ObjectState WithEntry(ObjectEntry entry)
+    {
+        var index = entry.KeyText == null ? -1 : Entries.FindIndex(e => string.Equals(e.KeyText, entry.KeyText, StringComparison.Ordinal));
+        return new ObjectState(Members, index < 0 ? Entries.Add(entry) : Entries.SetItem(index, entry), Failure, EntriesFailure);
+    }
 
     /// <summary>This state with its entries unknown from <paramref name="failure"/>.</summary>
     public ObjectState WithEntriesFailed(FailedValue failure) => new(Members, [], Failure, failure);
@@ -151,11 +155,23 @@ internal sealed class ObjectState
         // A member written before and not after an escape inside the condition: it may be what it was or unknown.
         if (after.Failure != null && Failure == null)
             members = [];
-        // Entries are only ever added, or dropped together with a failure: a change without a failure added one.
+        // An entry of a constant key the condition wrote is unknown at its write; one of a key that is not known may be
+        // any entry: the entries are unknown from it.
         var entriesFailure = after.EntriesFailure;
-        if (entriesFailure == null && !after.Entries.SequenceEqual(Entries))
-            entriesFailure = new FailedValue(after.Entries[^1].Place, ValueFailureKind.ConditionalWrite);
-        return new ObjectState(members, entriesFailure == null ? after.Entries : [], after.Failure ?? Failure, entriesFailure);
+        var entries = new List<ObjectEntry>();
+        foreach (var entry in entriesFailure == null ? after.Entries : [])
+        {
+            if (Entries.Contains(entry))
+                entries.Add(entry);
+            else if (entry.KeyText != null)
+                entries.Add(entry with { Value = new FailedValue(entry.Place, ValueFailureKind.ConditionalWrite) });
+            else
+            {
+                entriesFailure = new FailedValue(entry.Place, ValueFailureKind.ConditionalWrite);
+                break;
+            }
+        }
+        return new ObjectState(members, entriesFailure == null ? [.. entries] : [], after.Failure ?? Failure, entriesFailure);
     }
 }
 
@@ -172,7 +188,8 @@ internal sealed record ObjectMember(string Name, TracedValue Value, SyntaxNode P
 /// <param name="Place">The write: the indexed assignment, the <c>Add</c> call, the entry of the initializer.</param>
 /// <param name="KeyWritten">The key as written.</param>
 /// <param name="Written">The value as written.</param>
-internal sealed record ObjectEntry(TracedValue Key, TracedValue Value, SyntaxNode Place, ExpressionSyntax KeyWritten, ExpressionSyntax Written);
+/// <param name="KeyText">The key when it is a constant string: a later entry of the same key replaces this one.</param>
+internal sealed record ObjectEntry(TracedValue Key, TracedValue Value, SyntaxNode Place, ExpressionSyntax KeyWritten, ExpressionSyntax Written, string? KeyText = null);
 
 /// <summary>
 /// An object of the document metadata created straight in the walk — an <c>OpenApiInfo</c>, a security scheme,
