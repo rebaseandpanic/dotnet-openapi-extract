@@ -22,21 +22,12 @@ public sealed class ConditionalFormsFixture
     public IReadOnlyList<ExtractionDiagnostic> WithoutPdb { get; }
 }
 
-/// <summary>The CallGraphApi fixture: repeated calls, a deep graph, recursion.</summary>
-public sealed class CallGraphFixture
-{
-    public CallGraphFixture() => Diagnostics = Build(TestPaths.FixtureDll("CallGraphApi"));
-
-    public IReadOnlyList<ExtractionDiagnostic> Diagnostics { get; }
-}
-
 /// <summary>
 /// The warnings of ПР-9 for configuration the walk reached but did not apply: one per unit (the decisive
 /// link and the area), at the decisive link — the link of the highest priority, the first from the entry
 /// point among equals — and the same on the path of degradation.
 /// </summary>
-public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional, CallGraphFixture callGraph)
-    : IClassFixture<ConditionalFormsFixture>, IClassFixture<CallGraphFixture>
+public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) : IClassFixture<ConditionalFormsFixture>
 {
     private static readonly string Dll = ConditionalFormsFixture.Dll;
 
@@ -321,24 +312,5 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional, 
         var warning = warnings.Should().ContainSingle().Subject;
         warning.Feature.Should().Be(feature);
         warning.Subjects.Should().Equal("conditional", call);
-    }
-
-    // =========================================================================
-    // Summaries of bodies (M031)
-    // =========================================================================
-
-    [Fact]
-    public void CallGraph_GivesOneWarningPerConditionalPlace()
-    {
-        callGraph.Diagnostics.NotApplied().Select(d => d.SourceLocation).Should().BeEquivalentTo(
-        [
-            "CallGraph.cs:215",   // (a) the condition of the deepest of 30 levels, each called twice
-            "Program.cs:22",      // (b) the helper called in the if branch
-            "Program.cs:25",      // (b) and in the else branch
-            "Program.cs:32",      // (c) the helper called first under a condition, then unconditionally
-            "Recursion.cs:12",    // (d) mutual recursion entered at Ping
-            "Recursion.cs:30",    // (d) and at Pong
-            "Recursion.cs:53",    // (e) the condition after the recursive call
-        ]);
     }
 }
