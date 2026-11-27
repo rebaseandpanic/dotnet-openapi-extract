@@ -160,7 +160,26 @@ public static class SecuritySchemeExtractor
         if (!context.IsAvailable || context.EntryPointNode == null)
             return new SecuritySchemeExtractionResult();
 
-        return SecurityDrafts.Collect(context).Finalize(onDiagnostic);
+        return SecurityDrafts.Collect(context).Finalize([], onDiagnostic);
+    }
+
+    /// <summary>
+    /// <see cref="Extract(SourceAnalysisContext, Action{ExtractionDiagnostic})"/> with the address flags of the
+    /// CLI (US-6): each is applied to every candidate definition of its scheme before the schemes are decided;
+    /// one that the scheme written does not take gives <c>security.url-flag-unused</c>.
+    /// </summary>
+    internal static SecuritySchemeExtractionResult Extract(
+        SourceAnalysisContext context, IReadOnlyList<SecurityUrlFlag> flags, Action<ExtractionDiagnostic>? onDiagnostic)
+    {
+        if (!context.IsAvailable || context.EntryPointNode == null)
+        {
+            // No configuration is read: no flag names a scheme of the document.
+            foreach (var flag in flags)
+                WarnUnusedFlag(onDiagnostic, flag, UnusedFlagReason.NoScheme, inDocument: false);
+            return new SecuritySchemeExtractionResult();
+        }
+
+        return SecurityDrafts.Collect(context).Finalize(flags, onDiagnostic);
     }
 
     /// <summary>
@@ -195,6 +214,70 @@ public static class SecuritySchemeExtractor
         /// <summary>The drafts of the candidate definitions of <paramref name="name"/> that a flag may fill, in the order of the consumer.</summary>
         internal IEnumerable<SchemeDraft> DraftsOf(string name) =>
             _definitions.Where(d => string.Equals(d.Name, name, StringComparison.Ordinal) && d.Draft != null).Select(d => d.Draft!);
+
+        /// <summary>
+        /// Fills with <paramref name="flag"/> every candidate of its scheme that takes it — a scheme of its type with a
+        /// flow that has the field, for an address of OAuth 2 — replacing what the code holds; the candidates that
+        /// took it. A value that is not a URI reference fills none.
+        /// </summary>
+        private List<SchemeDraft> Fill(SecurityUrlFlag flag)
+        {
+            var taken = new List<SchemeDraft>();
+            if (!flag.IsUriReference(out var uri))
+                return taken;
+            foreach (var draft in DraftsOf(flag.Scheme))
+            {
+                if (MismatchOf(flag, draft) != null)
+                    continue;
+                foreach (var slot in draft.Slots.Where(s => s.Flag == flag.Flag))
+                {
+                    slot.State = UrlState.Computed;
+                    slot.Value = uri;
+                    slot.Text = null;
+                    slot.Place = null;
+                }
+                taken.Add(draft);
+            }
+            return taken;
+        }
+
+        /// <summary>Why <paramref name="draft"/> does not take <paramref name="flag"/>, or <see langword="null"/> when it does (or its type is not known).</summary>
+        private static UnusedFlagReason? MismatchOf(SecurityUrlFlag flag, SchemeDraft draft)
+        {
+            if (draft.Scheme?.Type is not { } type)
+                return null;
+            var wanted = flag.Flag == OpenIdConnectUrlFlag ? SecuritySchemeType.OpenIdConnect : SecuritySchemeType.OAuth2;
+            if (type != wanted)
+                return UnusedFlagReason.OtherType;
+            return draft.Slots.Any(s => s.Flag == flag.Flag) ? null : UnusedFlagReason.NoFlow;
+        }
+
+        /// <summary>
+        /// Why <paramref name="flag"/> is not applied, or <see langword="null"/> when the scheme written took it: no
+        /// candidate of the name; a value that is not a URI reference; the scheme written does not take it (another
+        /// type, no flow with the field); or the scheme is not written although a candidate took it, or for a reason
+        /// of its own.
+        /// </summary>
+        private UnusedFlagReason? ReasonOf(
+            SecurityUrlFlag flag, IReadOnlyList<SchemeDraft> taken, Dictionary<string, OpenApiSecurityScheme?> decided, Dictionary<string, SchemeDraft?> winners)
+        {
+            var name = flag.Scheme;
+            if (!Names.Contains(name, StringComparer.Ordinal))
+                return UnusedFlagReason.NoScheme;
+            if (!flag.IsUriReference(out _))
+                return UnusedFlagReason.NotUri;
+            if (decided.GetValueOrDefault(name) != null && winners.TryGetValue(name, out var winner))
+            {
+                if (winner != null && taken.Contains(winner))
+                    return null;
+                // A registration of AddJwtBearer is an http scheme.
+                return winner == null ? UnusedFlagReason.OtherType : MismatchOf(flag, winner) ?? UnusedFlagReason.SchemeOmitted;
+            }
+            if (taken.Count > 0)
+                return UnusedFlagReason.SchemeOmitted;
+            return DraftsOf(name).Select(d => MismatchOf(flag, d)).FirstOrDefault(r => r != null)
+                   ?? (_jwt.Any(j => j.Name == name) && !DraftsOf(name).Any() ? UnusedFlagReason.OtherType : UnusedFlagReason.SchemeOmitted);
+        }
 
         /// <summary>Reads every candidate of <paramref name="context"/> into its draft; nothing is decided and nothing is reported.</summary>
         public static SecurityDrafts Collect(SourceAnalysisContext context)
@@ -252,9 +335,15 @@ public static class SecuritySchemeExtractor
         /// repetition after it gives <c>security.duplicate-scheme</c>; an error no document can hold is raised when
         /// its candidate is reached, a winner written before or not.
         /// </summary>
-        public SecuritySchemeExtractionResult Finalize(Action<ExtractionDiagnostic>? onDiagnostic)
+        public SecuritySchemeExtractionResult Finalize(IReadOnlyList<SecurityUrlFlag> flags, Action<ExtractionDiagnostic>? onDiagnostic)
         {
             var context = _context;
+            // Every flag fills each candidate of its scheme that takes it, before any is decided (US-6).
+            var accepting = new Dictionary<SecurityUrlFlag, List<SchemeDraft>>(ReferenceEqualityComparer.Instance);
+            foreach (var flag in flags)
+                accepting[flag] = Fill(flag);
+            // The candidate each name was written from: a definition's draft; none for a registration of AddJwtBearer.
+            var winners = new Dictionary<string, SchemeDraft?>(StringComparer.Ordinal);
             var reached = _reached;
             var requirements = _requirements;
 
@@ -287,7 +376,7 @@ public static class SecuritySchemeExtractor
                 continue;
             }
 
-            if (!decided.TryAdd(schemeName, new OpenApiSecurityScheme
+            if (decided.TryAdd(schemeName, new OpenApiSecurityScheme
             {
                 Type = SecuritySchemeType.Http,
                 Scheme = "bearer",
@@ -295,14 +384,14 @@ public static class SecuritySchemeExtractor
                 Description = "JWT Bearer authentication",
             }))
             {
-                // Every run repeats a name decided before.
-                if (decided[schemeName] != null)
-                    WarnDuplicateScheme(onDiagnostic, schemeName, traced.Count, traced, context.Trace);
-            }
-            else
-            {
+                winners[schemeName] = null;
                 // The same registration runs again: each of its later runs repeats the name.
                 WarnDuplicateScheme(onDiagnostic, schemeName, traced.Count - 1, traced, context.Trace);
+            }
+            else if (decided[schemeName] != null)
+            {
+                // Every run repeats a name decided before.
+                WarnDuplicateScheme(onDiagnostic, schemeName, traced.Count, traced, context.Trace);
             }
         }
 
@@ -375,7 +464,13 @@ public static class SecuritySchemeExtractor
 
             // An error no OpenAPI document can hold stops the extraction, even after a scheme of the name is written.
             if (outcome.Fatal != null)
+            {
+                // The warnings of the flags already known not to apply come before the error (US-6).
+                foreach (var flag in flags.Where(f => accepting[f].Count == 0))
+                    WarnUnusedFlag(onDiagnostic, flag, ReasonOf(flag, accepting[flag], decided, winners) ?? UnusedFlagReason.SchemeOmitted,
+                        decided.GetValueOrDefault(flag.Scheme) != null);
                 throw outcome.Fatal;
+            }
 
             if (outcome.Scheme is { } scheme)
             {
@@ -384,6 +479,7 @@ public static class SecuritySchemeExtractor
                     WarnDuplicateScheme(onDiagnostic, name!, traced.Count, traced, context.Trace);
                     continue;
                 }
+                winners[name!] = draft;
 
                 // The same definition runs again (a helper called twice with the same arguments): each of its
                 // later runs defines the name once more.
@@ -405,6 +501,13 @@ public static class SecuritySchemeExtractor
                     });
                 }
             }
+        }
+
+        // A flag is applied only when the scheme written is a candidate that took it (US-6).
+        foreach (var flag in flags)
+        {
+            if (ReasonOf(flag, accepting[flag], decided, winners) is { } reason)
+                WarnUnusedFlag(onDiagnostic, flag, reason, decided.GetValueOrDefault(flag.Scheme) != null);
         }
 
         // ── 3. AddSecurityRequirement registrations ───────────────────────────
@@ -689,6 +792,59 @@ public static class SecuritySchemeExtractor
             issues.Slots.Add(new UrlSlot(OpenIdConnectUrlFlag, null, "OpenIdConnectUrl"));
 
         return new SchemeDraft(scheme, issues.Unresolved, issues.NotComputedAt, issues.Slots, issues.Invalids, issues.SkippedFields);
+    }
+
+    /// <summary>Why an address flag is not applied (the last subject of <c>security.url-flag-unused</c>).</summary>
+    internal enum UnusedFlagReason
+    {
+        /// <summary>No definition of the document has the name.</summary>
+        NoScheme,
+
+        /// <summary>The scheme is of another type: an address of OAuth 2 on a scheme that is not oauth2, <c>--openid-connect-url</c> on one that is not openIdConnect.</summary>
+        OtherType,
+
+        /// <summary>The OAuth 2 scheme has no flow that has the field.</summary>
+        NoFlow,
+
+        /// <summary>The value is not a URI reference.</summary>
+        NotUri,
+
+        /// <summary>The scheme is not in the document for another reason: a value it needs is not computed, its name is not known.</summary>
+        SchemeOmitted,
+    }
+
+    /// <summary>The token of <paramref name="reason"/> in the subjects of the warning.</summary>
+    private static string TokenOf(UnusedFlagReason reason) => reason switch
+    {
+        UnusedFlagReason.NoScheme      => "no-scheme",
+        UnusedFlagReason.OtherType     => "other-type",
+        UnusedFlagReason.NoFlow        => "no-flow",
+        UnusedFlagReason.NotUri        => "not-uri",
+        _                              => "scheme-omitted",
+    };
+
+    /// <summary>
+    /// <c>security.url-flag-unused</c> for <paramref name="flag"/>: the flag, the scheme and the reason, never the
+    /// address; located at the scheme when the document has it.
+    /// </summary>
+    private static void WarnUnusedFlag(Action<ExtractionDiagnostic>? onDiagnostic, SecurityUrlFlag flag, UnusedFlagReason reason, bool inDocument)
+    {
+        var why = reason switch
+        {
+            UnusedFlagReason.NoScheme  => "the document defines no security scheme of that name",
+            UnusedFlagReason.OtherType => flag.Flag == OpenIdConnectUrlFlag ? "the scheme is not an OpenID Connect scheme" : "the scheme is not an OAuth 2 scheme",
+            UnusedFlagReason.NoFlow    => "the scheme has no OAuth 2 flow with that address",
+            UnusedFlagReason.NotUri    => "the value is not a URI reference",
+            _                          => "the scheme is omitted for another reason",
+        };
+        DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
+        {
+            Code     = ExtractionDiagnosticCodes.SecurityUrlFlagUnused,
+            Message  = $"{flag.Flag} for security scheme '{flag.Scheme}' is not applied: {why}.",
+            Feature  = "security",
+            Location = inDocument ? Validation.JsonPointerHelper.ForSecurityScheme(flag.Scheme) : null,
+            Subjects = [flag.Flag, flag.Scheme, TokenOf(reason)],
+        });
     }
 
     /// <summary>The flag of the CLI that sets the address of an OpenID Connect scheme.</summary>
@@ -1517,4 +1673,34 @@ public static class SecuritySchemeExtractor
             Location = Validation.JsonPointerHelper.ForSecurityScheme(schemeName),
             Subjects = [schemeName],
         });
+}
+
+/// <summary>
+/// An address flag of the CLI for one security scheme (US-6): <c>--oauth-authorization-url</c>,
+/// <c>--oauth-token-url</c>, <c>--oauth-refresh-url</c> or <c>--openid-connect-url</c>, the name of the
+/// definition and the address.
+/// </summary>
+/// <param name="Flag">The flag.</param>
+/// <param name="Scheme">The name of the security definition, compared exactly.</param>
+/// <param name="Url">The address.</param>
+internal sealed record SecurityUrlFlag(string Flag, string Scheme, string Url)
+{
+    /// <summary>The address flags of <paramref name="options"/>, by kind in the order of the flags, each map in its order.</summary>
+    public static IReadOnlyList<SecurityUrlFlag> Of(OpenApiDocumentOptions options) =>
+    [
+        .. From("--oauth-authorization-url", options.OAuthAuthorizationUrls),
+        .. From("--oauth-token-url", options.OAuthTokenUrls),
+        .. From("--oauth-refresh-url", options.OAuthRefreshUrls),
+        .. From(SecuritySchemeExtractor.OpenIdConnectUrlFlag, options.OpenIdConnectUrls),
+    ];
+
+    private static IEnumerable<SecurityUrlFlag> From(string flag, IReadOnlyDictionary<string, string>? addresses) =>
+        (addresses ?? new Dictionary<string, string>()).Select(a => new SecurityUrlFlag(flag, a.Key, a.Value));
+
+    /// <summary>Whether the address is a URI reference by the rule of an address in the code; <paramref name="uri"/> is it.</summary>
+    public bool IsUriReference(out Uri? uri)
+    {
+        uri = null;
+        return Versioning.DocumentMetadata.IsUriReference(Url) && Uri.TryCreate(Url, UriKind.RelativeOrAbsolute, out uri);
+    }
 }

@@ -267,6 +267,39 @@ public sealed class OpenApiDocumentOptions
     public IReadOnlyDictionary<string, string>? SecuritySchemeMap { get; init; }
 
     /// <summary>
+    /// The <c>authorizationUrl</c> of OAuth 2 schemes, by the name of the security definition
+    /// (<c>--oauth-authorization-url &lt;scheme&gt;=&lt;url&gt;</c>). The address replaces the one of the code — computed,
+    /// not computed, absent or invalid — in every flow of the scheme that has the field by OpenAPI (implicit,
+    /// authorizationCode), in every definition of that name; it is applied only when the scheme it fills is
+    /// the one the document writes. Otherwise, or when the name is not a definition of the document, the
+    /// scheme is not OAuth 2, has no such flow, or the value is not a URI reference, the address is not set and
+    /// <c>security.url-flag-unused</c> says why (the warning never holds the address). The name is compared
+    /// exactly, case included. <see langword="null"/> or empty: the addresses are the code's.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? OAuthAuthorizationUrls { get; init; }
+
+    /// <summary>
+    /// The <c>tokenUrl</c> of OAuth 2 schemes, by the name of the security definition
+    /// (<c>--oauth-token-url &lt;scheme&gt;=&lt;url&gt;</c>): set in every flow that has it (password, clientCredentials,
+    /// authorizationCode, deviceAuthorization), as <see cref="OAuthAuthorizationUrls"/> sets its address.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? OAuthTokenUrls { get; init; }
+
+    /// <summary>
+    /// The <c>refreshUrl</c> of OAuth 2 schemes, by the name of the security definition
+    /// (<c>--oauth-refresh-url &lt;scheme&gt;=&lt;url&gt;</c>): set in every flow of the scheme, as
+    /// <see cref="OAuthAuthorizationUrls"/> sets its address.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? OAuthRefreshUrls { get; init; }
+
+    /// <summary>
+    /// The <c>openIdConnectUrl</c> of OpenID Connect schemes, by the name of the security definition
+    /// (<c>--openid-connect-url &lt;scheme&gt;=&lt;url&gt;</c>), as <see cref="OAuthAuthorizationUrls"/> sets its address;
+    /// a scheme of another type does not take it.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? OpenIdConnectUrls { get; init; }
+
+    /// <summary>
     /// Optional names of the <see cref="Servers"/>, by position: none, or exactly one non-empty, unique
     /// name per server (<c>servers[].name</c>, OpenAPI 3.2; <c>x-oai-name</c> with a warning before).
     /// The server a <see cref="PathBaseEmission.ServersEntry"/> path base adds gets no name.
@@ -557,7 +590,7 @@ public sealed class OpenApiDocumentBuilder
             diagnostics.Report(unit);
 
         // ── Security extraction (Roslyn, best-effort, before operation loop) ──
-        var securityResult = SecuritySchemeExtractor.Extract(sourceContext, diagnostics.Report);
+        var securityResult = SecuritySchemeExtractor.Extract(sourceContext, SecurityUrlFlag.Of(options), diagnostics.Report);
         // The default scheme names a definition, or an authentication scheme the map names one for.
         var defaultDefinition = options.DefaultSecurityScheme is { } defaultScheme
                                 && options.SecuritySchemeMap?.TryGetValue(defaultScheme, out var mappedDefault) == true
@@ -2177,6 +2210,9 @@ public sealed class OpenApiDocumentBuilder
         foreach (var name in securityResult.OmittedSchemes)
         {
             var where = securityResult.DefinitionLocations.GetValueOrDefault(name);
+            // The flags that would set the addresses the declaration does not compute (US-6), after the name.
+            var flags = securityResult.OmittedSchemeFlags.GetValueOrDefault(name) ?? [];
+            var hint = flags.Count == 0 ? "" : $" Set the address with {string.Join(" / ", flags)}.";
             ledger.Add(new PendingLoss
             {
                 Class    = LossClass.Source,
@@ -2185,10 +2221,10 @@ public sealed class OpenApiDocumentBuilder
                 Location = $"#/components/securitySchemes/{Validation.JsonPointerHelper.EncodeSegment(name)}",
                 SourceLocation = where,
                 Message  = $"security scheme '{name}'{(where is null ? "" : $" ({where})")} needs a value that cannot be resolved statically " +
-                           "(a variable, a call, configuration): the scheme is omitted, and every requirement that names it loses that scheme.",
+                           "(a variable, a call, configuration): the scheme is omitted, and every requirement that names it loses that scheme." + hint,
                 Feature  = "securityScheme",
                 Action   = DiagnosticAction.Omitted,
-                Subjects = [name],
+                Subjects = [name, .. flags],
             });
         }
 
