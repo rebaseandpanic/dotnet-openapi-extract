@@ -27,6 +27,7 @@
     <Project Path="tests/TestAssemblies/InfoMethodGroupApi/InfoMethodGroupApi.csproj" />
     <Project Path="tests/TestAssemblies/InfoServicesAliasApi/InfoServicesAliasApi.csproj" />
     <Project Path="tests/TestAssemblies/InfoTransformerApi/InfoTransformerApi.csproj" />
+    <Project Path="tests/TestAssemblies/JwtConstantEntryApi/JwtConstantEntryApi.csproj" />
     <Project Path="tests/TestAssemblies/LegacyNoNrtApi/LegacyNoNrtApi.csproj" />
     <Project Path="tests/TestAssemblies/LinkedFileApi/LinkedFileApi.csproj" />
     <Project Path="tests/TestAssemblies/MinimalProductApi/MinimalProductApi.csproj" />

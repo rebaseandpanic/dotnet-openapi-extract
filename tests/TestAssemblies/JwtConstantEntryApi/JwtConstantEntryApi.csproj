@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- Fixture for a framework constant in the entry point: Program.cs registers SwaggerGen with
+       AddSecurityDefinition(JwtBearerDefaults.AuthenticationScheme, …). The JWT bearer package puts
+       its DLL next to the assembly, so the constant binds through the application's references. -->
+  <Import Project="../Shared/ConfigurationFixture.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+  </ItemGroup>
+
+</Project>
