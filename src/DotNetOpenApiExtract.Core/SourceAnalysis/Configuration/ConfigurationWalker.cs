@@ -2318,7 +2318,9 @@ internal sealed class ConfigurationWalker
     {
         // An object goes there as an argument, or in what a delegate it is handed captures.
         var handed = invocation.ArgumentList.Arguments
-            .SelectMany(a => DelegateOf(a.Expression) is { } lambda ? CapturedBy(lambda) : Enumerable.Repeat(ValueOfPath(a.Expression), 1))
+            .SelectMany(a => DelegateOf(a.Expression) is { } lambda ? CapturedBy(lambda)
+                : LocalFunctionOf(a.Expression) is { } function ? CapturedThrough(function)
+                : Enumerable.Repeat(ValueOfPath(a.Expression), 1))
             .Where(v => ValueStore.Deref(v) is ReferenceValue).ToList();
         if (handed.Count == 0)
             return;
@@ -2336,18 +2338,45 @@ internal sealed class ConfigurationWalker
         _ => null,
     };
 
-    /// <summary>The values of the variables <paramref name="lambda"/> reads from the code around it.</summary>
+    /// <summary>
+    /// The values of the variables <paramref name="lambda"/> reads from the code around it, directly or through a
+    /// local function it calls.
+    /// </summary>
     private IEnumerable<TracedValue> CapturedBy(AnonymousFunctionExpressionSyntax lambda)
     {
         var model = Model(lambda.SyntaxTree);
-        foreach (var identifier in lambda.Body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+        foreach (var name in lambda.Body.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
         {
-            if (model?.GetSymbolInfo(identifier).Symbol is not { } symbol || symbol is not (ILocalSymbol or IParameterSymbol)
+            if (model?.GetSymbolInfo(name).Symbol is not { } symbol)
+                continue;
+            if (LocalFunctionBody(symbol) is { } body)
+            {
+                foreach (var captured in CapturedThrough(body))
+                    yield return captured;
+                continue;
+            }
+            if (name is not IdentifierNameSyntax identifier || symbol is not (ILocalSymbol or IParameterSymbol)
                 || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
                 continue;
             yield return Lookup(identifier);
         }
     }
+
+    /// <summary>The body of the local function <paramref name="symbol"/> names, or <see langword="null"/>.</summary>
+    private static SyntaxNode? LocalFunctionBody(ISymbol symbol) =>
+        symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } function
+        && function.OriginalDefinition.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is LocalFunctionStatementSyntax declaration
+            ? (SyntaxNode?)declaration.Body ?? declaration.ExpressionBody
+            : null;
+
+    /// <summary>The body of the local function an argument passes as a method group, or <see langword="null"/>.</summary>
+    private SyntaxNode? LocalFunctionOf(ExpressionSyntax argument) =>
+        ObjectView.Strip(argument) is SimpleNameSyntax name && Model(name.SyntaxTree)?.GetSymbolInfo(name) is { } info
+            ? (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is { } symbol ? LocalFunctionBody(symbol) : null
+            : null;
+
+    /// <summary>The values of the variables a local function reads from around it, through every local function it calls.</summary>
+    private IEnumerable<TracedValue> CapturedThrough(SyntaxNode body) => CapturesOf(body).Symbols.Select(CapturedLocal);
 
     /// <summary>The state of every object the walk follows, before code that may not run.</summary>
     private List<(TrackedObject Object, ObjectState State)> Snapshot() => _objects.Select(o => (o, o.State)).ToList();

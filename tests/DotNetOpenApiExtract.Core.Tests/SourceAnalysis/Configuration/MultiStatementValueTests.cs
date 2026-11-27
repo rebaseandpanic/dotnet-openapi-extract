@@ -479,6 +479,28 @@ public class MultiStatementValueTests
         },
         {
             $"""
+            var info = new OpenApiInfo {"{"} Title = "Before", Version = "1" {"}"};
+            void Mutate(int _) => info.Title = "T";
+            Array.ForEach(new[] {"{"} 0 {"}"}, Mutate); // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Before", "T"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
+            var info = new OpenApiInfo {"{"} Title = "Before", Version = "1" {"}"};
+            void Mutate(int _) => info.Title = "T";
+            Array.ForEach(new[] {"{"} 0 {"}"}, _ => Mutate(0)); // MARK
+            c.SwaggerDoc("v1", info);
+            {KeyScheme}
+            """, "",
+            ExtractionDiagnosticCodes.DocumentMetadataNotStatic, "--title",
+            "/info/title", ["Before", "T"], "/components/securitySchemes/K/name", "X-K"
+        },
+        {
+            $"""
             var scheme = new OpenApiSecurityScheme {"{"} Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-S" {"}"};
             Mutate(ref scheme); // MARK
             c.AddSecurityDefinition("S", scheme);
