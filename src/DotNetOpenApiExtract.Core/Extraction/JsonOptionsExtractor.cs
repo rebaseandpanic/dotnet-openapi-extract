@@ -232,9 +232,10 @@ public static class JsonOptionsExtractor
                 continue;
             }
 
-            var seen = new HashSet<ActionRuns>(ReferenceEqualityComparer.Instance);
+            // Every run reports to the one subscriber (the build's bag gives equal warnings once): a run never
+            // falls back to Console.Error, and a warning only a later run gives is not lost.
             foreach (var change in changes)
-                reader.Apply("Converters", change, context, seen.Add(change) ? onDiagnostic : null);
+                reader.Apply("Converters", change, context, onDiagnostic);
         }
 
         var mvcOptions = mvc.Result();

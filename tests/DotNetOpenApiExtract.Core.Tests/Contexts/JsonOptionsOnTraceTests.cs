@@ -535,4 +535,29 @@ public class JsonOptionsOnTraceTests
 
         mvc.GlobalConverterTypeNames.Select(n => n.Split('.').Last()).Should().Equal(converters);
     }
+
+    [Fact]
+    public void HelperAddingAConverterOfAnUnknownPolicyTwice_ReportsEachRunToTheSubscriber()
+    {
+        // US-4 «предупреждение — подписчику» (Р7): each run of the helper reports its warning to the subscriber
+        // it was given, as two calls in a row do; none goes past it.
+        const string source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers().AddJsonOptions(o => { var json = o.JsonSerializerOptions; Json.Add(json); Json.Add(json); });
+
+            static class Json
+            {
+                public static void Add(JsonSerializerOptions options) => options.Converters.Add(new JsonStringEnumConverter(Policies.Pick()));
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+        var diagnostics = new List<ExtractionDiagnostic>();
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, diagnostics.Add).Mvc;
+
+        mvc.GlobalConverterTypeNames.Should().HaveCount(2);
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsUnknownConverterNamingPolicy).Should().HaveCount(2);
+    }
 }
