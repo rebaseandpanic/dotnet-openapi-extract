@@ -82,7 +82,7 @@ public static class ApiExplorerOptionsExtractor
         string? format = null;
         var unreadable = false;
 
-        foreach (var traced in context.Trace.InApplicationOrder(OptionsKind.ApiExplorer))
+        foreach (var traced in context.Trace.InApplicationOrder(byLastRun: true, OptionsKind.ApiExplorer))
         {
             if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: SubstituteName or FormatName, Node: AssignmentExpressionSyntax assignment } action)
                 continue;

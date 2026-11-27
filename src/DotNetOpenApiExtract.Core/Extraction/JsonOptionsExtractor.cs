@@ -177,7 +177,12 @@ public static class JsonOptionsExtractor
 
         var mvc = new ContextReader();
         var http = new ContextReader();
-        foreach (var traced in context.Trace.InApplicationOrder(OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.JsonUnknownContext))
+        // A scalar setting takes the value of the last run of its writes; the converters change at every run of
+        // their changes, in the order of their first runs.
+        var runs = context.Trace.InApplicationOrder(byLastRun: false, OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.JsonUnknownContext);
+        var converters = runs.Where(r => r.Action.Field is { } f && SettingOf(f) == "Converters");
+        var scalars = ConfigurationTrace.InApplicationOrder(runs.Where(r => !(r.Action.Field is { } f && SettingOf(f) == "Converters")), byLastRun: true);
+        foreach (var traced in scalars.Concat(converters))
         {
             if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: { } field } action
                 || traced.Verdict.Kind == VerdictKind.Foreign
@@ -239,16 +244,18 @@ public static class JsonOptionsExtractor
             HasAppliedSetting        = _applied,
         };
 
-        public void Apply(string setting, TracedAction traced, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+        public void Apply(string setting, ActionRuns traced, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
         {
             var applied = traced.Verdict.Kind == VerdictKind.Applied;
             if (setting == "Converters")
             {
-                // An unapplied change of the converters is not made.
+                // An unapplied change of the converters is not made; an applied one is made at each of its runs.
                 if (applied && traced.Action.Node is InvocationExpressionSyntax invocation)
                 {
                     _applied = true;
-                    ChangeConverters(invocation, traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList(), context, onDiagnostic);
+                    var view = traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList();
+                    for (var run = 0L; run < traced.Count; run++)
+                        ChangeConverters(invocation, view, context, run == 0 ? onDiagnostic : null);
                 }
                 return;
             }

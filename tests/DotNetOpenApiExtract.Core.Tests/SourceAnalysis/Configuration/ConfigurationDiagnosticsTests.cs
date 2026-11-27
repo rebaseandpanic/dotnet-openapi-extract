@@ -550,4 +550,27 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional, 
         warning.SourceLocation.Should().Be(ProgramLine(program, "// early read"));
         warning.Subjects.Should().Equal("early-read", "AddSecurityDefinition");
     }
+
+    [Fact]
+    public void GraphWhoseSecondCallGoesThroughAHelper_GivesOneWarningAtTheDeepestCondition()
+    {
+        // ИНВ-5 (Ф1): thirty levels, each calling the next directly and once more through a helper of its own;
+        // the condition is in the last level only. The walk and the consumers finish, one warning.
+        var levels = Enumerable.Range(1, 29).Select(i =>
+            $"void Level{i:00}() {{ Level{i + 1:00}(); Via{i:00}(); }}\nvoid Via{i:00}() => Level{i + 1:00}();");
+        var program = ProgramHeader + "Level01();\nbuilder.Build().Run();\n\n" + string.Join("\n", levels) + "\n" + """
+            void Level30()
+            {
+                if (flag)
+                { // deepest condition
+                    builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("V_Deep", Scheme("X-V-Deep")));
+                }
+            }
+            """ + SchemeFactory;
+
+        var diagnostics = BuildWithProgram(Dll, program);
+
+        diagnostics.NotApplied().Should().ContainSingle()
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// deepest condition"));
+    }
 }

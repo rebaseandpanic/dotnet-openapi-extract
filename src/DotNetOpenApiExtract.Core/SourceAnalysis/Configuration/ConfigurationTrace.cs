@@ -245,7 +245,6 @@ internal sealed class TracedBody
         Entries = entries;
         OptionsKinds = entries.SelectMany(KindsOf).ToHashSet();
         HasEvents = entries.Any(e => e is EventEntry || e is CallEntry { Body.HasEvents: true });
-        HasRemovals = entries.Any(e => e is EventEntry { Event.Kind: LinkKind.Removal } || e is CallEntry { Body.HasRemovals: true });
     }
 
     /// <summary>The body node: a method body, an expression body, a compilation unit of top-level statements.</summary>
@@ -260,8 +259,6 @@ internal sealed class TracedBody
     /// <summary>Whether a removal or an early read happens in it, transitively.</summary>
     public bool HasEvents { get; }
 
-    /// <summary>Whether a removal happens in it, transitively.</summary>
-    public bool HasRemovals { get; }
 
     private static IEnumerable<OptionsKind> KindsOf(TraceEntry entry) => entry switch
     {
@@ -320,10 +317,12 @@ internal sealed class ConfigurationTrace
     private readonly Dictionary<ConfigurationEvent, HashSet<OptionsKind>> _readKinds;
 
     private readonly IReadOnlySet<SyntaxNode> _reached;
+    private readonly Lazy<IReadOnlyList<ActionRuns>> _consumed;
 
     internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs, IReadOnlySet<SyntaxNode>? reached = null)
     {
         _reached = reached ?? new HashSet<SyntaxNode>();
+        _consumed = new Lazy<IReadOnlyList<ActionRuns>>(() => new ActionRunsBuilder(this).Build(), LazyThreadSafetyMode.ExecutionAndPublication);
         Root = root;
         AttributedInputs = attributedInputs;
         Events = CollectEvents(root).ToList();
@@ -373,32 +372,30 @@ internal sealed class ConfigurationTrace
         Expand(Root, [], [Root.Node], ImmutableList<ConfigurationLink>.Empty, static _ => null);
 
     /// <summary>
-    /// The actions as the consumers fold them, in execution order: <see cref="Actions"/>, except that a call
-    /// repeated right after an equal one is read once. Equal calls lead to one traced body (the same key
-    /// of its summary), write their arguments the same way, have links with one verdict and hold no
-    /// removal: the second runs the same actions with the same values and verdicts (an early read affects
-    /// every action of its options type wherever it stands, so it decides both calls alike),
-    /// and every fold of a consumer — the last value wins, the first value wins, an unapplied action makes
-    /// a value unknown — ends the same after it. A call graph that calls each helper twice stays linear.
+    /// The actions as the consumers fold them: each action once, with how many times the code runs it with
+    /// that value and that verdict and the positions of its first and last runs in execution order, ordered
+    /// by the first run. Built on the graph of the summaries of bodies, without expanding every path: a call
+    /// graph that calls each helper twice, directly or through another helper, stays linear (ИНВ-5), and a
+    /// repeated call keeps its effect (Р-2).
     /// </summary>
-    /// <remarks>
-    /// What the repeat would add is only a copy of what the first call added: a requirement, a converter,
-    /// a definition of the same name. A consumer that warns of a definition repeated with equal values does
-    /// so for the first repeat of different values, which this stream keeps.
-    /// </remarks>
-    public IEnumerable<TracedAction> ConsumedActions =>
-        Expand(Root, [], [Root.Node], ImmutableList<ConfigurationLink>.Empty, static _ => null, collapseRepeats: true);
+    public IReadOnlyList<ActionRuns> ConsumedActions => _consumed.Value;
 
     /// <summary>
     /// The consumed actions that configure options of a kind <paramref name="kinds"/> holds, in the order
-    /// the options apply them: every <c>Configure</c> in execution order, then every <c>PostConfigure</c>
-    /// in execution order (Microsoft.Extensions.Options).
+    /// the options apply them (Microsoft.Extensions.Options): see <see cref="InApplicationOrder(IEnumerable{ActionRuns}, bool)"/>.
     /// </summary>
-    public IEnumerable<TracedAction> InApplicationOrder(params OptionsKind[] kinds)
+    public IReadOnlyList<ActionRuns> InApplicationOrder(bool byLastRun, params OptionsKind[] kinds) =>
+        InApplicationOrder(ConsumedActions.Where(a => a.Action.Options is { } options && kinds.Contains(options.Kind)), byLastRun);
+
+    /// <summary>
+    /// <paramref name="actions"/> in the order the options apply them: every <c>Configure</c>, then every
+    /// <c>PostConfigure</c>; within a phase by the first run, or by the last run (<paramref name="byLastRun"/>)
+    /// for a value the last run wins.
+    /// </summary>
+    public static IReadOnlyList<ActionRuns> InApplicationOrder(IEnumerable<ActionRuns> actions, bool byLastRun)
     {
-        var actions = ConsumedActions.Where(a => a.Action.Options is { } options && kinds.Contains(options.Kind)).ToList();
-        return actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
-            .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure));
+        var list = actions.OrderBy(a => byLastRun ? a.Last : a.First).ToList();
+        return [.. list.Where(a => a.Action.Phase == OptionsPhase.Configure), .. list.Where(a => a.Action.Phase == OptionsPhase.PostConfigure)];
     }
 
     /// <summary>
@@ -410,17 +407,12 @@ internal sealed class ConfigurationTrace
         ImmutableList<SyntaxNode> callPath,
         ImmutableList<SyntaxNode> bodies,
         ImmutableList<ConfigurationLink> prefix,
-        Func<OptionsKind, ConfigurationLink?> removalAfterBody,
-        bool collapseRepeats = false)
+        Func<OptionsKind, ConfigurationLink?> removalAfterBody)
     {
         for (var i = 0; i < body.Entries.Count; i++)
         {
             var index = i;
             ConfigurationLink? RemovalAfterEntry(OptionsKind kind) => RemovalAfter(body, index, kind) ?? removalAfterBody(kind);
-
-            if (collapseRepeats && i > 0 && body.Entries[i] is CallEntry repeat && body.Entries[i - 1] is CallEntry previous
-                && IsRepeat(previous, repeat))
-                continue;
 
             switch (body.Entries[i])
             {
@@ -432,27 +424,13 @@ internal sealed class ConfigurationTrace
                     break;
 
                 case CallEntry call:
-                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), bodies.Add(call.Body.Node), prefix.AddRange(call.Links), RemovalAfterEntry, collapseRepeats))
+                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), bodies.Add(call.Body.Node), prefix.AddRange(call.Links), RemovalAfterEntry))
                         yield return inner;
                     break;
             }
         }
     }
 
-    /// <summary>
-    /// Whether <paramref name="repeat"/>, right after <paramref name="previous"/>, runs the same actions
-    /// with the same values and verdicts: one traced body without removals, arguments written alike, links
-    /// with one verdict.
-    /// </summary>
-    private static bool IsRepeat(CallEntry previous, CallEntry repeat) =>
-        ReferenceEquals(previous.Body, repeat.Body)
-        && !repeat.Body.HasRemovals
-        && previous.Call is InvocationExpressionSyntax first && repeat.Call is InvocationExpressionSyntax second
-        && Microsoft.CodeAnalysis.CSharp.SyntaxFactory.AreEquivalent(first.ArgumentList, second.ArgumentList)
-        && VerdictClass(previous.Links) == VerdictClass(repeat.Links);
-
-    private static (LinkReason? Reason, bool Foreign) VerdictClass(IReadOnlyList<ConfigurationLink> links) =>
-        (LinkProof.Decisive(links)?.Failure, links.Any(l => l is { Failure: not null, Foreign: true }));
 
     /// <summary>
     /// The occurrence of the registration of <paramref name="action"/>: the nearest body on its path that

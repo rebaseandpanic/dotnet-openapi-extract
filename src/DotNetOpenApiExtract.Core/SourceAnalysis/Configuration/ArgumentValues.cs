@@ -35,14 +35,14 @@ internal static class ArgumentValues
         return current;
     }
 
-    private sealed record EnclosingParameter(SyntaxNode Method, ParameterSyntax Parameter);
+    internal sealed record EnclosingParameter(SyntaxNode Method, ParameterSyntax Parameter);
 
     /// <summary>
     /// The parameter of a method or a local function <paramref name="identifier"/> names, from the nearest
     /// enclosing declaration that declares it; <see langword="null"/> for a parameter of a lambda (the value
     /// the host hands it) and for anything else.
     /// </summary>
-    private static EnclosingParameter? ParameterOf(IdentifierNameSyntax identifier)
+    internal static EnclosingParameter? ParameterOf(IdentifierNameSyntax identifier)
     {
         var name = identifier.Identifier.ValueText;
         // The name of a member (x.Name) or of a named argument is not a reference to a parameter.
@@ -98,7 +98,7 @@ internal static class ArgumentValues
     /// the named argument, the positional one (the receiver of an extension method called on it for its
     /// <c>this</c> parameter), the default value when it is omitted; <see langword="null"/> for <c>params</c>.
     /// </summary>
-    private static ExpressionSyntax? ArgumentFor(InvocationExpressionSyntax call, SyntaxNode method, ParameterSyntax parameter)
+    internal static ExpressionSyntax? ArgumentFor(InvocationExpressionSyntax call, SyntaxNode method, ParameterSyntax parameter)
     {
         var parameters = method switch
         {

@@ -361,4 +361,36 @@ public class SecurityOnTraceTests
         diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle()
             .Which.Subjects.Should().Equal("S");
     }
+
+    // =========================================================================
+    // A repeated call is read again (Р-2, Ф1)
+    // =========================================================================
+
+    [Fact]
+    public void HelperCalledTwiceWithTheSameArguments_DefinesItsSchemeTwice()
+    {
+        // Р-2: the second call of the helper runs its definition again — the duplicate of the name is reported,
+        // and its requirement is added at each call.
+        var program = ProgramHeader + """
+            Setup.Add(builder.Services);
+            Setup.Add(builder.Services);
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void Add(IServiceCollection services) => services.AddSwaggerGen(c =>
+                {
+                    c.AddSecurityDefinition("S", Scheme("X-S"));
+                    c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("S", document)] = [] });
+                });
+            }
+            """ + SchemeFactory;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be("X-S");
+        diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle()
+            .Which.Subjects.Should().Equal("S");
+        TraceBuild.Requirements(document).Select(r => string.Join("+", r)).Should().Equal("S", "S");
+    }
 }

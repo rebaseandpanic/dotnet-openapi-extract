@@ -200,6 +200,11 @@ public static class SecuritySchemeExtractor
                 if (decided[schemeName] != null)
                     WarnDuplicateScheme(onDiagnostic, schemeName);
             }
+            else if (traced.Count > 1)
+            {
+                // The same registration runs again: its later runs repeat the name.
+                WarnDuplicateScheme(onDiagnostic, schemeName);
+            }
         }
 
         // ── 2. AddSecurityDefinition registrations ────────────────────────────
@@ -257,6 +262,11 @@ public static class SecuritySchemeExtractor
                     continue;
                 }
 
+                // The same definition runs again (a helper called twice with the same arguments): its later runs
+                // define the name once more.
+                if (traced.Count > 1)
+                    WarnDuplicateScheme(onDiagnostic, name!);
+
                 foreach (var (field, value) in skippedFields)
                 {
                     var valueWhere = SourceLocations.Of(value, context);
@@ -301,7 +311,11 @@ public static class SecuritySchemeExtractor
             // separate calls are alternatives (OR).
             var entries = TryExtractRequirementSchemeNames(invocation, context, onDiagnostic);
             if (entries.Count > 0)
-                globalRequirements.Add(entries);
+            {
+                // Each run of the call adds its requirement.
+                for (var run = 0L; run < traced.Count; run++)
+                    globalRequirements.Add(entries);
+            }
         }
 
         // ── 4. Filters that may set the requirements at run time ──────────────
@@ -324,13 +338,8 @@ public static class SecuritySchemeExtractor
     /// <paramref name="actions"/> in the order the options apply them: every <c>Configure</c> in execution
     /// order, then every <c>PostConfigure</c> in execution order.
     /// </summary>
-    private static List<TracedAction> InApplicationOrder(IEnumerable<TracedAction> actions)
-    {
-        var list = actions.ToList();
-        return list.Where(a => a.Action.Phase == OptionsPhase.Configure)
-            .Concat(list.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
-            .ToList();
-    }
+    private static IReadOnlyList<ActionRuns> InApplicationOrder(IEnumerable<ActionRuns> actions) =>
+        ConfigurationTrace.InApplicationOrder(actions, byLastRun: false);
 
     /// <summary>The OpenAPI name of a scheme field read from its C# property.</summary>
     private static string JsonFieldName(string field) => field switch
@@ -382,7 +391,7 @@ public static class SecuritySchemeExtractor
     /// static reading does not see.
     /// </summary>
     private static void WarnFiltersWithoutRequirements(
-        IReadOnlyList<TracedAction> reached, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+        IReadOnlyList<ActionRuns> reached, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
     {
         var filters = reached
             .Where(a => a.Action is { Kind: ActionKind.Filter, Node: InvocationExpressionSyntax })

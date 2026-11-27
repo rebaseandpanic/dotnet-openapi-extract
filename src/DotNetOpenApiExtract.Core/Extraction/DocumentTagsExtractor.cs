@@ -306,7 +306,7 @@ public static class DocumentTagsExtractor
             .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
             .ToList();
 
-        string? KeyOf(TracedAction traced)
+        string? KeyOf(ActionRuns traced)
         {
             var declaration = traced.Action.Kind == ActionKind.Transformer
                 ? traced.Action.Options?.Registration as InvocationExpressionSyntax

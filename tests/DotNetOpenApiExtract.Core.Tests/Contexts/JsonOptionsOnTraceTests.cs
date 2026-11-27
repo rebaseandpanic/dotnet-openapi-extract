@@ -375,4 +375,30 @@ public class JsonOptionsOnTraceTests
 
         mvc.GlobalConverterEnumNamingPolicies.Select(p => p?.Policy).Should().Equal(JsonNamingPolicy.CamelCase, JsonNamingPolicy.SnakeCaseLower);
     }
+
+    [Theory]
+    [InlineData("Json.Twice(o.JsonSerializerOptions); Json.Twice(o.JsonSerializerOptions);", 2)]
+    [InlineData("Json.Twice(o.JsonSerializerOptions); Json.Twice(o.JsonSerializerOptions); Json.Drop(o.JsonSerializerOptions); Json.Drop(o.JsonSerializerOptions);", 0)]
+    public void HelperCalledTwice_ChangesTheConvertersAtEachCall(string calls, int count)
+    {
+        // Р-2 (Ф1): converters are added in execution order — the second call of the helper adds again, and two
+        // removals by index remove two.
+        var source = """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers().AddJsonOptions(o => { CALLS });
+
+            static class Json
+            {
+                public static void Twice(JsonSerializerOptions options) => options.Converters.Add(new JsonStringEnumConverter());
+                public static void Drop(JsonSerializerOptions options) => options.Converters.RemoveAt(0);
+            }
+            """.Replace("CALLS", calls);
+        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        var compilation = CSharpCompilation.Create("InMemory", [tree], options: new CSharpCompilationOptions(OutputKind.ConsoleApplication));
+        var context = new SourceAnalysisContext(new SourceCompilationResult(string.Empty, compilation, [tree]), tree.GetCompilationUnitRoot());
+
+        var mvc = Core.Extraction.JsonOptionsExtractor.Extract(context, _ => { }).Mvc;
+
+        mvc.GlobalConverterTypeNames.Should().HaveCount(count);
+    }
 }
