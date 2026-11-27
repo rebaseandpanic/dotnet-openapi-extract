@@ -2022,6 +2022,10 @@ internal sealed class ConfigurationWalker
     {
         if (value is not CapturedValue { Cell: var cell } || _hostDelegates.Count == 0 || !_cellHomes.TryGetValue(cell, out var cells))
             return value;
+        // A value already taken at a call in this delegate, passed on, is that same value: its identity is kept, so
+        // the bodies it reaches find their summaries (ИНВ-5).
+        if (cell.Owner == _hostDelegates[^1].Lambda)
+            return value;
         var pinned = new VariableCell(cell.Value) { Owner = _hostDelegates[^1].Lambda };
         cells.Add(pinned);
         _cellHomes[pinned] = cells;

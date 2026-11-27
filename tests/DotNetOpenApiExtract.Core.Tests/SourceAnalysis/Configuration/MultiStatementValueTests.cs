@@ -655,6 +655,28 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void GraphOfRepeatedCallsOnACapturedObject_IsWalkedInFiniteTime_WithTheValueOfTheWrite()
+    {
+        // ИНВ-5 with the object captured from outside the delegate: the value passed down is the same at every level.
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "Graph" };
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", info);
+                Graph.L0(info);
+            });
+            builder.Build().Run();
+            """ + "\nstatic class Graph\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info) => info.Version = \"deep\";\n}}\n";
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/version").Should().Be("deep");
+    }
+
+    [Fact]
     public void LocalFunctionCallingAnotherThatReadsTheObject_ReadsEachState()
     {
         // F reads nothing itself; G, which F calls, reads the version: the second call of F sees the second state.
