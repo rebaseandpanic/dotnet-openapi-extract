@@ -228,9 +228,12 @@ public static class SecuritySchemeExtractor
             var name = view.Count > 0 ? InvocationMatcher.GetStringValue(view[0].Expression, compilation) : null;
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
-                // It may run: a name it defines before the first applied definition is unknown.
+                // It may run: a name it defines before the first applied definition is unknown; a name that is
+                // not a constant may be any name, so every name not decided before it is unknown (ПР-6).
                 if (!string.IsNullOrWhiteSpace(name))
                     decided.TryAdd(name!, null);
+                else
+                    anyNameUnknown = true;
                 continue;
             }
 

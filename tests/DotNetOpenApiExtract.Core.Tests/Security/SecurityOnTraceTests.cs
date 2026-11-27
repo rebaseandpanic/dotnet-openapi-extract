@@ -411,4 +411,25 @@ public class SecurityOnTraceTests
 
         TraceBuild.SchemeNames(document).Should().NotContain("S");
     }
+
+    [Fact]
+    public void UnappliedDefinitionOfANameThatIsNotAConstant_MakesEveryLaterNameUnknown()
+    {
+        // ПР-6 (Ф4): the conditional definition may take any name first — S defined after it is unknown; a name
+        // decided before it stays.
+        var program = ProgramHeader + """
+            var name = builder.Configuration["Scheme"];
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.AddSecurityDefinition("Before", Scheme("X-Before"));
+                if (flag) { c.AddSecurityDefinition(name, Scheme("X-Any")); }
+                c.AddSecurityDefinition("S", Scheme("X-S"));
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().Contain("Before").And.NotContain("S");
+    }
 }
