@@ -168,6 +168,9 @@ public static class SecuritySchemeExtractor
         var invalidUris = new Dictionary<string, string>(StringComparer.Ordinal);
         var compilation = context.CompilationResult?.Compilation;
 
+        // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
+        var anyNameUnknown = false;
+
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
         foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
         {
@@ -188,7 +191,18 @@ public static class SecuritySchemeExtractor
 
             if (traced.Verdict.Kind == VerdictKind.NotApplied)
             {
-                decided.TryAdd(schemeName, null);
+                // A name that is not a constant may be any name: every name not decided before it is unknown.
+                if (args.Count >= 1 && ObjectView.Strip(args[0].Expression) is not AnonymousFunctionExpressionSyntax
+                    && string.IsNullOrWhiteSpace(InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation)))
+                    anyNameUnknown = true;
+                else
+                    decided.TryAdd(schemeName, null);
+                continue;
+            }
+
+            if (anyNameUnknown && !decided.ContainsKey(schemeName))
+            {
+                decided[schemeName] = null;
                 continue;
             }
 
@@ -212,8 +226,6 @@ public static class SecuritySchemeExtractor
 
         // ── 2. AddSecurityDefinition registrations ────────────────────────────
         var locations = new Dictionary<string, string>(StringComparer.Ordinal);
-        // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
-        var anyNameUnknown = false;
         foreach (var traced in definitions)
         {
             if (traced.Action.Kind == ActionKind.Registration)

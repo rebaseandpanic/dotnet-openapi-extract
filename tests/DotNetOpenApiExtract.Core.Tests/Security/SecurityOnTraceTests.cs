@@ -478,4 +478,23 @@ public class SecurityOnTraceTests
 
         TraceBuild.Text(document, "/components/securitySchemes/Third/name").Should().Be("X-Second");
     }
+
+    [Fact]
+    public void UnappliedJwtBearerOfANameThatIsNotAConstant_MakesTheLaterNamesUnknown()
+    {
+        // ПР-6 (Ф8): the conditional AddJwtBearer may register any name, not Bearer: the later Bearer and X are
+        // unknown, a name decided before it stays.
+        var program = ProgramHeader + """
+            var name = builder.Configuration["Scheme"];
+            builder.Services.AddAuthentication().AddJwtBearer("Before", o => { });
+            if (flag) { builder.Services.AddAuthentication().AddJwtBearer(name, o => { }); }
+            builder.Services.AddAuthentication().AddJwtBearer(o => { });
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("X", Scheme("X-X")));
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("Before");
+    }
 }
