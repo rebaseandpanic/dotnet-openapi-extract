@@ -151,7 +151,7 @@ internal sealed class BuildRecord
         var partial = false;
         foreach (var document in pdb.Documents)
         {
-            if (matchedDocuments.Contains(document) || document.HasEmbeddedSource)
+            if (matchedDocuments.Contains(document))
                 continue;
             if (!document.Name.StartsWith(prefix, StringComparison.Ordinal))
                 continue;
@@ -169,6 +169,12 @@ internal sealed class BuildRecord
                     missingGenerated.Add(full);
                 continue;
             }
+
+            // A document whose text the PDB embeds (a source generator output) needs no file under the
+            // root. A generated file under obj/ is handled above whether or not the PDB also embeds it
+            // (EmbedAllSources): it is an input of the build on disk.
+            if (document.HasEmbeddedSource)
+                continue;
 
             partial = true;
         }
