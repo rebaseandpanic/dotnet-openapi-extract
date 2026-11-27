@@ -11,7 +11,7 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// execution order of the whole configuration.
 /// </summary>
 /// <param name="Traced">The action on the path of its first run.</param>
-/// <param name="Count">How many times it runs with that value and that verdict.</param>
+/// <param name="Count">How many times it runs with that value and that verdict: the number of paths, which nested calls multiply, so unbounded.</param>
 /// <param name="First">The position of its first run in the execution order.</param>
 /// <param name="Last">The position of its last run in the execution order.</param>
 /// <remarks>
@@ -20,7 +20,7 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// the order of every run (the converters, the security requirements) reads them in the exact execution
 /// order from <see cref="ActionRunsFold.InExecutionOrder"/>.
 /// </remarks>
-internal sealed record ActionRuns(TracedAction Traced, long Count, BigInteger First, BigInteger Last)
+internal sealed record ActionRuns(TracedAction Traced, BigInteger Count, BigInteger First, BigInteger Last)
 {
     /// <summary>The action.</summary>
     public ConfigurationAction Action => Traced.Action;
@@ -61,7 +61,7 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
         ImmutableList<ConfigurationLink> Links,
         ConfigurationLink? Removal,
         ImmutableArray<ValueRef> Values,
-        long Count,
+        BigInteger Count,
         BigInteger First,
         BigInteger Last);
 

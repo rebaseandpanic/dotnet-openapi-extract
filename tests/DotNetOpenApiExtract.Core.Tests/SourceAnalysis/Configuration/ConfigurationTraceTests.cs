@@ -119,6 +119,22 @@ public class ConfigurationTraceTests
         order.Runs!.Select(r => r.Action.Node).Should().Equal(expanded);
     }
 
+    [Fact]
+    public void ActionOfADeepGraph_CountsEveryPathToIt()
+    {
+        // Р-2 «повторный вызов читается повторно» (Р3): 64 levels, each calling the next twice — the write of
+        // the leaf runs once per path, 2^63 times, a number no 64-bit count holds.
+        var levels = Enumerable.Range(1, 63).Select(i => $"void Level{i:00}() {{ Level{i + 1:00}(); Level{i + 1:00}(); }}");
+        var context = InMemory("var builder = WebApplication.CreateBuilder(args);\nLevel01();\n" + string.Join("\n", levels) + """
+
+            void Level64() => builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true);
+            """);
+
+        var write = context.Trace.ConsumedActions.Should().ContainSingle(a => a.Action.Kind == ActionKind.FieldWrite).Subject;
+
+        write.Count.Should().Be(System.Numerics.BigInteger.Pow(2, 63));
+    }
+
     private static SourceAnalysisContext InMemory(string source)
     {
         var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
