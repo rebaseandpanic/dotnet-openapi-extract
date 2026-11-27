@@ -206,7 +206,11 @@ public class OAuthUrlFlagsTests
 
         var warning = Unused(diagnostics).Should().ContainSingle(form).Subject;
         warning.Feature.Should().Be("security");
-        warning.Subjects.Should().Equal(flag, name, reason);
+        // A scheme omitted for another reason names its cause after the reason: here, a value it needs is not computed.
+        if (reason == "scheme-omitted")
+            warning.Subjects.Should().Equal(flag, name, reason, "value-not-computed");
+        else
+            warning.Subjects.Should().Equal(flag, name, reason);
         warning.Location.Should().Be(inDocument ? $"#/components/securitySchemes/{name}" : null);
         warning.Subjects.Should().NotContain(s => s.Contains(url));
         warning.Message.Should().NotContain(url);
@@ -283,7 +287,8 @@ public class OAuthUrlFlagsTests
         TraceBuild.At(document, "/components/securitySchemes/Code").Should().BeNull();
         diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic)
             .Which.Subjects.Should().Equal("Code", "--oauth-authorization-url");
-        Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-token-url", "Code", "scheme-omitted");
+        // The warning of the flag names the address still not computed.
+        Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-token-url", "Code", "scheme-omitted", "--oauth-authorization-url");
     }
 
     [Fact]
@@ -337,6 +342,44 @@ public class OAuthUrlFlagsTests
         var (error, diagnostics) = Throwing(program, rejected);
         error.Should().BeOfType<OpenApiExtractionException>();
         Unused(diagnostics).Should().ContainSingle();
+    }
+
+    [Fact]
+    public void FlagTakenBySchemeThatHitsAnError_WarnsBeforeTheError_WithTheMissingMember()
+    {
+        // US-6: the refresh address fills the flow, but the flow lacks the token address OpenAPI requires.
+        var program = Definitions("""
+            c.AddSecurityDefinition("S", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.OAuth2,
+                Flows = new OpenApiOAuthFlows { AuthorizationCode = new OpenApiOAuthFlow { AuthorizationUrl = new Uri("https://code.example.com/a"), Scopes = new Dictionary<string, string>() } },
+            });
+            """);
+
+        var (error, diagnostics) = Throwing(program, new Flags(Refresh: For("S")));
+
+        error.Should().BeOfType<OpenApiExtractionException>();
+        Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-refresh-url", "S", "scheme-omitted", "missing-TokenUrl");
+    }
+
+    [Fact]
+    public void FlagOnlyALosingCandidateTook_WarnsBeforeTheErrorOfALaterScheme()
+    {
+        // US-6: S is written as an apiKey scheme; its OAuth 2 duplicate took the flag; T then stops the extraction.
+        var program = Definitions(KeyScheme.Replace("\"Key\"", "\"S\""),
+            """
+            c.AddSecurityDefinition("S", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.OAuth2,
+                Flows = new OpenApiOAuthFlows { Password = new OpenApiOAuthFlow { TokenUrl = new Uri("https://code.example.com/t"), Scopes = new Dictionary<string, string>() } },
+            });
+            c.AddSecurityDefinition("T", new OpenApiSecurityScheme { Type = SecuritySchemeType.OAuth2 });
+            """);
+
+        var (error, diagnostics) = Throwing(program, new Flags(Token: For("S")));
+
+        error.Should().BeOfType<OpenApiExtractionException>();
+        Unused(diagnostics).Should().ContainSingle().Which.Subjects.Should().Equal("--oauth-token-url", "S", "other-type");
     }
 
     // =========================================================================

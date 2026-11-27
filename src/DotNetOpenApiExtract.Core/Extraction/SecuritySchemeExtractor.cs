@@ -227,9 +227,11 @@ public static class SecuritySchemeExtractor
                 return taken;
             foreach (var draft in DraftsOf(flag.Scheme))
             {
-                if (MismatchOf(flag, draft) != null)
+                // A candidate takes the flag only when it has an address for it to fill.
+                var slots = draft.Slots.Where(s => s.Flag == flag.Flag).ToList();
+                if (MismatchOf(flag, draft) != null || slots.Count == 0)
                     continue;
-                foreach (var slot in draft.Slots.Where(s => s.Flag == flag.Flag))
+                foreach (var slot in slots)
                 {
                     slot.State = UrlState.Computed;
                     slot.Value = uri;
@@ -277,6 +279,27 @@ public static class SecuritySchemeExtractor
                 return UnusedFlagReason.SchemeOmitted;
             return DraftsOf(name).Select(d => MismatchOf(flag, d)).FirstOrDefault(r => r != null)
                    ?? (_jwt.Any(j => j.Name == name) && !DraftsOf(name).Any() ? UnusedFlagReason.OtherType : UnusedFlagReason.SchemeOmitted);
+        }
+
+        /// <summary>
+        /// Why the scheme of <paramref name="flag"/> is omitted, as the outcome of its candidate says — the candidate that
+        /// took the flag, else the first one decided: the flags of the addresses still not computed, a value not
+        /// computed, an invalid address, the member an error names; the name left unknown when none was decided.
+        /// </summary>
+        private string DetailOf(SecurityUrlFlag flag, IReadOnlyList<SchemeDraft> taken, Dictionary<SchemeDraft, DraftOutcome> outcomes)
+        {
+            var draft = taken.FirstOrDefault(outcomes.ContainsKey) ?? DraftsOf(flag.Scheme).FirstOrDefault(outcomes.ContainsKey);
+            if (draft == null)
+                return "name-unknown";
+            var outcome = outcomes[draft];
+            return outcome switch
+            {
+                { NotStatic: true, NotStaticFlags: { Count: > 0 } remaining } => string.Join(",", remaining),
+                { NotStatic: true } => "value-not-computed",
+                { InvalidUri: not null } => "invalid-uri",
+                { Fatal: { MemberName: { } member } } => "missing-" + member,
+                _ => "not-written",
+            };
         }
 
         /// <summary>Reads every candidate of <paramref name="context"/> into its draft; nothing is decided and nothing is reported.</summary>
@@ -356,6 +379,12 @@ public static class SecuritySchemeExtractor
 
             // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
             var anyNameUnknown = false;
+
+            // The outcome of each candidate decided: what an unused flag of its scheme names as the cause.
+            var outcomes = new Dictionary<SchemeDraft, DraftOutcome>(ReferenceEqualityComparer.Instance);
+            void Warn(SecurityUrlFlag flag, UnusedFlagReason reason) =>
+                WarnUnusedFlag(onDiagnostic, flag, reason, decided.GetValueOrDefault(flag.Scheme) != null,
+                    reason == UnusedFlagReason.SchemeOmitted ? DetailOf(flag, accepting[flag], outcomes) : null);
 
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
         foreach (var (traced, schemeName, nameUnknown) in _jwt)
@@ -442,6 +471,8 @@ public static class SecuritySchemeExtractor
 
             locations.TryAdd(name!, where);
             var outcome = Evaluate(draft, name!);
+            if (draft != null)
+                outcomes[draft] = outcome;
 
             if (outcome.NotStatic)
             {
@@ -465,10 +496,12 @@ public static class SecuritySchemeExtractor
             // An error no OpenAPI document can hold stops the extraction, even after a scheme of the name is written.
             if (outcome.Fatal != null)
             {
-                // The warnings of the flags already known not to apply come before the error (US-6).
-                foreach (var flag in flags.Where(f => accepting[f].Count == 0))
-                    WarnUnusedFlag(onDiagnostic, flag, ReasonOf(flag, accepting[flag], decided, winners) ?? UnusedFlagReason.SchemeOmitted,
-                        decided.GetValueOrDefault(flag.Scheme) != null);
+                // The extraction stops: no flag not applied by now ever will be, and its warning comes before the error (US-6).
+                foreach (var flag in flags)
+                {
+                    if (ReasonOf(flag, accepting[flag], decided, winners) is { } unused)
+                        Warn(flag, unused);
+                }
                 throw outcome.Fatal;
             }
 
@@ -507,7 +540,7 @@ public static class SecuritySchemeExtractor
         foreach (var flag in flags)
         {
             if (ReasonOf(flag, accepting[flag], decided, winners) is { } reason)
-                WarnUnusedFlag(onDiagnostic, flag, reason, decided.GetValueOrDefault(flag.Scheme) != null);
+                Warn(flag, reason);
         }
 
         // ── 3. AddSecurityRequirement registrations ───────────────────────────
@@ -849,10 +882,11 @@ public static class SecuritySchemeExtractor
     };
 
     /// <summary>
-    /// <c>security.url-flag-unused</c> for <paramref name="flag"/>: the flag, the scheme and the reason, never the
-    /// address; located at the scheme when the document has it.
+    /// <c>security.url-flag-unused</c> for <paramref name="flag"/>: the flag, the scheme and the reason — for a scheme
+    /// omitted for another reason, then its cause (<paramref name="detail"/>) — never the address; located at the
+    /// scheme when the document has it.
     /// </summary>
-    private static void WarnUnusedFlag(Action<ExtractionDiagnostic>? onDiagnostic, SecurityUrlFlag flag, UnusedFlagReason reason, bool inDocument)
+    private static void WarnUnusedFlag(Action<ExtractionDiagnostic>? onDiagnostic, SecurityUrlFlag flag, UnusedFlagReason reason, bool inDocument, string? detail = null)
     {
         var why = reason switch
         {
@@ -860,7 +894,15 @@ public static class SecuritySchemeExtractor
             UnusedFlagReason.OtherType => flag.Flag == OpenIdConnectUrlFlag ? "the scheme is not an OpenID Connect scheme" : "the scheme is not an OAuth 2 scheme",
             UnusedFlagReason.NoFlow    => "the scheme has no OAuth 2 flow with that address",
             UnusedFlagReason.NotUri    => "the value is not a URI reference",
-            _                          => "the scheme is omitted for another reason",
+            _                          => detail switch
+            {
+                "name-unknown"       => "the name of the scheme is not known (a definition that may run comes first)",
+                "value-not-computed" => "the scheme needs a value that cannot be resolved statically",
+                "invalid-uri"        => "the scheme has another address that is not a URI reference",
+                { } missing when missing.StartsWith("missing-", StringComparison.Ordinal) => $"the scheme lacks {missing["missing-".Length..]}, which OpenAPI requires",
+                { } flags when flags.StartsWith("--", StringComparison.Ordinal) => $"another address of the scheme is not computed (set it with {flags.Replace(",", " / ")})",
+                _                    => "the scheme is omitted for another reason",
+            },
         };
         DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
         {
@@ -868,7 +910,7 @@ public static class SecuritySchemeExtractor
             Message  = $"{flag.Flag} for security scheme '{flag.Scheme}' is not applied: {why}.",
             Feature  = "security",
             Location = inDocument ? Validation.JsonPointerHelper.ForSecurityScheme(flag.Scheme) : null,
-            Subjects = [flag.Flag, flag.Scheme, TokenOf(reason)],
+            Subjects = detail == null ? [flag.Flag, flag.Scheme, TokenOf(reason)] : [flag.Flag, flag.Scheme, TokenOf(reason), detail],
         });
     }
 
