@@ -299,4 +299,20 @@ public class OptionsBindingTests
 
         notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// constant"), "foreign-name")]);
     }
+
+    [Fact]
+    public void ChainThroughAnUnknownFrameworkMethod_HasAnUnknownOrigin()
+    {
+        // ПР-5: the host collection reaches a registration through straight forms; a collection another
+        // assembly's method returns is of untracked origin, unless the method is known to return its receiver.
+        var program = ProgramHeader + """
+            builder.Services.AddEndpointsApiExplorer().AddSwaggerGen(c => c.AddSecurityDefinition("T_Known", Scheme("X-T1")));
+            builder.Services.AddWebEncoders().AddSwaggerGen(c => c.AddSecurityDefinition("T_Unknown", Scheme("X-T2"))); // unknown
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// unknown"), "unknown-applicability")]);
+    }
 }

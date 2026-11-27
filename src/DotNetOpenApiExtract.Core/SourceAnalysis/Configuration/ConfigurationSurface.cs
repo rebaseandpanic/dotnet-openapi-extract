@@ -256,6 +256,20 @@ internal static class ConfigurationSurface
     public static readonly IReadOnlySet<string> JsonSerializerMembers =
         new HashSet<string>(StringComparer.Ordinal) { "JsonSerializerOptions", "SerializerOptions" };
 
+    /// <summary>
+    /// The methods of the framework on a service collection that return that same collection, through
+    /// which a chain keeps the origin of its receiver. The result of any other method of another assembly
+    /// is a collection of untracked origin (ПР-5).
+    /// </summary>
+    public static readonly IReadOnlySet<string> SameCollectionReturns = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "AddEndpointsApiExplorer", "AddRouting", "AddHttpContextAccessor", "AddLogging", "AddProblemDetails",
+        "AddCors", "AddAuthorization", "AddMemoryCache", "AddDistributedMemoryCache", "AddResponseCompression",
+        "AddResponseCaching", "AddOutputCache", "AddRateLimiter", "AddRequestTimeouts", "AddAntiforgery",
+        "AddHsts", "AddHttpsRedirection", "AddHostedService", "AddHttpClient", "AddSingleton", "AddScoped",
+        "AddTransient", "AddKeyedSingleton", "AddKeyedScoped", "AddKeyedTransient",
+    };
+
     /// <summary>The members of an application builder that give a builder or the host collection.</summary>
     public static readonly IReadOnlyDictionary<string, ReceiverKind> ApplicationBuilderMembers =
         new Dictionary<string, ReceiverKind>(StringComparer.Ordinal)

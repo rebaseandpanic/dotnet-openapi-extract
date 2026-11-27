@@ -849,9 +849,11 @@ internal sealed class ConfigurationWalker
         if (BuilderFactory(invocation, symbol) is { } factory)
             return new ReceiverValue(factory, Origin.Host, Provenance.Through(invocation, null));
 
-        // A method of another assembly on a collection returns the same collection by convention.
-        if (receiver is ReceiverValue { Kind: ReceiverKind.Services } services
-            && symbol?.ReturnType is { } returnType && ConfigurationSurface.KindOfType(returnType) == ReceiverKind.Services)
+        // A known method of the framework on a collection returns the same collection; what any other
+        // method returns has an untracked origin (ПР-5).
+        if (receiver is ReceiverValue { Kind: ReceiverKind.Services } services && name != null
+            && ConfigurationSurface.SameCollectionReturns.Contains(name)
+            && (symbol == null || symbol.ReturnType is { } returnType && ConfigurationSurface.KindOfType(returnType) == ReceiverKind.Services))
             return services with { From = Provenance.Through(invocation, services.From) };
 
         return Typed(TracedValue.Unknown, symbol?.ReturnType, invocation);
