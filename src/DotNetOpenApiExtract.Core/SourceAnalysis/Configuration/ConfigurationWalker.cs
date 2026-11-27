@@ -1064,11 +1064,11 @@ internal sealed class ConfigurationWalker
             : SyntacticArgumentValues(invocation, receiver, target.ReceiverIsThis);
 
         foreach (var candidate in target.Candidates)
-        {
-            var returned = EnterDeclaration(invocation, link, candidate, arguments);
-            if (link.IsProved && target.Candidates.Count == 1)
-                value = returned;
-        }
+            EnterDeclaration(invocation, link, candidate, arguments);
+
+        // What a method returns is not traced (ПР-5 lists the straight forms only): a collection or an
+        // object it returns has an unknown origin.
+        value = Typed(TracedValue.Unknown, symbol?.ReturnType, invocation);
         return true;
     }
 
