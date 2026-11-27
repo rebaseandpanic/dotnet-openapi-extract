@@ -512,7 +512,7 @@ public static class SecuritySchemeExtractor
             return null;
 
         var scheme = new OpenApiSecurityScheme();
-        var issues = new ParseIssues();
+        var issues = new ParseIssues { Resolve = resolve };
 
         foreach (var expr in initializer.Expressions)
         {
@@ -669,6 +669,12 @@ public static class SecuritySchemeExtractor
         /// <summary>A value that cannot be resolved statically (a variable, a call).</summary>
         public bool Unresolved { get; set; }
 
+        /// <summary>
+        /// The value an expression stands for at the place of the definition: a parameter of a helper is the
+        /// argument of its call, at every depth of the initializer.
+        /// </summary>
+        public Func<ExpressionSyntax, ExpressionSyntax> Resolve { get; init; } = static e => e;
+
         /// <summary>The first literal or constant URL that is not a URI reference.</summary>
         public string? InvalidUri { get; set; }
 
@@ -731,6 +737,7 @@ public static class SecuritySchemeExtractor
     /// </summary>
     private static OpenApiOAuthFlows? ParseFlows(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
     {
+        value = issues.Resolve(value);
         if (IsNoValue(value))
             return null; // known: no flows
 
@@ -762,6 +769,7 @@ public static class SecuritySchemeExtractor
     /// </summary>
     private static OpenApiOAuthFlow? ParseFlow(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
     {
+        value = issues.Resolve(value);
         if (IsNoValue(value))
             return null; // known: no such flow
 
@@ -795,11 +803,12 @@ public static class SecuritySchemeExtractor
     /// </summary>
     private static Uri? ParseUri(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
     {
+        value = issues.Resolve(value);
         if (IsNoValue(value))
             return null; // known: no URL
 
         if (Creation(value) is not { ArgumentList.Arguments: [var first, ..] }
-            || InvocationMatcher.GetStringValue(first.Expression, compilation) is not { } text)
+            || InvocationMatcher.GetStringValue(issues.Resolve(first.Expression), compilation) is not { } text)
         {
             issues.Unresolved = true;
             return null;
@@ -821,6 +830,7 @@ public static class SecuritySchemeExtractor
     /// </summary>
     private static Dictionary<string, string>? ParseScopes(ExpressionSyntax value, CSharpCompilation? compilation, ParseIssues issues)
     {
+        value = issues.Resolve(value);
         if (IsNoValue(value))
             return null; // known: no scopes (written as the empty map)
 
@@ -842,8 +852,8 @@ public static class SecuritySchemeExtractor
                 _ => null,
             };
             if (pair is not { } p
-                || InvocationMatcher.GetStringValue(p.Key, compilation) is not { } scope
-                || InvocationMatcher.GetStringValue(p.Value, compilation) is not { } text)
+                || InvocationMatcher.GetStringValue(issues.Resolve(p.Key), compilation) is not { } scope
+                || InvocationMatcher.GetStringValue(issues.Resolve(p.Value), compilation) is not { } text)
             {
                 issues.Unresolved = true;
                 return null;

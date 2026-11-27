@@ -497,4 +497,37 @@ public class SecurityOnTraceTests
 
         TraceBuild.SchemeNames(document).Should().Equal("Before");
     }
+
+    [Fact]
+    public void NestedValuesOfASchemeInAHelper_AreTheArgumentsOfItsCall()
+    {
+        // ПР-7 «аргумент — в момент вызова» (Ф15): the URL of a flow and the description of a scope come from
+        // the parameters of the helper.
+        var program = ProgramHeader + """
+            Setup.Add(builder.Services, "https://login.example.com/authorize", "Read the items");
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void Add(IServiceCollection services, string url, string text) =>
+                    services.AddSwaggerGen(c => c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
+                    {
+                        Type = SecuritySchemeType.OAuth2,
+                        Flows = new OpenApiOAuthFlows
+                        {
+                            Implicit = new OpenApiOAuthFlow
+                            {
+                                AuthorizationUrl = new Uri(url),
+                                Scopes = new Dictionary<string, string> { ["items.read"] = text },
+                            },
+                        },
+                    }));
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/authorizationUrl").Should().Be("https://login.example.com/authorize");
+        TraceBuild.Text(document, "/components/securitySchemes/OAuth/flows/implicit/scopes/items.read").Should().Be("Read the items");
+    }
 }
