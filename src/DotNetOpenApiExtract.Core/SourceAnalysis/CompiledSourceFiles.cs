@@ -30,41 +30,16 @@ internal static class CompiledSourceFiles
     private static readonly Guid CompilationOptions = new("b5feec05-8cd0-4a83-96da-466284bb4bd8");
 
     /// <summary>
-    /// The files compiled into <paramref name="assemblyPath"/> among <paramref name="candidates"/> (files
-    /// under <paramref name="sourceRoot"/>), as its PDB names them.
+    /// Matches the <paramref name="documents"/> of a PDB to <paramref name="candidates"/>, files under
+    /// <paramref name="sourceRoot"/>: the prefix shared by the most files wins, a tie is decided by the
+    /// checksums of the content or left ambiguous.
     /// </summary>
     /// <remarks>
     /// Several prefixes can explain the same number of files: a document <c>…/Api/Program.cs</c> matches
     /// both <c>Api/Program.cs</c> and a <c>Program.cs</c> at the root. The checksums the PDB records
     /// decide between them — the prefix whose files have the content that was compiled. When they do not
-    /// decide, the result is <see cref="CompiledSourceLookup.Ambiguous"/>: any choice could be a copy the
-    /// assembly does not contain.
+    /// decide, the match is ambiguous: any choice could be a copy the assembly does not contain.
     /// </remarks>
-    public static CompiledSourceLookup Find(string assemblyPath, string sourceRoot, IEnumerable<string> candidates)
-    {
-        var pdb = TryReadPdb(assemblyPath);
-        if (pdb == null || pdb.Documents.Count == 0)
-            return CompiledSourceLookup.Unavailable;
-
-        var match = Match(pdb.Documents, sourceRoot, candidates);
-        if (match.AmbiguousFiles is { } ambiguous)
-            return CompiledSourceLookup.Ambiguous(ambiguous);
-        if (match.Files is not { } found)
-            return CompiledSourceLookup.Unavailable;
-
-        var changed = found
-            .Where(f => HasCompiledContent(f.Full, f.Document) == false)
-            .Select(f => f.Full)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        return CompiledSourceLookup.Found(found.Select(f => f.Full).Distinct(StringComparer.Ordinal).ToList(), changed);
-    }
-
-    /// <summary>
-    /// Matches the <paramref name="documents"/> of a PDB to <paramref name="candidates"/>, files under
-    /// <paramref name="sourceRoot"/>: the prefix shared by the most files wins, a tie is decided by the
-    /// checksums of the content or left ambiguous. See <see cref="Find"/>.
-    /// </summary>
     internal static PdbMatch Match(IReadOnlyList<PdbDocument> documents, string sourceRoot, IEnumerable<string> candidates)
     {
         // Relative path (with '/') → full path of each candidate, grouped by file name for the matching.
@@ -278,36 +253,4 @@ internal sealed record PdbMatch(
 {
     /// <summary>No document of the PDB matches a file under the source root.</summary>
     public static PdbMatch None { get; } = new(null, null, null);
-}
-
-/// <summary>What the PDB of an assembly says about the source files under a source root.</summary>
-internal sealed class CompiledSourceLookup
-{
-    private CompiledSourceLookup(IReadOnlyList<string>? files, IReadOnlyList<string>? ambiguousFiles, IReadOnlyList<string> changedFiles) =>
-        (Files, AmbiguousFiles, ChangedFiles) = (files, ambiguousFiles, changedFiles);
-
-    /// <summary>No portable PDB, or none of its documents is under the source root.</summary>
-    public static CompiledSourceLookup Unavailable { get; } = new(null, null, []);
-
-    /// <summary>
-    /// The files compiled into the assembly; <paramref name="changedFiles"/> are those of them whose content
-    /// no longer has the checksum the PDB records.
-    /// </summary>
-    public static CompiledSourceLookup Found(IReadOnlyList<string> files, IReadOnlyList<string> changedFiles) =>
-        new(files, null, changedFiles);
-
-    /// <summary>The PDB matches several sets of files equally well; <paramref name="files"/> are all of them.</summary>
-    public static CompiledSourceLookup Ambiguous(IReadOnlyList<string> files) => new(null, files, []);
-
-    /// <summary>Full paths of the compiled files when they are known.</summary>
-    public IReadOnlyList<string>? Files { get; }
-
-    /// <summary>
-    /// Full paths of the compiled files changed since the build: their content differs from the checksum
-    /// the PDB records. Empty when no difference is known.
-    /// </summary>
-    public IReadOnlyList<string> ChangedFiles { get; }
-
-    /// <summary>Full paths of the files of the equally good matches when the PDB does not decide.</summary>
-    public IReadOnlyList<string>? AmbiguousFiles { get; }
 }

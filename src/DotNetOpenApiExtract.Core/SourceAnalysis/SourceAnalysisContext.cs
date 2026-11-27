@@ -34,6 +34,32 @@ public sealed class SourceAnalysisContext
     /// </summary>
     public bool IsAvailable => CompilationResult != null;
 
+    /// <summary>
+    /// What the build of the assembly recorded about its sources: the match state of the PDB, the
+    /// compiled and changed files, the preprocessor symbols. <see langword="null"/> when source analysis
+    /// was skipped or the context was created without one.
+    /// </summary>
+    internal BuildRecord? BuildRecord { get; }
+
+    /// <summary>
+    /// The match state of the PDB to the source root; <see langword="null"/> without a
+    /// <see cref="BuildRecord"/>.
+    /// </summary>
+    internal CompiledFilesState? CompiledFilesState => BuildRecord?.State;
+
+    /// <summary>
+    /// Whether the compilation has every input configuration binding needs;
+    /// <see cref="BindingStatus.NotBound"/> without a compilation.
+    /// </summary>
+    internal BindingStatus Binding => CompilationResult?.Binding ?? BindingStatus.NotBound;
+
+    /// <summary>
+    /// Whether the configuration may be read from the sources. <see langword="false"/> when the PDB matches
+    /// several sets of files and the content does not decide: no entry point is read, and no check scans
+    /// the source trees for configuration.
+    /// </summary>
+    internal bool IsConfigurationReadable { get; }
+
     private ILookup<string, InvocationExpressionSyntax>? _invocationIndex;
 
     /// <summary>
@@ -68,9 +94,24 @@ public sealed class SourceAnalysisContext
     internal SourceAnalysisContext(
         SourceCompilationResult compilationResult,
         SyntaxNode? entryPointNode)
+        : this(compilationResult, entryPointNode, buildRecord: null, configurationReadable: true)
+    {
+    }
+
+    /// <summary>
+    /// Creates a context of an extraction: the compilation of the build record's files, the entry point,
+    /// the record, and whether the configuration may be read.
+    /// </summary>
+    internal SourceAnalysisContext(
+        SourceCompilationResult compilationResult,
+        SyntaxNode? entryPointNode,
+        BuildRecord? buildRecord,
+        bool configurationReadable)
     {
         CompilationResult = compilationResult;
         EntryPointNode = entryPointNode;
+        BuildRecord = buildRecord;
+        IsConfigurationReadable = configurationReadable;
     }
 
     /// <summary>
@@ -80,6 +121,8 @@ public sealed class SourceAnalysisContext
     {
         CompilationResult = null;
         EntryPointNode = null;
+        BuildRecord = null;
+        IsConfigurationReadable = false;
     }
 
     /// <summary>

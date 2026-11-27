@@ -2751,9 +2751,11 @@ public sealed class OpenApiDocumentBuilder
     // =========================================================================
 
     /// <summary>
-    /// Attempts to create a <see cref="SourceAnalysisContext"/> by resolving the source root
-    /// and building a Roslyn compilation. Returns <see cref="SourceAnalysisContext.Empty"/>
-    /// on any failure; never throws.
+    /// Creates the <see cref="SourceAnalysisContext"/> of this build: resolves the source root, reads the
+    /// build record of the assembly and compiles its files against the assemblies the loader resolved.
+    /// Incomplete inputs do not empty the context — the context carries the build record and the binding
+    /// status instead. Returns <see cref="SourceAnalysisContext.Empty"/> only when there is no source root
+    /// or an unexpected failure happens outside the compilation; never throws.
     /// </summary>
     private static SourceAnalysisContext TryBuildSourceAnalysisContext(
         OpenApiDocumentOptions options,
@@ -2774,18 +2776,17 @@ public sealed class OpenApiDocumentBuilder
             if (string.IsNullOrWhiteSpace(sourceRoot) || !Directory.Exists(sourceRoot))
                 return SourceAnalysisContext.Empty;
 
-            // 2. Compile via Roslyn the files compiled into the assembly, as its PDB names them; without a
-            //    PDB that matches the source root, every file under it.
-            var compiled = CompiledSourceFiles.Find(options.AssemblyPath, sourceRoot, SourceCompiler.EnumerateCsFiles(sourceRoot));
-            var compilationResult = compiled.Files != null
-                ? SourceCompiler.Compile(sourceRoot, compiled.Files)
-                : SourceCompiler.Compile(sourceRoot);
+            // 2. Compile via Roslyn the files of the build record — the files compiled into the assembly when
+            //    its PDB confirms them, else every file under the source root — with the build's symbols,
+            //    against the assemblies the loader resolved without the target itself.
+            var record = BuildRecord.Read(options.AssemblyPath, sourceRoot);
+            var compilationResult = SourceCompiler.Compile(sourceRoot, record, loader.Resolution, loader.Assembly.EntryPoint != null);
 
             // The PDB matches several sets of files equally well and their content does not decide: any
             // entry point could be a copy the assembly does not contain, so none is read.
-            if (compiled.AmbiguousFiles is { } ambiguous)
+            if (record.State == CompiledFilesState.Ambiguous)
             {
-                var names = ambiguous
+                var names = record.AmbiguousFiles
                     .Select(f => Path.GetRelativePath(sourceRoot, f).Replace('\\', '/'))
                     .Order(StringComparer.Ordinal)
                     .ToList();
@@ -2797,13 +2798,28 @@ public sealed class OpenApiDocumentBuilder
                                "from the document. Pass --source-root as the project directory the assembly was built from.",
                     Subjects = [.. names],
                 });
-                return new SourceAnalysisContext(compilationResult, entryPointNode: null);
+                return new SourceAnalysisContext(compilationResult, entryPointNode: null, record, configurationReadable: false);
+            }
+
+            // Without a PDB that confirms the compiled files, every file under the source root is taken as
+            // compiled into the assembly: one warning says the document may describe files it does not contain.
+            if (UnconfirmedReason(record.State) is { } reason)
+            {
+                diagnostics.Report(new ExtractionDiagnostic
+                {
+                    Code     = ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed,
+                    Message  = $"{UnconfirmedText(record.State)}, so the files compiled into the assembly are not confirmed: every source file " +
+                               "under the source root is read as compiled, without generated files. A file the assembly does not contain " +
+                               "can then add configuration to the document. Keep the portable PDB next to the assembly and pass " +
+                               "--source-root as the project directory it was built from.",
+                    Subjects = [reason],
+                });
             }
 
             // A compiled file edited after the build is still read: the PDB keeps only its checksum, not the
             // compiled text, and leaving it out would drop the whole Program.cs configuration for an edit that
             // may be a comment or a line ending. The warning says the document follows the file on disk.
-            foreach (var changed in compiled.ChangedFiles.Order(StringComparer.Ordinal))
+            foreach (var changed in record.ChangedFiles)
             {
                 var name = Path.GetRelativePath(sourceRoot, changed).Replace('\\', '/');
                 diagnostics.Report(new ExtractionDiagnostic
@@ -2820,14 +2836,33 @@ public sealed class OpenApiDocumentBuilder
             var candidates = EntryPointFinder.FindAll(loader.Assembly.EntryPoint, compilationResult.Compilation);
             var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, diagnostics);
 
-            return new SourceAnalysisContext(compilationResult, entryPointNode);
+            return new SourceAnalysisContext(compilationResult, entryPointNode, record, configurationReadable: true);
         }
         catch
         {
-            // Any failure in source analysis must not break the main extraction pipeline.
+            // An unexpected failure outside the compilation must not break the main extraction pipeline.
             return SourceAnalysisContext.Empty;
         }
     }
+
+    /// <summary>
+    /// The subject of <see cref="ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed"/> for a state
+    /// that does not confirm the compiled files; <see langword="null"/> for one that does.
+    /// </summary>
+    private static string? UnconfirmedReason(CompiledFilesState state) => state switch
+    {
+        CompiledFilesState.NoPdb   => "no-pdb",
+        CompiledFilesState.NoMatch => "no-match",
+        CompiledFilesState.Partial => "partial-match",
+        _                          => null,
+    };
+
+    private static string UnconfirmedText(CompiledFilesState state) => state switch
+    {
+        CompiledFilesState.NoPdb   => "The assembly has no readable portable PDB",
+        CompiledFilesState.NoMatch => "The documents of the assembly's PDB match no file under the source root",
+        _                          => "The PDB of the assembly matches the source root only partly (a source document it names has no file under the root)",
+    };
 
     /// <summary>
     /// The entry point among <paramref name="candidates"/>. One is the entry point. Several happen only when
