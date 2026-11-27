@@ -2525,17 +2525,18 @@ internal sealed class ConfigurationWalker
     private Captures CapturesOf(SyntaxNode body) => CapturesOf(body, [], out _);
 
     /// <summary>
-    /// The captures of <paramref name="body"/>; <paramref name="partial"/> when a cycle of local functions cut the
-    /// answer short (the body that closes it is on <paramref name="visiting"/>): such an answer is not kept.
+    /// The captures of <paramref name="body"/>; <paramref name="cuts"/> holds the bodies on <paramref name="visiting"/>
+    /// whose answer a cycle of local functions left out. An answer is kept once no body above it cut it: the body
+    /// that closes a cycle gets the whole cycle, the bodies inside it get theirs when asked from outside.
     /// </summary>
-    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting, out bool partial)
+    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting, out HashSet<SyntaxNode> cuts)
     {
-        partial = false;
+        cuts = [];
         if (_captures.TryGetValue(body, out var known))
             return known;
         if (!visiting.Add(body))
         {
-            partial = true;
+            cuts.Add(body);
             return Captures.None;
         }
 
@@ -2546,26 +2547,28 @@ internal sealed class ConfigurationWalker
             var writes = false;
             var called = new HashSet<SyntaxNode>();
             bool Inside(ISymbol symbol) => symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span));
-            foreach (var identifier in body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            // Every name: a variable, or a local function called or passed — generic ones included (G<int>()).
+            foreach (var identifier in body.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
             {
                 if (model.GetSymbolInfo(identifier).Symbol is not { } symbol)
                     continue;
 
                 if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction } localFunction
-                    && localFunction.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is LocalFunctionStatementSyntax declaration
+                    && (localFunction.OriginalDefinition.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as LocalFunctionStatementSyntax) is { } declaration
                     && ((SyntaxNode?)declaration.Body ?? declaration.ExpressionBody) is { } calledBody)
                 {
-                    if (!called.Add(calledBody))
+                    // A call of itself adds nothing; each local function counts once.
+                    if (calledBody == body || !called.Add(calledBody))
                         continue;
-                    var nested = CapturesOf(calledBody, visiting, out var cut);
-                    partial |= cut;
+                    var nested = CapturesOf(calledBody, visiting, out var nestedCuts);
+                    cuts.UnionWith(nestedCuts);
                     foreach (var captured in nested.Symbols.Where(c => !Inside(c) && !symbols.Contains(c, SymbolEqualityComparer.Default)))
                         symbols.Add(captured);
                     writes |= nested.Writes;
                     continue;
                 }
 
-                if (symbol is not (ILocalSymbol or IParameterSymbol) || Inside(symbol))
+                if (identifier is not IdentifierNameSyntax || symbol is not (ILocalSymbol or IParameterSymbol) || Inside(symbol))
                     continue;
                 if (!symbols.Contains(symbol, SymbolEqualityComparer.Default))
                     symbols.Add(symbol);
@@ -2581,7 +2584,8 @@ internal sealed class ConfigurationWalker
         }
 
         visiting.Remove(body);
-        if (!partial)
+        cuts.Remove(body);
+        if (cuts.Count == 0)
             _captures[body] = captures;
         return captures;
     }

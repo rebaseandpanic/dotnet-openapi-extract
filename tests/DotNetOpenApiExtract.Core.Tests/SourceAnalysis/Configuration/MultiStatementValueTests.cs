@@ -754,15 +754,22 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/version").Should().Be("deep");
     }
 
-    [Fact]
-    public void LocalFunctionCallingAnotherThatReadsTheObject_ReadsEachState()
+    public static TheoryData<string, string> LocalFunctionChains => new()
+    {
+        { "void G() =>", "G()" },
+        { "void G<T>() =>", "G<int>()" },
+    };
+
+    [Theory]
+    [MemberData(nameof(LocalFunctionChains))]
+    public void LocalFunctionCallingAnotherThatReadsTheObject_ReadsEachState(string declaration, string call)
     {
         // F reads nothing itself; G, which F calls, reads the version: the second call of F sees the second state.
-        var program = InSwaggerGen("""
+        var program = InSwaggerGen($$"""
             var info = new OpenApiInfo { Title = "T", Version = "first" };
             c.SwaggerDoc("v1", info);
-            void G() => c.AddSecurityDefinition(info.Version, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
-            void F() => G();
+            {{declaration}} c.AddSecurityDefinition(info.Version, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            void F() => {{call}};
             F();
             info.Version = "second";
             F();
