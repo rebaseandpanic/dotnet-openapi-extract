@@ -858,7 +858,10 @@ public static class SecuritySchemeExtractor
         return new SchemeDraft(scheme, issues.Unresolved, issues.NotComputedAt, issues.Slots, issues.Invalids, issues.SkippedFields);
     }
 
-    /// <summary>Why an address flag is not applied (the last subject of <c>security.url-flag-unused</c>).</summary>
+    /// <summary>
+    /// Why an address flag is not applied: the third subject of <c>security.url-flag-unused</c>; for
+    /// <see cref="SchemeOmitted"/> a fourth gives the cause.
+    /// </summary>
     internal enum UnusedFlagReason
     {
         /// <summary>No definition of the document has the name.</summary>

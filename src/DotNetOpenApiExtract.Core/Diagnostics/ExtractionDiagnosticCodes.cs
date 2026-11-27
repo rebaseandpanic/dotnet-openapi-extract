@@ -85,7 +85,10 @@ public static class ExtractionDiagnosticCodes
     /// field, its value is not a URI reference, or the scheme it names is omitted for another reason.
     /// The flag sets no address. One per flag. No source location; <see cref="ExtractionDiagnostic.Location"/>
     /// is the scheme in the document when there is one. Subjects: the flag, the scheme name and the
-    /// reason; never the address. Feature: <c>security</c>.
+    /// reason (<c>no-scheme</c>, <c>other-type</c>, <c>no-flow</c>, <c>not-uri</c>, <c>scheme-omitted</c>); after
+    /// <c>scheme-omitted</c>, a fourth subject gives the cause: the flags of the addresses still not computed
+    /// (comma-separated), <c>value-not-computed</c>, <c>invalid-uri</c>, <c>missing-&lt;Member&gt;</c>,
+    /// <c>name-unknown</c>, <c>not-reached</c> or <c>not-written</c>. Never the address. Feature: <c>security</c>.
     /// </summary>
     public const string SecurityUrlFlagUnused = "security.url-flag-unused";
 
