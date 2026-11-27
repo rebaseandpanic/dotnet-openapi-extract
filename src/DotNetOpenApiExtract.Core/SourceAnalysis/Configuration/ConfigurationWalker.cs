@@ -617,6 +617,8 @@ internal sealed class ConfigurationWalker
         var value = Eval(assignment.Right);
         if (LocalKey(assignment.Left) is { } key)
         {
+            if (ForgetCaptured(assignment.Left))
+                return value;
             _frame.Env[key] = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) ? value : TracedValue.Unknown;
             return value;
         }
@@ -705,6 +707,53 @@ internal sealed class ConfigurationWalker
     // =========================================================================
 
     private TracedValue EvalInvocation(InvocationExpressionSyntax invocation)
+    {
+        var value = EvalCall(invocation);
+
+        // A variable passed by ref or out may hold another value after the call.
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            if (argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) || argument.RefKindKeyword.IsKind(SyntaxKind.OutKeyword))
+                Forget(argument.Expression);
+        }
+        return value;
+    }
+
+    /// <summary>
+    /// The variable <paramref name="target"/> may now hold a value the walk does not know: a local of the
+    /// current body, or one a local function captures from the body that declares it.
+    /// </summary>
+    private void Forget(ExpressionSyntax target)
+    {
+        if (ForgetCaptured(target) || LocalKey(target) is not { } key)
+            return;
+        var symbol = Model(target.SyntaxTree)?.GetSymbolInfo(target).Symbol;
+        _frame.Env[key] = Typed(TracedValue.Unknown, TypeOf(symbol), target);
+    }
+
+    /// <summary>
+    /// A write in a local function to a local it captures from the body that declares it: that body's
+    /// value becomes unknown, the replacement may run. Returns whether the variable was captured.
+    /// </summary>
+    private bool ForgetCaptured(ExpressionSyntax target)
+    {
+        if (target is not IdentifierNameSyntax identifier
+            || Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier).Symbol is not { } symbol
+            || symbol is not (ILocalSymbol or IParameterSymbol)
+            || _frame.Env.ContainsKey(symbol))
+            return false;
+        for (var i = _frames.Count - 2; i >= 0; i--)
+        {
+            if (_frames[i].Env.ContainsKey(symbol))
+            {
+                _frames[i].Env[symbol] = Typed(TracedValue.Unknown, TypeOf(symbol), identifier);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private TracedValue EvalCall(InvocationExpressionSyntax invocation)
     {
         var receiver = invocation.Expression switch
         {

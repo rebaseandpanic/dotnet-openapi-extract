@@ -176,4 +176,32 @@ public class OptionsBindingTests
             (ProgramLine(program, "// unknown"), "json", "unknown-applicability"),
         ]);
     }
+
+    [Fact]
+    public void CollectionReplacedByALocalFunctionOrByRef_HasAnUnknownOrigin()
+    {
+        // ПР-5: a collection of untracked origin leaves the applicability unknown — a local function that
+        // assigns the captured variable, or a ref argument, may have replaced the host collection.
+        var program = ProgramHeader + """
+            var services = builder.Services;
+            Replace();
+            services.AddSwaggerGen(c => c.AddSecurityDefinition("K_AfterLocal", Scheme("X-K1"))); // after local
+            IServiceCollection other = builder.Services;
+            Swap(ref other);
+            other.AddSwaggerGen(c => c.AddSecurityDefinition("K_AfterRef", Scheme("X-K2"))); // after ref
+            builder.Build().Run();
+
+            void Replace() => services = new ServiceCollection();
+
+            static void Swap(ref IServiceCollection collection) => collection = new ServiceCollection();
+            """ + SchemeFactory;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// after local"), "unknown-applicability"),
+            (ProgramLine(program, "// after ref"), "unknown-applicability"),
+        ]);
+    }
 }
