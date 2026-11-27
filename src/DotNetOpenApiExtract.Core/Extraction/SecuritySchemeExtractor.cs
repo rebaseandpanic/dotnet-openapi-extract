@@ -4,6 +4,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.OpenApi;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 using static DotNetOpenApiExtract.Core.SourceAnalysis.TypeSyntaxHelper;
 
 namespace DotNetOpenApiExtract.Core.Extraction;
@@ -90,18 +91,34 @@ public sealed class SecuritySchemeExtractionResult
 public sealed record SecurityRequirementEntry(string SchemeName, IReadOnlyList<string> Scopes);
 
 /// <summary>
-/// Scans a Roslyn <see cref="SourceAnalysisContext"/> for security-scheme registrations
-/// and global security requirements declared in Program.cs (or the detected entry-point).
+/// Reads the security schemes and the global security requirements the configuration of the application
+/// sets, from the one trace of the configuration (<see cref="SourceAnalysisContext"/>): the entry point,
+/// the methods of the project it calls, a startup type and the options classes it registers.
 /// </summary>
 /// <remarks>
-/// Analysis is syntactic, except that scheme names given as in-project <c>const string</c>
-/// members are folded through the semantic model. Unknown or complex patterns (e.g.
-/// variables, configuration-sourced names) are skipped with a warning to <c>stderr</c>
-/// rather than producing partial or incorrect output.
-///
-/// Limitations: only the entry-point node (and its descendants) is scanned. Security
-/// registrations inside a separate <c>Startup.ConfigureServices</c> method that is not
-/// inlined into the entry-point scope are not detected.
+/// <para>
+/// The calls are <c>AddJwtBearer</c> on the authentication builder of the host and
+/// <c>AddSecurityDefinition</c> / <c>AddSecurityRequirement</c> on the <c>SwaggerGenOptions</c> a
+/// registration hands to its code. A scheme takes the first name that defines it: every
+/// <c>AddJwtBearer</c> in execution order, then the definitions in the order the options apply them
+/// (every <c>Configure</c> in execution order, then every <c>PostConfigure</c>); a later definition of the
+/// name gives the warning of a duplicate scheme. The requirements accumulate in that order: the names of
+/// one call are combined (AND), separate calls are alternatives (OR).
+/// </para>
+/// <para>
+/// A call the trace does not apply (it runs under a condition, its link is not proved, the options are
+/// read while the configuration still runs) takes no place: a definition of a name before the first
+/// applied one leaves the name unknown (no scheme of it is written), after it changes nothing; an
+/// unapplied requirement is not added. Its warning comes from the emitter of the configuration. A call
+/// proved to configure other options does not take part. The values are read from the objects the
+/// arguments create, as written at the call: scheme names given as <c>const string</c> members are folded
+/// through the semantic model; a value that cannot be resolved statically is reported here, never guessed.
+/// </para>
+/// <para>
+/// When no requirement is read, every document or operation filter and every transformer the walk
+/// reached gives <c>security.requirements-may-come-from-filter</c>: it may set the requirements at run
+/// time, which static reading does not see.
+/// </para>
 /// </remarks>
 public static class SecuritySchemeExtractor
 {
@@ -110,9 +127,8 @@ public static class SecuritySchemeExtractor
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Scans the Roslyn source analysis context for security-scheme registrations and
-    /// global security requirements declared in Program.cs.
-    /// Returns an empty result when <paramref name="context"/> is unavailable.
+    /// Reads the security schemes and global requirements the configuration of <paramref name="context"/>
+    /// applies. Returns an empty result when <paramref name="context"/> is unavailable.
     /// </summary>
     /// <remarks>
     /// Duplicate scheme registrations (same name from multiple <c>AddJwtBearer</c> /
@@ -137,30 +153,43 @@ public static class SecuritySchemeExtractor
         if (!context.IsAvailable || context.EntryPointNode == null)
             return new SecuritySchemeExtractionResult();
 
-        var schemes = new Dictionary<string, OpenApiSecurityScheme>(StringComparer.Ordinal);
+        var reached = context.Trace.ConsumedActions.Where(a => a.Verdict.Kind != VerdictKind.Foreign).ToList();
+        var calls = reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax }).ToList();
+        var definitions = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition"));
+        var requirements = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityRequirement"));
+
+        // The first name decides the scheme; null: the name is unknown, an unapplied definition came first.
+        var decided = new Dictionary<string, OpenApiSecurityScheme?>(StringComparer.Ordinal);
         var globalRequirements = new List<IReadOnlyList<SecurityRequirementEntry>>();
         var omitted = new List<string>();
         var invalidUris = new Dictionary<string, string>(StringComparer.Ordinal);
+        var compilation = context.CompilationResult?.Compilation;
 
         // ── 1. AddJwtBearer registrations ─────────────────────────────────────
-        foreach (var invocation in InvocationMatcher.FindInvocations(context, "AddJwtBearer"))
+        foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
         {
             // Possible signatures:
             //   .AddJwtBearer(options => { ... })                      ← name defaults to "Bearer"
             //   .AddJwtBearer("SchemeName", options => { ... })        ← explicit name
+            var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             var args = invocation.ArgumentList.Arguments;
             string schemeName = "Bearer";
 
             if (args.Count >= 1)
             {
                 // First arg may be a string literal (scheme name) or a lambda (options).
-                var firstLiteral = InvocationMatcher.GetLiteralStringArgument(
-                    invocation, 0, context.CompilationResult?.Compilation);
+                var firstLiteral = InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation);
                 if (!string.IsNullOrWhiteSpace(firstLiteral))
                     schemeName = firstLiteral!;
             }
 
-            if (!schemes.TryAdd(schemeName, new OpenApiSecurityScheme
+            if (traced.Verdict.Kind == VerdictKind.NotApplied)
+            {
+                decided.TryAdd(schemeName, null);
+                continue;
+            }
+
+            if (!decided.TryAdd(schemeName, new OpenApiSecurityScheme
             {
                 Type = SecuritySchemeType.Http,
                 Scheme = "bearer",
@@ -168,17 +197,26 @@ public static class SecuritySchemeExtractor
                 Description = "JWT Bearer authentication",
             }))
             {
-                WarnDuplicateScheme(onDiagnostic, schemeName);
+                if (decided[schemeName] != null)
+                    WarnDuplicateScheme(onDiagnostic, schemeName);
             }
         }
 
         // ── 2. AddSecurityDefinition registrations ────────────────────────────
-        var compilation = context.CompilationResult?.Compilation;
         var locations = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var invocation in InvocationMatcher.FindInvocations(context, "AddSecurityDefinition"))
+        foreach (var traced in definitions)
         {
-            var where = SourceLocations.Of(invocation, context);
+            var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             var name = InvocationMatcher.GetLiteralStringArgument(invocation, 0, compilation);
+            if (traced.Verdict.Kind == VerdictKind.NotApplied)
+            {
+                // It may run: a name it defines before the first applied definition is unknown.
+                if (!string.IsNullOrWhiteSpace(name))
+                    decided.TryAdd(name!, null);
+                continue;
+            }
+
+            var where = SourceLocations.Of(invocation, context);
             if (string.IsNullOrWhiteSpace(name))
             {
                 DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
@@ -191,10 +229,13 @@ public static class SecuritySchemeExtractor
             }
 
             locations.TryAdd(name!, where);
-            var scheme = TryParseSecuritySchemeFromInvocation(invocation, name!, compilation, out var notStatic, out var invalidUri, out var skippedFields);
+            var scheme = TryParseSecurityScheme(traced.Action.View, name!, compilation, out var notStatic, out var invalidUri, out var skippedFields);
+            if (decided.TryGetValue(name!, out var known) && known == null)
+                continue;
+
             if (notStatic)
             {
-                if (!schemes.ContainsKey(name!) && !omitted.Contains(name!))
+                if (!decided.ContainsKey(name!) && !omitted.Contains(name!))
                     omitted.Add(name!);
                 continue;
             }
@@ -207,7 +248,7 @@ public static class SecuritySchemeExtractor
 
             if (scheme != null)
             {
-                if (!schemes.TryAdd(name!, scheme))
+                if (!decided.TryAdd(name!, scheme))
                 {
                     WarnDuplicateScheme(onDiagnostic, name!);
                     continue;
@@ -232,8 +273,9 @@ public static class SecuritySchemeExtractor
         }
 
         // ── 3. AddSecurityRequirement registrations ───────────────────────────
-        foreach (var invocation in InvocationMatcher.FindInvocations(context, "AddSecurityRequirement"))
+        foreach (var traced in requirements.Where(a => a.Verdict.Kind == VerdictKind.Applied))
         {
+            var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             // A requirement that is not an object creation (a variable, a call, a lambda returning one)
             // cannot be read: reported, never guessed.
             foreach (var requirement in RequirementExpressions(invocation))
@@ -261,17 +303,30 @@ public static class SecuritySchemeExtractor
 
         // ── 4. Filters that may set the requirements at run time ──────────────
         if (globalRequirements.Count == 0)
-            WarnFiltersWithoutRequirements(context, onDiagnostic);
+            WarnFiltersWithoutRequirements(reached, context, onDiagnostic);
 
+        var schemes = decided.Where(e => e.Value != null).ToDictionary(e => e.Key, e => e.Value!, StringComparer.Ordinal);
         return new SecuritySchemeExtractionResult
         {
             Schemes = schemes,
             GlobalRequirementEntries = globalRequirements,
-            OmittedSchemes = omitted.Where(n => !schemes.ContainsKey(n)).ToList(),
-            SchemesWithInvalidUri = invalidUris.Where(e => !schemes.ContainsKey(e.Key))
+            OmittedSchemes = omitted.Where(n => !decided.ContainsKey(n)).ToList(),
+            SchemesWithInvalidUri = invalidUris.Where(e => !decided.ContainsKey(e.Key))
                 .ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal),
             DefinitionLocations = locations,
         };
+    }
+
+    /// <summary>
+    /// <paramref name="actions"/> in the order the options apply them: every <c>Configure</c> in execution
+    /// order, then every <c>PostConfigure</c> in execution order.
+    /// </summary>
+    private static List<TracedAction> InApplicationOrder(IEnumerable<TracedAction> actions)
+    {
+        var list = actions.ToList();
+        return list.Where(a => a.Action.Phase == OptionsPhase.Configure)
+            .Concat(list.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
+            .ToList();
     }
 
     /// <summary>The OpenAPI name of a scheme field read from its C# property.</summary>
@@ -319,14 +374,20 @@ public static class SecuritySchemeExtractor
     ];
 
     /// <summary>
-    /// One warning per document or operation filter (or <c>AddOpenApi</c> transformer) registered in
-    /// Program.cs, when no security requirement is read: such a filter may set the requirements at run
-    /// time, which static reading does not see.
+    /// One warning per document or operation filter (or <c>AddOpenApi</c> transformer) the walk reached,
+    /// when no security requirement is read: such a filter may set the requirements at run time, which
+    /// static reading does not see.
     /// </summary>
-    private static void WarnFiltersWithoutRequirements(SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
+    private static void WarnFiltersWithoutRequirements(
+        IReadOnlyList<TracedAction> reached, SourceAnalysisContext context, Action<ExtractionDiagnostic>? onDiagnostic)
     {
+        var filters = reached
+            .Where(a => a.Action is { Kind: ActionKind.Filter, Node: InvocationExpressionSyntax })
+            .Select(a => (InvocationExpressionSyntax)a.Action.Node)
+            .Distinct()
+            .ToList();
         foreach (var method in FilterRegistrations)
-        foreach (var invocation in InvocationMatcher.FindInvocations(context, method))
+        foreach (var invocation in filters.Where(i => InvocationMatcher.GetSimpleMethodName(i.Expression) == method))
         {
             var filter = invocation.Expression switch
             {
@@ -352,19 +413,18 @@ public static class SecuritySchemeExtractor
     // ──────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Attempts to parse an <c>OpenApiSecurityScheme</c> from an
+    /// Attempts to parse an <c>OpenApiSecurityScheme</c> from the view of the arguments of an
     /// <c>AddSecurityDefinition("Name", new OpenApiSecurityScheme { ... })</c> call.
     /// Returns null if the second argument is not a recognisable object-creation expression, or
     /// with <paramref name="notStatic"/> set when a value the scheme needs cannot be resolved statically.
     /// </summary>
-    private static OpenApiSecurityScheme? TryParseSecuritySchemeFromInvocation(
-        InvocationExpressionSyntax invocation, string schemeName, CSharpCompilation? compilation, out bool notStatic, out string? invalidUri,
+    private static OpenApiSecurityScheme? TryParseSecurityScheme(
+        IReadOnlyList<ObjectView> args, string schemeName, CSharpCompilation? compilation, out bool notStatic, out string? invalidUri,
         out IReadOnlyList<(string Field, ExpressionSyntax Value)> skippedFields)
     {
         notStatic = false;
         invalidUri = null;
         skippedFields = [];
-        var args = invocation.ArgumentList.Arguments;
         if (args.Count < 2)
             return null;
 
