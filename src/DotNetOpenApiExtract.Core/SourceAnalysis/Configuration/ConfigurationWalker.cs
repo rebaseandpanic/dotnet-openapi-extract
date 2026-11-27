@@ -1268,11 +1268,14 @@ internal sealed class ConfigurationWalker
             // receiver of the next one leaves it to that call, which the binding explains.
             // Binding explains only a call that is handed the configuration as an argument: a method on traced
             // options or on a collection that does not bind is a method of the framework.
+            // The error may stand where the configuration came from rather than at the call: when the
+            // registration that hands it to a lambda does not bind, the compiler reports nothing in its body.
             var outside = _targets.LeadsOutsideCompilation(invocation);
-            var handsOn = invocation.ArgumentList.Arguments.Any(a => IsConfigurationValue(Peek(a.Expression)));
+            var handed = invocation.ArgumentList.Arguments.Select(a => Peek(a.Expression)).FirstOrDefault(IsConfigurationValue);
+            var handsOn = handed != null;
             var (attributed, input) = outside || !handsOn || invocation.Parent is MemberAccessExpressionSyntax { Expression: var chained } && chained == invocation
                 ? (false, null)
-                : BindingInputAt(invocation, receiver);
+                : BindingInputAt(invocation, handed!);
             if (!attributed && !outside)
             {
                 // Declarations of the project have its name and form, but none fits its arguments: the call is
@@ -1285,13 +1288,13 @@ internal sealed class ConfigurationWalker
                 return true;
             }
 
-            var handed = invocation.ArgumentList.Arguments.Select(a => Peek(a.Expression)).Select(OptionsOf).FirstOrDefault(o => o != null);
+            var handedOptions = invocation.ArgumentList.Arguments.Select(a => Peek(a.Expression)).Select(OptionsOf).FirstOrDefault(o => o != null);
             EvalArguments(invocation, delegates: false);
             var unproved = attributed
                 ? new ConfigurationLink(LinkKind.Call, invocation, LinkReason.Binding, Input: input)
                 : new ConfigurationLink(LinkKind.Call, invocation, LinkReason.NotCompiled, Subjects: [name]);
             RecordWith(unproved, invocation, name, ActionKind.Registration,
-                attributed && handed != null ? ConfigurationSurface.AreasOf(handed.Kind) : [], field: null, options: attributed ? handed : null, []);
+                attributed && handedOptions != null ? ConfigurationSurface.AreasOf(handedOptions.Kind) : [], field: null, options: attributed ? handedOptions : null, []);
             return true;
         }
 
