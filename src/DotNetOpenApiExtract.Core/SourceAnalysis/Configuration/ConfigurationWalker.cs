@@ -298,20 +298,34 @@ internal sealed class ConfigurationWalker
         // The values before the first conditional exit: what the code after it writes may not be written (US-5).
         List<(TrackedObject Object, ObjectState State)>? beforeExit = null;
         Dictionary<object, TracedValue>? localsBeforeExit = null;
-        foreach (var statement in statements)
+        var list = statements.ToList();
+        var labels = list.OfType<LabeledStatementSyntax>().Select(l => l.Identifier.Text).ToHashSet(StringComparer.Ordinal);
+        // Set when the walk goes on at the label of a conditional goto after an exit taken always: that label is
+        // reached by the goto only, so what follows it stays under the goto's condition (ПР-3).
+        var onlyByGoto = false;
+        foreach (var statement in list)
         {
             if (statement is LabeledStatementSyntax labeled)
             {
                 var label = labeled.Identifier.Text;
                 if (skipUntil == label)
                     skipUntil = null;
-                ReachLabel(label);
-                // The paths of the gotos to it meet here: what was written between a goto and the label may not have
-                // been written; what follows the label is written on every path (US-5).
-                foreach (var entry in pushed.Where(p => p.Label == label).ToList())
+                if (onlyByGoto && skipUntil == null)
                 {
-                    ConditionalizeSince(entry.States, entry.Locals);
-                    pushed.Remove(entry);
+                    // Reached by the goto only: its link and its condition go on (ПР-3).
+                    onlyByGoto = false;
+                    _frame.SeenLabels.Add(label);
+                }
+                else
+                {
+                    ReachLabel(label);
+                    // The paths of the gotos to it meet here: what was written between a goto and the label may not
+                    // have been written; what follows the label is written on every path (US-5).
+                    foreach (var entry in pushed.Where(p => p.Label == label).ToList())
+                    {
+                        ConditionalizeSince(entry.States, entry.Locals);
+                        pushed.Remove(entry);
+                    }
                 }
             }
 
@@ -360,7 +374,16 @@ internal sealed class ConfigurationWalker
             }
 
             if (!reachable)
+            {
+                // A conditional goto to a label further down still reaches it: the walk goes on there.
+                if (pushed.FirstOrDefault(p => labels.Contains(p.Label) && !_frame.SeenLabels.Contains(p.Label)) is { Label: { } pending })
+                {
+                    skipUntil = pending;
+                    onlyByGoto = true;
+                    continue;
+                }
                 break;
+            }
         }
 
         // A goto whose label this list reached does not leave it.

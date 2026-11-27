@@ -330,6 +330,24 @@ public class MultiStatementValueTests
         TraceBuild.At(document, "/info/description").Should().BeNull();
     }
 
+    [Fact]
+    public void LabelReachedOnlyByAConditionalGoto_IsConditional_AndItsActionIsNotApplied()
+    {
+        // ПР-3, ПР-9: the code after the label runs only when the goto is taken.
+        var program = InSwaggerGen("""
+            c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1" });
+            if (flag) goto done;
+            return;
+            done:
+            c.AddSecurityDefinition("S", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-S" });
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
+        diagnostics.NotApplied().Where(d => d.Feature == "security").Should().ContainSingle(TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================
