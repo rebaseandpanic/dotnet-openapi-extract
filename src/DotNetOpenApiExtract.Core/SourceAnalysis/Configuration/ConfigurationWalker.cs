@@ -736,6 +736,11 @@ internal sealed class ConfigurationWalker
             if (ForgetCaptured(assignment.Left))
                 return value;
             var symbol = Model(assignment.Left.SyntaxTree)?.GetSymbolInfo(assignment.Left).Symbol;
+            // A delegate of a registration proved to configure other options does not run for the host (ПР-5): its
+            // write of a variable from around it is not made.
+            if (InForeign && _hostDelegates.Count > 0 && symbol != null
+                && !symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == _hostDelegates[^1].Lambda.SyntaxTree && _hostDelegates[^1].Lambda.Span.Contains(r.Span)))
+                return value;
             SetLocal(_frame, key, assignment.IsKind(SyntaxKind.SimpleAssignmentExpression)
                 ? Stored(assignment.Right, value, assignment, TypeOf(symbol))
                 : TracedValue.Unknown, assignment);
