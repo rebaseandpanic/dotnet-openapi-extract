@@ -252,6 +252,8 @@ public class ConfigurationFormsCorpusTests
     /// The usings the implicit ones of the project would give for the host: without them the receiver chain
     /// of every call would hold an error of the binding class, and the reason of a link would be binding.
     /// </summary>
+    // No factory of schemes is appended: these programs declare types, and a local function after a type
+    // declaration is not C#; TraceBuild writes each Scheme("X-…") as its creation.
     private const string HostUsings = "using Microsoft.AspNetCore.Builder;\nusing Microsoft.Extensions.DependencyInjection;\nusing Microsoft.Extensions.Hosting;\n";
 
     public static TheoryData<string> ResolvedWithoutSymbol => new()
@@ -292,7 +294,7 @@ public class ConfigurationFormsCorpusTests
     [MemberData(nameof(ResolvedWithoutSymbol))]
     public void CallOfTheProjectWithoutASymbol_IsResolvedByItsOneFittingDeclaration(string statements)
     {
-        var (document, diagnostics) = TraceBuild.WithProgramWithoutPdb(Dll, HostUsings + ProgramHeader + statements + SchemeFactory);
+        var (document, diagnostics) = TraceBuild.WithProgramWithoutPdb(Dll, HostUsings + ProgramHeader + statements);
 
         TraceBuild.SchemeNames(document).Should().ContainSingle(n => n != "C_Unconditional", TraceBuild.Seen(diagnostics));
         diagnostics.NotApplied().Should().BeEmpty();
@@ -319,7 +321,7 @@ public class ConfigurationFormsCorpusTests
     [MemberData(nameof(NotResolvedWithoutSymbol))]
     public void CallOfTheProjectWithoutAFittingDeclaration_GivesNoValueAndOneWarning(string statements)
     {
-        var program = HostUsings + ProgramHeader + statements + SchemeFactory;
+        var program = HostUsings + ProgramHeader + statements;
 
         var (document, diagnostics) = TraceBuild.WithProgramWithoutPdb(Dll, program);
 
