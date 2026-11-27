@@ -5,15 +5,22 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace DotNetOpenApiExtract.Core.SourceAnalysis;
 
 /// <summary>
-/// Creates a Roslyn <see cref="CSharpCompilation"/> from all <c>.cs</c> source files
-/// found under a given source root directory.
+/// Creates a Roslyn <see cref="CSharpCompilation"/> of the <c>.cs</c> source files of a project.
 /// </summary>
 /// <remarks>
-/// The compilation is built without full framework references — only the core
-/// library (<c>System.Private.CoreLib</c>) and the <c>System.Runtime</c> facade are
-/// added so that primitive types resolve and in-project <c>const string</c> members
-/// can be folded by the semantic model. This is intentional: the goal is syntax-level
-/// analysis and literal / constant extraction, not a complete semantic build.
+/// Two modes:
+/// <list type="bullet">
+/// <item><description>The public <see cref="Compile(string)"/> and <see cref="Compile(string, IEnumerable{string})"/>
+/// compile every eligible file under a source root, or the given files, without full framework references —
+/// only the core library (<c>System.Private.CoreLib</c>) and the <c>System.Runtime</c> facade, so that
+/// primitive types resolve and in-project <c>const string</c> members fold. They serve syntax-level
+/// analysis and literal / constant extraction, not a complete semantic build.</description></item>
+/// <item><description>The internal form used by extraction compiles the files of the assembly's build
+/// record with the build's preprocessor symbols and language version, against the assemblies the
+/// reflection reader resolved for the target (without the target itself), as a console application when
+/// the target has an entry point; its result carries the binding status of the configuration
+/// inputs.</description></item>
+/// </list>
 /// </remarks>
 public static class SourceCompiler
 {
