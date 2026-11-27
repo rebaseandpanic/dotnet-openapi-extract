@@ -1220,14 +1220,13 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A delegate that is not read: the registration gives one action per area of its options, not applied
-    /// for <paramref name="outcome"/> at the delegate.
+    /// A delegate that is not read: what it sets is not known, so the registration gives one action without
+    /// an area, not applied for <paramref name="outcome"/> at the delegate.
     /// </summary>
     private void UnreadDelegate(InvocationExpressionSyntax registration, string name, ExpressionSyntax value, OptionsValue options, LinkOutcome outcome, bool bound)
     {
         var link = LinkProof.Prove(LinkKind.Registration, value, bound ? outcome : null, outcome, () => BindingInputAt(registration, options));
-        foreach (var area in ConfigurationSurface.AreasOf(options.Ref.Kind))
-            RecordWith(link, value, name, ActionKind.Registration, [area], field: null, options.Ref, []);
+        RecordWith(link, value, name, ActionKind.Registration, [], field: null, options.Ref, []);
     }
 
     /// <summary>
