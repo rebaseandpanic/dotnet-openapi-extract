@@ -49,12 +49,26 @@ internal static class EntryPointConfigurationCheck
     /// A configuration node of the sources: its node, the name the warning gives, whether it is deferred,
     /// and whether it configures Swashbuckle or AddOpenApi (the packages of the package check).
     /// </summary>
-    private sealed record ConfigurationNode(SyntaxNode Node, string Name, bool Deferred, bool OfPackage);
+    private sealed record ConfigurationNode(SyntaxNode Node, string Name, bool Deferred, string? Package);
 
-    /// <summary>The listed calls that configure Swashbuckle or AddOpenApi by their name.</summary>
-    private static readonly string[] PackageCalls = ["SwaggerDoc", "AddOpenApi", "AddSecurityDefinition", "AddSecurityRequirement", "AddSwaggerGen"];
+    private const string Swashbuckle = "Swashbuckle.AspNetCore.SwaggerGen";
+    private const string OpenApi = "Microsoft.AspNetCore.OpenApi";
 
-    private static bool IsPackageOptions(OptionsKind? kind) => kind is OptionsKind.SwaggerGen or OptionsKind.OpenApi;
+    /// <summary>The package a listed call configures by its name, if any.</summary>
+    private static string? PackageOfCall(string name) => name switch
+    {
+        "SwaggerDoc" or "AddSecurityDefinition" or "AddSecurityRequirement" or "AddSwaggerGen" => Swashbuckle,
+        "AddOpenApi" => OpenApi,
+        _ => null,
+    };
+
+    /// <summary>The package whose options <paramref name="kind"/> are, if any.</summary>
+    private static string? PackageOfOptions(OptionsKind? kind) => kind switch
+    {
+        OptionsKind.SwaggerGen => Swashbuckle,
+        OptionsKind.OpenApi => OpenApi,
+        _ => null,
+    };
 
     /// <summary>Reports to <paramref name="onDiagnostic"/> the configuration the walk did not reach.</summary>
     public static void Check(SourceAnalysisContext context, Assembly assembly, Action<ExtractionDiagnostic> onDiagnostic)
@@ -106,8 +120,7 @@ internal static class EntryPointConfigurationCheck
                 || ConfigurationSurface.Recognize(invocation, symbol, tracedReceiver: null, tracedOptions: null) is not { } surface
                 || surface.Kind is not (SurfaceKind.ConfigurationCall or SurfaceKind.Registration or SurfaceKind.SectionBinding))
                 return null;
-            return new ConfigurationNode(invocation, name, surface.Deferred,
-                PackageCalls.Contains(name, StringComparer.Ordinal) || IsPackageOptions(surface.Options));
+            return new ConfigurationNode(invocation, name, surface.Deferred, PackageOfCall(name) ?? PackageOfOptions(surface.Options));
         }
 
         // Without a symbol, by the syntax: a registration of options names the options type of the document.
@@ -121,10 +134,10 @@ internal static class EntryPointConfigurationCheck
             };
             if (typeArgument == null || ConfigurationSurface.OptionsOfTypeSyntax(typeArgument) is not { } options)
                 return null;
-            return new ConfigurationNode(invocation, name, options == OptionsKind.OpenApi, IsPackageOptions(options));
+            return new ConfigurationNode(invocation, name, options == OptionsKind.OpenApi, PackageOfOptions(options));
         }
 
-        return new ConfigurationNode(invocation, name, Deferred: false, PackageCalls.Contains(name, StringComparer.Ordinal));
+        return new ConfigurationNode(invocation, name, Deferred: false, PackageOfCall(name));
     }
 
     /// <summary>The options class <paramref name="type"/> is: by the interfaces its symbol implements, else by its base list.</summary>
@@ -136,7 +149,8 @@ internal static class EntryPointConfigurationCheck
         var found = shapes.Where(s => s != null).Select(s => s!.Value).ToList();
         if (found.Count == 0)
             return null;
-        return new ConfigurationNode(type, type.Identifier.Text, found.Any(s => s.Deferred), found.Any(s => IsPackageOptions(s.Options)));
+        return new ConfigurationNode(type, type.Identifier.Text, found.Any(s => s.Deferred),
+            found.Select(s => PackageOfOptions(s.Options)).FirstOrDefault(p => p != null));
     }
 
     // =========================================================================
@@ -169,11 +183,12 @@ internal static class EntryPointConfigurationCheck
 
     /// <summary>
     /// The check of the packages, as before: the assembly references Swashbuckle or
-    /// Microsoft.AspNetCore.OpenApi and no configuration of them in the sources is reached (no registration,
-    /// no <c>SwaggerDoc</c> or security call, no options of them, no <c>AddTag</c> in the entry point) — the
-    /// configuration lives where the tool does not see it (a shared library, an extension method without a
-    /// declaration). It is not given when a registration of them already has its warning of US-8; the
-    /// configuration of JSON or of the API explorer does not count.
+    /// Microsoft.AspNetCore.OpenApi and no configuration of that package in the sources is reached (no
+    /// registration, no <c>SwaggerDoc</c> or security call, no options of it) — the configuration lives where
+    /// the tool does not see it (a shared library, an extension method without a declaration). Each package is
+    /// checked on its own; the warning names the packages without a reached configuration. It is not given
+    /// when the call it stands on has its own warning of US-8; the configuration of JSON or of the API
+    /// explorer does not count.
     /// </summary>
     private static void PackageCheck(
         SourceAnalysisContext context, Assembly assembly, SyntaxNode entryPoint,
@@ -187,18 +202,23 @@ internal static class EntryPointConfigurationCheck
         if (packages.Count == 0)
             return;
 
-        var ofPackage = nodes.Where(n => n.OfPackage).ToList();
-        if (ofPackage.Any(n => !unreached.Contains(n))
-            || ofPackage.Any(n => unreached.Contains(n) && Registrations.Contains(n.Name, StringComparer.Ordinal))
-            || ReachedBareRegistration(context)
-            || InvocationMatcher.FindInvocations(context, "AddTag").Any())
+        // Each package is checked on its own: it is configured when a configuration node of it is reached, or a
+        // registration of it without arguments (AddSwaggerGen()) that configures nothing.
+        var missing = packages
+            .Where(package => !nodes.Any(n => n.Package == package && !unreached.Contains(n)) && !ReachedBareRegistration(context, package))
+            .ToList();
+        if (missing.Count == 0)
             return;
+        packages = missing;
 
-        // The place: the first call named after Swagger / OpenApi (an extension method such as AddApiSwagger()), else the entry point.
+        // The place: the first call named after Swagger / OpenApi (an extension method such as AddApiSwagger()), else
+        // the entry point. A node with its own warning of US-8 there says it already: the check is that warning.
         var place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
             .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name
                 && (name.Contains("Swagger", StringComparison.OrdinalIgnoreCase) || name.Contains("OpenApi", StringComparison.OrdinalIgnoreCase)))
             ?? entryPoint;
+        if (unreached.Any(n => n.Node == place))
+            return;
         var where = SourceLocations.Of(place, context);
         DiagnosticBag.Deliver(onDiagnostic, new ExtractionDiagnostic
         {
@@ -217,11 +237,12 @@ internal static class EntryPointConfigurationCheck
     /// Whether the walk reached <c>AddSwaggerGen()</c> / <c>AddOpenApi()</c> without arguments — not a
     /// configuration node, but a registration of the package that configures nothing.
     /// </summary>
-    private static bool ReachedBareRegistration(SourceAnalysisContext context) =>
+    private static bool ReachedBareRegistration(SourceAnalysisContext context, string package) =>
         context.CompilationResult!.SyntaxTrees
             .SelectMany(tree => tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
             .Any(invocation => invocation.ArgumentList.Arguments.Count == 0
                                && ConfigurationSurface.MethodName(invocation.Expression) is { } name
                                && Registrations.Contains(name, StringComparer.Ordinal)
+                               && PackageOfCall(name) == package
                                && context.Trace.IsReached(invocation));
 }

@@ -336,5 +336,32 @@ public class ConfigurationOutsideEntryPointTests
         NotReached(diagnostics).Should().ContainSingle(d => d.Subjects[0] == "SwaggerDoc")
             .Which.SourceLocation.Should().Be(TraceBuild.Line("ReferencesFormsApi", "Program.cs", "c.SwaggerDoc(\"uncalled\""));
     }
-}
 
+    [Fact]
+    public void UnreachedIndependentRegistration_DoesNotSuppressTheCheckOfThePackage()
+    {
+        // Ф11: the delegation to AddApiSwagger() and the uncalled helper are two places; each gives its warning.
+        var diagnostics = DiagnosticsOfSwaggerGenProject(
+            "builder.Services.AddApiSwagger(); static void Uncalled(IServiceCollection s) => s.AddSwaggerGen(c => c.IncludeXmlComments(\"api.xml\"));");
+
+        NotReached(diagnostics).Select(d => d.Subjects[0]).Should().BeEquivalentTo(["AddSwaggerGen", "Swashbuckle.AspNetCore.SwaggerGen"]);
+    }
+
+    [Fact]
+    public void TwoPackages_TheCheckNamesTheOneWithoutAReachedConfiguration()
+    {
+        // Ф11: AddOpenApi is reached, Swashbuckle is configured by an extension the sources do not declare.
+        var (_, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), """
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.AddOpenApi();
+            builder.Services.AddExternalSwagger();
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+            """);
+
+        NotReached(diagnostics).Should().ContainSingle(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"))
+            .Which.Subjects.Should().Equal("Swashbuckle.AspNetCore.SwaggerGen");
+    }
+}
