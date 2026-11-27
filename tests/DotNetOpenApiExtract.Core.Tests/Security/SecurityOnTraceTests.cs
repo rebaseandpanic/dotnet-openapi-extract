@@ -591,4 +591,42 @@ public class SecurityOnTraceTests
         warning.SourceLocation.Should().Be(ProgramLine(program, "// level 07"));
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityRequirementsMayComeFromFilter);
     }
+
+    [Fact]
+    public void HelperCalledWithTwoConstantsOfOneName_DefinesTheValueOfEach()
+    {
+        // ПР-7 «аргумент — в момент вызова» (Р2): two methods pass a constant of the same name and of other
+        // values to one helper; each call defines the name its constant holds.
+        var program = ProgramHeader + """
+            Setup.First(builder.Services);
+            Setup.Second(builder.Services);
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void First(IServiceCollection services)
+                {
+                    const string name = "First";
+                    Shared.Add(services, name);
+                }
+
+                public static void Second(IServiceCollection services)
+                {
+                    const string name = "Second";
+                    Shared.Add(services, name);
+                }
+            }
+
+            static class Shared
+            {
+                public static void Add(IServiceCollection services, string name) =>
+                    services.AddSwaggerGen(c => c.AddSecurityDefinition(name, Scheme("X-Shared")));
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["First", "Second"]);
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityDuplicateScheme);
+    }
 }

@@ -319,8 +319,10 @@ internal sealed class ConfigurationTrace
     private readonly IReadOnlySet<SyntaxNode> _reached;
     private readonly Lazy<ActionRunsFold> _consumed;
 
-    internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs, IReadOnlySet<SyntaxNode>? reached = null)
+    internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs, IReadOnlySet<SyntaxNode>? reached = null,
+        Microsoft.CodeAnalysis.CSharp.CSharpCompilation? compilation = null)
     {
+        Compilation = compilation;
         _reached = reached ?? new HashSet<SyntaxNode>();
         _consumed = new Lazy<ActionRunsFold>(() => new ActionRunsBuilder(this).Build(), LazyThreadSafetyMode.ExecutionAndPublication);
         Root = root;
@@ -330,6 +332,9 @@ internal sealed class ConfigurationTrace
         _readKinds = KindsAfterReads(root);
         _coveredNodes = new Lazy<IReadOnlySet<SyntaxNode>>(() => CollectNodes(root, []), LazyThreadSafetyMode.ExecutionAndPublication);
     }
+
+    /// <summary>The compilation of the sources the walk read, when there is one: the values of the arguments are bound in it.</summary>
+    public Microsoft.CodeAnalysis.CSharp.CSharpCompilation? Compilation { get; }
 
     /// <summary>The trace of a context the configuration is not read from.</summary>
     public static ConfigurationTrace Empty { get; } = new(new TracedBody(Microsoft.CodeAnalysis.CSharp.SyntaxFactory.CompilationUnit(), []), []);

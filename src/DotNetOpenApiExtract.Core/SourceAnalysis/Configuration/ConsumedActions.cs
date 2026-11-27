@@ -39,17 +39,20 @@ internal sealed record ActionRuns(TracedAction Traced, long Count, BigInteger Fi
 /// </summary>
 /// <remarks>
 /// Two runs of one action are one entry when they share the verdict and the values of their parameters: the
-/// arguments the calls on their paths pass to the parameters the values of the action read, written alike
-/// in one file. A helper called with other arguments gives entries of its own.
+/// arguments the calls on their paths pass to the parameters the values of the action read, compared by what
+/// they bind to — a constant by its value, a member or a variable by its symbol — and, when no value is
+/// established, by the argument itself (one expression of the source, read alike at each of its runs), never by
+/// its text. A helper called with other values gives entries of its own.
 /// </remarks>
 internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
 {
-    /// <summary>What a value of an action reads: a parameter still to bind, or the text it was bound to.</summary>
+    /// <summary>What a value of an action reads: a parameter still to bind, or the value it was bound to.</summary>
     internal abstract record ValueRef;
 
     private sealed record Pending(SyntaxNode Method, ParameterSyntax Parameter) : ValueRef;
 
-    private sealed record Bound(string File, string Text) : ValueRef;
+    /// <summary>A bound argument: <paramref name="Key"/> is its value, its symbol, or the argument expression itself.</summary>
+    private sealed record Bound(string Key) : ValueRef;
 
     internal sealed record Run(
         ConfigurationAction Action,
@@ -183,7 +186,7 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
                             CallPath = run.CallPath.Insert(0, call.Call),
                             Bodies = run.Bodies.Insert(0, call.Body.Node),
                             Links = call.Links.AddRange(run.Links),
-                            Values = [.. run.Values.Select(v => BindAt(v, call.Call, method))],
+                            Values = [.. run.Values.Select(v => BindAt(v, call.Call, method, trace.Compilation))],
                             First = run.First + offset,
                             Last = run.Last + offset,
                         });
@@ -228,22 +231,45 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
     }
 
     /// <summary>A value still to bind to a parameter of the callee, bound to the argument <paramref name="call"/> passes.</summary>
-    private static ValueRef BindAt(ValueRef value, SyntaxNode call, SyntaxNode? method)
+    private static ValueRef BindAt(ValueRef value, SyntaxNode call, SyntaxNode? method, Microsoft.CodeAnalysis.CSharp.CSharpCompilation? compilation)
     {
         if (value is not Pending pending || pending.Method != method || call is not InvocationExpressionSyntax invocation)
             return value;
         if (ArgumentValues.ArgumentFor(invocation, pending.Method, pending.Parameter) is not { } argument)
-            return new Bound(string.Empty, $"?{pending.Parameter.Identifier.ValueText}");
+            return new Bound($"missing\u0002{NodeKey(pending.Parameter)}");
         var stripped = ObjectView.Strip(argument);
         return stripped is IdentifierNameSyntax identifier && ArgumentValues.ParameterOf(identifier) is { } parameter
             ? new Pending(parameter.Method, parameter.Parameter)
-            : new Bound(stripped.SyntaxTree.FilePath, stripped.ToString());
+            : new Bound(ValueKey(stripped, compilation));
     }
+
+    /// <summary>
+    /// What an argument binds to: a constant by its type and value (a string the readers compute from
+    /// constants included), a member or a variable by its symbol; otherwise the expression itself.
+    /// </summary>
+    private static string ValueKey(ExpressionSyntax argument, Microsoft.CodeAnalysis.CSharp.CSharpCompilation? compilation)
+    {
+        if (compilation != null && compilation.ContainsSyntaxTree(argument.SyntaxTree))
+        {
+            var model = compilation.GetSemanticModel(argument.SyntaxTree);
+            if (model.GetConstantValue(argument) is { HasValue: true, Value: var constant })
+                return $"const\u0002{constant?.GetType().FullName}\u0002{constant}";
+            if (model.GetSymbolInfo(argument).Symbol is { Kind: SymbolKind.Field or SymbolKind.Property or SymbolKind.Local or SymbolKind.Method } symbol)
+                return $"symbol\u0002{symbol.ToDisplayString()}\u0002{string.Join(",", symbol.Locations.Select(l => $"{l.SourceTree?.FilePath}:{l.SourceSpan.Start}"))}";
+        }
+
+        // Without binding, a string the readers compute from literals and the constants of the project.
+        if (InvocationMatcher.GetStringValue(argument, compilation) is { } text)
+            return $"const\u0002{typeof(string).FullName}\u0002{text}";
+        return $"node\u0002{NodeKey(argument)}";
+    }
+
+    private static string NodeKey(SyntaxNode node) => $"{node.SyntaxTree.FilePath}:{node.SpanStart}:{node.Span.Length}";
 
     private static string Fingerprint(ImmutableArray<ValueRef> values) =>
         string.Join("\u0001", values.Select(v => v switch
         {
-            Bound bound => $"{bound.File}\u0002{bound.Text}",
+            Bound bound => bound.Key,
             Pending pending => $"@{pending.Parameter.SpanStart}:{pending.Parameter.SyntaxTree.FilePath}",
             _ => string.Empty,
         }));
