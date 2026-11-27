@@ -6,6 +6,7 @@ using DotNetOpenApiExtract.Core.Extraction;
 using DotNetOpenApiExtract.Core.Schema;
 using DotNetOpenApiExtract.Core.Documentation;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 using DotNetOpenApiExtract.Core.Validation;
 using DotNetOpenApiExtract.Core.Versioning;
 using DotNetOpenApiExtract.Core.Diagnostics;
@@ -547,6 +548,11 @@ public sealed class OpenApiDocumentBuilder
 
         // ── Source analysis (best-effort, never throws) ──────────────────────
         var sourceContext = TryBuildSourceAnalysisContext(options, loader, diagnostics);
+
+        // ── Configuration the walk reached but did not apply (ПР-9) ──────────
+        // The emitter gives one warning per unit; the bag delivers each of them.
+        foreach (var unit in ConfigurationDiagnostics.Of(sourceContext))
+            diagnostics.Report(unit);
 
         // ── Security extraction (Roslyn, best-effort, before operation loop) ──
         var securityResult = SecuritySchemeExtractor.Extract(sourceContext, diagnostics.Report);
