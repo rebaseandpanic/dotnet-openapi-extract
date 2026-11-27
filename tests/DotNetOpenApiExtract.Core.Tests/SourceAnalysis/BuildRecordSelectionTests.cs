@@ -107,10 +107,13 @@ public sealed class BuildRecordSelectionTests
     {
         using var root = PartialRoot(("Program.cs", RealProgram), ("Program.Old.cs", StrayProgram));
 
-        var (_, diagnostics) = Build(TestPaths.StrayEntryApiDll, root.Path);
+        var (document, diagnostics) = Build(TestPaths.StrayEntryApiDll, root.Path);
 
-        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SourceEntryPointAmbiguous)
-            .Which.Subjects.Should().Contain(["Program.cs", "Program.Old.cs"]);
+        SchemeNames(document).Should().Equal("Real");
+        var subjects = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SourceEntryPointAmbiguous)
+            .Which.Subjects;
+        subjects.Should().Contain(["Program.cs", "Program.Old.cs"]);
+        subjects[^1].Should().Be("Program.cs");
     }
 
     /// <summary>
