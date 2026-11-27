@@ -161,7 +161,7 @@ public class ConfigurationFormsCorpusTests
             {
                 public static SwaggerGenOptions Make() => new();
             }
-            """ + SchemeFactory;
+            """;
 
         var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
 

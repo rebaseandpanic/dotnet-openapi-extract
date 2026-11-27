@@ -107,7 +107,7 @@ public class ConditionalConfigurationTests
             {
                 public void Apply(OpenApiDocument document, DocumentFilterContext context) { }
             }
-            """ + SchemeFactory;
+            """;
 
         var (_, diagnostics) = TraceBuild.WithProgram(Dll, program);
 
@@ -187,7 +187,7 @@ public class ConditionalConfigurationTests
 
             static Holder? InfoOf(OpenApiInfo? info) => info == null ? null : new Holder(info);
             sealed record Holder(OpenApiInfo Info);
-            """ + SchemeFactory;
+            """;
 
         var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
 

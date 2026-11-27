@@ -336,7 +336,7 @@ public class SecurityOnTraceTests
             {
                 public static IServiceCollection Of(WebApplicationBuilder b) => b.Services;
             }
-            """ + SchemeFactory;
+            """;
 
         var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
 
@@ -384,7 +384,7 @@ public class SecurityOnTraceTests
                     c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("S", document)] = [] });
                 });
             }
-            """ + SchemeFactory;
+            """;
 
         var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
 
