@@ -1151,9 +1151,12 @@ public static class DocumentTagsExtractor
                 else if (member.Value.UnwrittenFailure is { } escaped)
                     ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped, known.Flags);
                 else if (!member.Value.IsObject)
-                    ReportCreation($"{owner}.{member.Name}", member.Value.Value, known.Flags);
+                    ReportCreation($"{owner}.{member.Name}", Written(member), known.Flags);
             }
         }
+
+        // The value as written at the write — parentheses and casts kept: the place and the text of the warning.
+        static ExpressionSyntax Written(ViewMember member) => member.Place is AssignmentExpressionSyntax { Right: var right } ? right : member.Value.Value;
 
         // The string fields read from a creation: a value that is neither a literal nor a constant is reported.
         void CheckValues(ObjectView creation, string owner, params (string Member, bool IsUri, string[] Flags)[] fields)
@@ -1171,7 +1174,7 @@ public static class DocumentTagsExtractor
                     ? TryExtractUriLiteral(member.Value.Value, compilation)
                     : InvocationMatcher.GetStringValue(member.Value.Value, compilation);
                 if (value == null)
-                    ReportValue($"{owner}.{member.Name}", member.Value.Value, field.Flags);
+                    ReportValue($"{owner}.{member.Name}", Written(member), field.Flags);
             }
         }
 

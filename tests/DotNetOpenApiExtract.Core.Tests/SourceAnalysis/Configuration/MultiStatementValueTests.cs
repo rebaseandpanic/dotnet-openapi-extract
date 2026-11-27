@@ -466,6 +466,26 @@ public class MultiStatementValueTests
         warning.Subjects.Should().Contain("--naming-policy");
     }
 
+    [Fact]
+    public void ValueInParenthesesOverSeveralLines_IsReportedWhereItIsWritten()
+    {
+        // ИНВ-1: the warning of a value written at the call keeps its place and its text — the parentheses included.
+        var program = InSwaggerGen("""
+            c.SwaggerDoc("v1", new OpenApiInfo
+            {
+                Version = "1",
+                Title = ( // MARK
+                    Environment.GetEnvironmentVariable("TITLE")),
+            });
+            """);
+
+        var (_, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        warning.Subjects[1].Should().StartWith("(");
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================
