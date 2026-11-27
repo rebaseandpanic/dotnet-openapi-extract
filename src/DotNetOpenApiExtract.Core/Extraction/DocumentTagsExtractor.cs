@@ -1080,6 +1080,22 @@ public static class DocumentTagsExtractor
         "--license-name", "--license-url", "--license-identifier", "--terms-of-service",
     ];
 
+    /// <summary>The CLI flags that set <paramref name="field"/> of the info instead of the source.</summary>
+    private static IEnumerable<string> FlagsOfField(string field) => field switch
+    {
+        InfoFieldTitle               => ["--title"],
+        InfoFieldDescription         => ["--description"],
+        "Version"                    => ["--version"],
+        "Summary"                    => ["--summary"],
+        "TermsOfService"             => ["--terms-of-service"],
+        InfoFieldContactName         => ["--contact-name"],
+        FieldContactEmail            => ["--contact-email"],
+        FieldContactUrl              => ["--contact-url"],
+        FieldLicenseName             => ["--license-name"],
+        FieldLicenseLink             => ["--license-url", "--license-identifier"],
+        _                            => [],
+    };
+
     /// <summary>CLI flags that set what an <c>OpenApiContact</c> from Program.cs would give.</summary>
     private static readonly string[] ContactFlags = ["--contact-name", "--contact-email", "--contact-url"];
 
@@ -1186,8 +1202,11 @@ public static class DocumentTagsExtractor
             if (declaration.Computed is { } computed)
             {
                 var place = declaration.SwaggerDoc != null ? "SwaggerDoc info" : "AddOpenApi Info";
-                if ((computed.Failure ?? computed.UnwrittenFailure) is { } failure)
+                if (computed.Failure is { } failure)
                     ReportNotComputed(place, computed, failure, InfoFlags);
+                else if (computed.UnwrittenFailure is { } escaped)
+                    // Only the fields not written again after the call are unknown: the warning names their flags.
+                    ReportNotComputed(place, computed, escaped, [.. NotComputedFields([computed]).SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
                 else if (!computed.IsObject)
                     ReportCreation(place, computed.Value, InfoFlags);
                 views = computed.Failure == null && computed.IsObject ? [computed] : [];

@@ -545,6 +545,25 @@ public class MultiStatementValueTests
         diagnostics.Where(d => d.Code == code).Select(d => d.SourceLocation).Should().Contain(ProgramLine(program, "// MARK"), TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void InfoWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfTheFieldsStillUnknown()
+    {
+        // US-5 «отказ»: the title written again is computed; the warning names the flags of the other fields only.
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            ArgumentNullException.ThrowIfNull(info); // MARK
+            info.Title = "Again";
+            c.SwaggerDoc("v1", info);
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Again");
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        warning.Subjects.Should().Contain("--version").And.NotContain("--title");
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================
