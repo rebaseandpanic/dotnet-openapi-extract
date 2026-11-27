@@ -1463,7 +1463,7 @@ internal sealed class ConfigurationWalker
                 if (OptionsBinding.Removed(surface) is { } removed && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Removal, removed,
-                        new ConfigurationLink(LinkKind.Removal, invocation, LinkReason.Removed))));
+                        new ConfigurationLink(LinkKind.Removal, invocation, LinkReason.Removed)), _links));
                 }
 
                 var saved = _links;
@@ -1478,7 +1478,7 @@ internal sealed class ConfigurationWalker
                 if (!_configurationEnded && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, null,
-                        new ConfigurationLink(LinkKind.Read, invocation, LinkReason.EarlyRead))));
+                        new ConfigurationLink(LinkKind.Read, invocation, LinkReason.EarlyRead)), _links));
                 }
                 return true;
 
@@ -1535,7 +1535,7 @@ internal sealed class ConfigurationWalker
         if (!_configurationEnded && OptionsBinding.EarlyRead(node, name, Model(node.SyntaxTree)) is { } kind)
         {
             _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, kind,
-                new ConfigurationLink(LinkKind.Read, node, LinkReason.EarlyRead))));
+                new ConfigurationLink(LinkKind.Read, node, LinkReason.EarlyRead)), _links));
         }
         return null;
     }

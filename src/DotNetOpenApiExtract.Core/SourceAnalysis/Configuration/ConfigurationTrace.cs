@@ -227,7 +227,9 @@ internal sealed record ActionEntry(ConfigurationAction Action) : TraceEntry;
 internal sealed record CallEntry(SyntaxNode Call, ImmutableList<ConfigurationLink> Links, TracedBody Body) : TraceEntry;
 
 /// <summary>An event of the body: a removal or an early read of options.</summary>
-internal sealed record EventEntry(ConfigurationEvent Event) : TraceEntry;
+/// <param name="Event">The event.</param>
+/// <param name="Links">The links from the start of the body to the event: an event under a condition may not happen.</param>
+internal sealed record EventEntry(ConfigurationEvent Event, ImmutableList<ConfigurationLink> Links) : TraceEntry;
 
 /// <summary>
 /// A body read once for a key (its node, the abstract binding of its parameters, the state it reads) and
@@ -285,12 +287,14 @@ internal sealed class ConfigurationTrace
 {
     private readonly Lazy<IReadOnlySet<SyntaxNode>> _coveredNodes;
     private readonly Dictionary<(TracedBody, OptionsKind), ConfigurationLink?[]> _removals = new(new BodyKindComparer());
+    private readonly Dictionary<ConfigurationEvent, ConfigurationLink> _eventLinks;
 
     internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs)
     {
         Root = root;
         AttributedInputs = attributedInputs;
         Events = CollectEvents(root).ToList();
+        _eventLinks = EffectiveEventLinks(root);
         _coveredNodes = new Lazy<IReadOnlySet<SyntaxNode>>(() => CollectNodes(root, []), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -358,10 +362,59 @@ internal sealed class ConfigurationTrace
     }
 
     /// <summary>The first early read of the options of <paramref name="action"/>, if any (ПР-7).</summary>
+    /// <remarks>
+    /// The link given is the decisive one of the read on its own path: the condition the read stands
+    /// under, when every place it is reached from is conditional, else the read itself.
+    /// </remarks>
     internal ConfigurationLink? EarlyReadOf(ConfigurationAction action) =>
         action.Options is { } options
-            ? Events.FirstOrDefault(e => e.Kind == LinkKind.Read && (e.Options == null || e.Options == options.Kind))?.Link
+            && Events.FirstOrDefault(e => e.Kind == LinkKind.Read && (e.Options == null || e.Options == options.Kind)) is { } read
+            ? _eventLinks.GetValueOrDefault(read, read.Link)
             : null;
+
+    /// <summary>
+    /// The decisive link of each event on its own path (ПР-9): the failing link of the highest priority
+    /// before it, from the entry point, over the places it is reached from — the event itself when one
+    /// of them reaches it unconditionally. Each body is visited once per decisive prefix.
+    /// </summary>
+    private static Dictionary<ConfigurationEvent, ConfigurationLink> EffectiveEventLinks(TracedBody root)
+    {
+        var result = new Dictionary<ConfigurationEvent, ConfigurationLink>();
+        var visited = new HashSet<(TracedBody, ConfigurationLink?)>(new VisitComparer());
+        void Visit(TracedBody body, ConfigurationLink? prefix)
+        {
+            if (!body.HasEvents || !visited.Add((body, prefix)))
+                return;
+            foreach (var entry in body.Entries)
+            {
+                switch (entry)
+                {
+                    case EventEntry { Event: var e } eventEntry:
+                        var path = LinkProof.Better(prefix, LinkProof.Decisive(eventEntry.Links));
+                        var effective = path ?? e.Link;
+                        // A place that reaches the event unconditionally decides: the event happens.
+                        if (!result.TryGetValue(e, out var known) || known.Failure != e.Link.Failure && path == null)
+                            result[e] = effective;
+                        break;
+                    case CallEntry call:
+                        Visit(call.Body, LinkProof.Better(prefix, LinkProof.Decisive(call.Links)));
+                        break;
+                }
+            }
+        }
+
+        Visit(root, null);
+        return result;
+    }
+
+    private sealed class VisitComparer : IEqualityComparer<(TracedBody Body, ConfigurationLink? Prefix)>
+    {
+        public bool Equals((TracedBody Body, ConfigurationLink? Prefix) x, (TracedBody Body, ConfigurationLink? Prefix) y) =>
+            ReferenceEquals(x.Body, y.Body) && Equals(x.Prefix, y.Prefix);
+
+        public int GetHashCode((TracedBody Body, ConfigurationLink? Prefix) obj) =>
+            HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Body), obj.Prefix);
+    }
 
     /// <summary>
     /// The first removal of <paramref name="kind"/> after entry <paramref name="index"/> of <paramref name="body"/>,
@@ -385,8 +438,11 @@ internal sealed class ConfigurationTrace
         {
             next = body.Entries[j] switch
             {
-                EventEntry { Event: { Kind: LinkKind.Removal } removal } when removal.Options == kind => removal.Link,
-                CallEntry { Body: { HasEvents: true } callee } when FirstIn(callee, kind) is { } inner => inner,
+                // The removal on its own path: a removal under a condition is decided by the condition.
+                EventEntry { Event: { Kind: LinkKind.Removal } removal } eventEntry when removal.Options == kind =>
+                    LinkProof.Better(LinkProof.Decisive(eventEntry.Links), removal.Link),
+                CallEntry { Body: { HasEvents: true } callee } call when FirstIn(callee, kind) is { } inner =>
+                    LinkProof.Better(LinkProof.Decisive(call.Links), inner),
                 _ => next,
             };
             suffix[j] = next;

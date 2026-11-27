@@ -250,4 +250,33 @@ public class OptionsBindingTests
 
         notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// branch"), "conditional")]);
     }
+
+    [Fact]
+    public void RemovalAndEarlyReadUnderACondition_AreDecidedByTheCondition()
+    {
+        // ПР-9: the decisive link is the one of the highest priority; a RemoveAll or an early read that
+        // runs only under a condition puts its warning on that condition, not on the removal or the read.
+        var program = """
+            using Microsoft.Extensions.DependencyInjection.Extensions;
+            using Microsoft.Extensions.Options;
+            using Microsoft.OpenApi;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var flag = builder.Environment.IsDevelopment();
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_Before", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-P" }));
+            if (flag) { builder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>(); } // removal branch
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true);
+            if (flag) { _ = builder.Services.BuildServiceProvider(); } // read branch
+            builder.Build().Run();
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Feature, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// removal branch"), "security", "conditional"),
+            (ProgramLine(program, "// read branch"), "json", "conditional"),
+        ]);
+    }
 }
