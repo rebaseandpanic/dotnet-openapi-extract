@@ -1437,6 +1437,13 @@ public static class SecuritySchemeExtractor
         var scopes = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var entry in resolved.Entries)
         {
+            // An entry the walk did not compute (written under a condition) keeps the scheme out at its write.
+            if ((entry.Key?.Failure ?? entry.Value?.Failure) is { } failed)
+            {
+                issues.NotComputed(failed);
+                return null;
+            }
+
             if (entry is not { Key: { } key, Value: { } description }
                 || key.Failure != null || description.Failure != null
                 || InvocationMatcher.GetStringValue(issues.Scalar(key), compilation) is not { } scope

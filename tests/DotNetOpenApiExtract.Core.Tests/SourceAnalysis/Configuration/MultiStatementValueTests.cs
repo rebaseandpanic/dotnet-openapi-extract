@@ -432,6 +432,27 @@ public class MultiStatementValueTests
             [("admin", "Administration"), ("read", "Read access"), ("write", "Write access")]);
     }
 
+    [Fact]
+    public void ScopeWrittenOnlyUnderACondition_KeepsTheSchemeOut_AtItsWrite()
+    {
+        // US-5 «отказ»: the warning stands where the value stopped being known.
+        var program = InSwaggerGen("""
+            var scopes = new Dictionary<string, string> { ["read"] = "Read access" };
+            if (flag) scopes["write"] = "Write access"; // MARK
+            c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.OAuth2,
+                Flows = new OpenApiOAuthFlows { Implicit = new OpenApiOAuthFlow { AuthorizationUrl = new Uri("https://login.example.com/authorize"), Scopes = scopes } },
+            });
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.At(document, "/components/securitySchemes/OAuth").Should().BeNull();
+        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic)
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+    }
+
     // =========================================================================
     // M079 · US-5 «отказ», R-12
     // =========================================================================
