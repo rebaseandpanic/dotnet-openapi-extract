@@ -30,7 +30,7 @@ internal sealed record LinkOutcome(bool Proved, LinkReason? Reason = null, bool 
 /// <item>The link binds to a symbol: the semantic decision for its kind stands, and nothing revises it.</item>
 /// <item>The link has no symbol: a positive syntactic proof by the rules of its kind (the surface by its
 /// name on a traced receiver, one declaration of the project for a call, the traced origin of options).
-/// A link proved so is proved whatever the binding status.</item>
+/// A link proved so — or proved so to lead elsewhere — is decided whatever the binding status.</item>
 /// <item>The rest is not proved. Its reason is «binding» when a compiler error of the binding class is
 /// attributed to its place (the link, its receiver chain, the provenance of its receiver) or the
 /// compilation with the full references was not built; otherwise the reason of its kind.</item>
@@ -76,8 +76,10 @@ internal static class LinkProof
     {
         if (bySymbol is { } symbolic)
             return Of(kind, node, symbolic);
-        if (bySyntax.Proved)
-            return Proved(kind, node);
+        // A positive syntactic decision stands: proved, or proved to lead elsewhere (new ServiceCollection(),
+        // another constant options name). Binding explains only what the syntax could not decide.
+        if (bySyntax.Proved || bySyntax.Foreign)
+            return Of(kind, node, bySyntax);
 
         var (attributed, input) = bindingInput();
         return attributed
