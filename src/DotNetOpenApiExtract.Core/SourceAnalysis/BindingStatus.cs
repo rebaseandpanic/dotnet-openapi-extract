@@ -20,7 +20,10 @@ internal enum BindingInputKind
     /// <summary>The implicit <c>using</c> file is a document of the PDB but is not on disk.</summary>
     ImplicitUsingsFileMissing,
 
-    /// <summary>The compilation with the full reference set could not be built.</summary>
+    /// <summary>A resolved reference could not be read when the compilation was created; it was left out.</summary>
+    ReferenceNotRead,
+
+    /// <summary>The compilation with the resolved references could not be created.</summary>
     CompilationNotBuilt,
 }
 
@@ -95,12 +98,14 @@ internal sealed class BindingStatus
     /// <summary>
     /// The status of a compilation of <paramref name="record"/>'s files against <paramref name="resolution"/>:
     /// the inputs of the resolution, a missing implicit <c>using</c> file of a build that uses one, a
-    /// compilation not built with the full reference set, and the binding
+    /// resolved reference that could not be read (<paramref name="unreadReferences"/>, by assembly name), a
+    /// compilation not created with the resolved references, and the binding
     /// errors of <paramref name="compilation"/>.
     /// </summary>
     internal static BindingStatus Of(
         AssemblyResolution resolution,
         BuildRecord record,
+        IReadOnlyList<string> unreadReferences,
         bool fullCompilationBuilt,
         Compilation compilation)
     {
@@ -123,6 +128,9 @@ internal sealed class BindingStatus
             if (missing.EndsWith(GlobalUsingsSuffix, StringComparison.OrdinalIgnoreCase))
                 inputs.Add(new BindingInput(Path.GetFileName(missing), BindingInputKind.ImplicitUsingsFileMissing));
         }
+
+        foreach (var reference in unreadReferences)
+            inputs.Add(new BindingInput(reference, BindingInputKind.ReferenceNotRead));
 
         if (!fullCompilationBuilt)
             inputs.Add(new BindingInput(FullCompilationName, BindingInputKind.CompilationNotBuilt));

@@ -105,8 +105,9 @@ public static class SourceCompiler
     /// </summary>
     /// <remarks>
     /// Unknown symbols compile with an empty set, unknown language version with the latest one, as the
-    /// public forms do. When the compilation with the full reference set cannot be built, the files are
-    /// compiled against the core library only, as by the public forms, and the binding status says so.
+    /// public forms do. A resolved reference that cannot be read is left out and named in the binding
+    /// status. Only when no compilation can be created with the resolved references are the files compiled
+    /// against the core library alone, as by the public forms, and the binding status says so.
     /// </remarks>
     /// <param name="sourceRoot">The root directory of the project.</param>
     /// <param name="record">The build record giving the files and the parse options.</param>
@@ -148,22 +149,39 @@ public static class SourceCompiler
             hasEntryPoint ? OutputKind.ConsoleApplication : OutputKind.DynamicallyLinkedLibrary,
             nullableContextOptions: NullableContextOptions.Enable);
 
+        // A resolved reference that can no longer be read (removed or locked since the resolution) is left
+        // out on its own and recorded as a binding input; the other references stay.
+        var references = new List<MetadataReference>();
+        var unreadReferences = new List<string>();
+        foreach (var assembly in resolution.Assemblies)
+        {
+            if (string.Equals(assembly.Path, resolution.TargetPath, StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                references.Add(MetadataReference.CreateFromFile(assembly.Path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+            {
+                unreadReferences.Add(assembly.Name.Name ?? Path.GetFileNameWithoutExtension(assembly.Path));
+            }
+        }
+
+        // The core-library-only references are the fallback only when no compilation can be created
+        // with the resolved ones.
         CSharpCompilation compilation;
         var fullCompilationBuilt = true;
         try
         {
-            var references = resolution.ReferencePaths
-                .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
-                .ToList();
             compilation = CSharpCompilation.Create(Path.GetFileName(sourceRoot), syntaxTrees, references, options);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or ArgumentException)
+        catch (ArgumentException)
         {
             fullCompilationBuilt = false;
             compilation = CSharpCompilation.Create(Path.GetFileName(sourceRoot), syntaxTrees, BuildMinimalReferences(), options);
         }
 
-        var binding = BindingStatus.Of(resolution, record, fullCompilationBuilt, compilation);
+        var binding = BindingStatus.Of(resolution, record, unreadReferences, fullCompilationBuilt, compilation);
         return new SourceCompilationResult(sourceRoot, compilation, syntaxTrees, binding);
     }
 
