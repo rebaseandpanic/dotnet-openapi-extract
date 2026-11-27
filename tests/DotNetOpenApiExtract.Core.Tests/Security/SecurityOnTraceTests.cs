@@ -657,4 +657,23 @@ public class SecurityOnTraceTests
 
         TraceBuild.SchemeNames(document).Should().Equal("ApiKey");
     }
+
+    [Fact]
+    public void UnreadRegistrationRemovedBeforeADefinition_LeavesTheNameKnown()
+    {
+        // ПР-5, ПР-6 (Р6): RemoveAll takes the registration whose writes are not seen out of the options before
+        // the readable one is made; it cannot define S, which stays.
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("Other", Scheme("X-Other"));
+            configure = c => c.AddSecurityDefinition("S", Scheme("X-Other"));
+            builder.Services.AddSwaggerGen(configure);
+            builder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("S", Scheme("X-S")));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be("X-S");
+    }
 }

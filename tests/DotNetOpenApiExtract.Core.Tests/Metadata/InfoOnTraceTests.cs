@@ -167,4 +167,23 @@ public class InfoOnTraceTests
         TraceBuild.Text(document, "/info/title").Should().Be("Declared");
         TraceBuild.At(document, "/info/description").Should().BeNull();
     }
+
+    [Fact]
+    public void UnreadRegistrationRemovedBeforeTheFirstDeclaration_LeavesTheChoiceKnown()
+    {
+        // ПР-5, ПР-6 (Р6): the registration whose writes are not seen is removed before the readable one; it
+        // cannot declare the first document, so the title of the declared one is written.
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            Action<SwaggerGenOptions> configure = c => c.SwaggerDoc("other", new OpenApiInfo { Title = "Other", Version = "1" });
+            configure = c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Unseen", Version = "1" });
+            builder.Services.AddSwaggerGen(configure);
+            builder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Declared", Version = "1" }));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Declared");
+    }
 }

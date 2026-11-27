@@ -65,7 +65,7 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
         BigInteger First,
         BigInteger Last);
 
-    private sealed record RunKey(ConfigurationAction Action, (LinkReason? Reason, bool Foreign) Verdict, bool Removed, string Values);
+    private sealed record RunKey(ConfigurationAction Action, (LinkReason? Reason, bool Foreign) Verdict, LinkReason? Removal, bool Removed, string Values);
 
     /// <summary>An entry of the sequence of a visited body: one of its runs, or the runs of a body it calls.</summary>
     internal abstract record Item;
@@ -86,7 +86,10 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
     {
         var root = Visit(trace.Root, (null, false), ImmutableDictionary<OptionsKind, ConfigurationLink>.Empty);
         var runs = root.Runs.Select(r => new ActionRuns(Materialize(r), r.Count, r.First, r.Last)).ToList();
-        return new ActionRunsFold(root, runs, SizeOf(trace.Root));
+        // An unconditional RemoveAll / Replace after a run takes it out of the options (ПР-5): it cannot run,
+        // so it neither wins nor makes a value unknown (ПР-6). A removal under a condition keeps it, unapplied.
+        var removed = root.Runs.Select(r => r.Removal?.Failure == LinkReason.Removed).ToList();
+        return new ActionRunsFold(root, runs, removed, SizeOf(trace.Root));
     }
 
     /// <summary>The number of entries of every body the trace holds, each body counted once.</summary>
@@ -129,7 +132,7 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
     private Visited Visit(TracedBody body, (LinkReason? Reason, bool Foreign) prefix, ImmutableDictionary<OptionsKind, ConfigurationLink> after)
     {
         var relevant = after.Where(r => body.OptionsKinds.Contains(r.Key)).ToImmutableDictionary();
-        var key = (body, prefix, string.Join(",", relevant.Keys.Order()));
+        var key = (body, prefix, string.Join(",", relevant.OrderBy(r => r.Key).Select(r => $"{r.Key}:{r.Value.Failure}")));
         if (_memo.TryGetValue(key, out var known))
             return known;
 
@@ -138,7 +141,8 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
         var items = ImmutableArray.CreateBuilder<Item>();
         int Add(Run run)
         {
-            var runKey = new RunKey(run.Action, VerdictClass(run.Links), run.Removal != null, Fingerprint(run.Values));
+            // The removal after the run by its reason: a certain removal takes the run out, one under a condition does not.
+            var runKey = new RunKey(run.Action, VerdictClass(run.Links), run.Removal?.Failure, run.Removal != null, Fingerprint(run.Values));
             if (runs.TryGetValue(runKey, out var index))
             {
                 var existing = order[index];
@@ -292,17 +296,22 @@ internal sealed class ActionRunsFold
 {
     private readonly ActionRunsBuilder.Visited _root;
     private readonly IReadOnlyList<ActionRuns> _runs;
+    private readonly IReadOnlyList<bool> _removed;
     private readonly long _size;
 
-    internal ActionRunsFold(ActionRunsBuilder.Visited root, IReadOnlyList<ActionRuns> runs, long size)
+    internal ActionRunsFold(ActionRunsBuilder.Visited root, IReadOnlyList<ActionRuns> runs, IReadOnlyList<bool> removed, long size)
     {
         _root = root;
         _runs = runs;
+        _removed = removed;
         _size = size;
-        Runs = runs.OrderBy(r => r.First).ToList();
+        Runs = runs.Where((_, i) => !removed[i]).OrderBy(r => r.First).ToList();
     }
 
-    /// <summary>The runs of the actions of the trace, ordered by their first run.</summary>
+    /// <summary>
+    /// The runs of the actions of the trace a consumer reads, ordered by their first run: every run but those
+    /// an unconditional removal of their options after them takes out (ПР-5), which cannot run at all.
+    /// </summary>
     public IReadOnlyList<ActionRuns> Runs { get; }
 
     /// <summary>Whether <paramref name="runs"/> runs at most as many times as the bodies of the trace hold entries all together.</summary>
@@ -321,7 +330,7 @@ internal sealed class ActionRunsFold
         var selected = new HashSet<int>();
         for (var i = 0; i < _runs.Count; i++)
         {
-            if (!select(_runs[i]))
+            if (_removed[i] || !select(_runs[i]))
                 continue;
             if (_runs[i].Count > _size)
                 return new ExecutionOrder(null, _runs[i], PlaceOf(i));
