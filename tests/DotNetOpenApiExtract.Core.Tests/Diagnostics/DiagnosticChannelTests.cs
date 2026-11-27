@@ -90,8 +90,8 @@ public class DiagnosticChannelTests
             ExtractionDiagnosticCodes.MediaTypesNonLiteralContentType, null, ["ProducesAttribute"]),
         new ChannelCase("non-literal JSON options setting",
             """
-            JsonNamingPolicy? policy = null;
-            builder.Services.ConfigureHttpJsonOptions(o => { o.SerializerOptions.PropertyNamingPolicy = policy; });
+            builder.Services.ConfigureHttpJsonOptions(o => { o.SerializerOptions.PropertyNamingPolicy = Load(); });
+            static JsonNamingPolicy? Load() => null;
             """,
             ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting, null, ["PropertyNamingPolicy"]),
         new ChannelCase("untyped JSON converter",
