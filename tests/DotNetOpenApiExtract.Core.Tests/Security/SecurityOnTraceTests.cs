@@ -432,4 +432,24 @@ public class SecurityOnTraceTests
 
         TraceBuild.SchemeNames(document).Should().Contain("Before").And.NotContain("S");
     }
+
+    [Fact]
+    public void SchemeLeftUnknown_IsNotParsed_AndDoesNotStopTheDocument()
+    {
+        // ПР-6 (Ф5): the conditional S comes first, so S is unknown; the unconditional OpenID Connect S without
+        // its URL would be an error of extraction, but it is not in the document.
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                if (flag) { c.AddSecurityDefinition("S", Scheme("X-S")); }
+                c.AddSecurityDefinition("S", new OpenApiSecurityScheme { Type = SecuritySchemeType.OpenIdConnect });
+                c.AddSecurityDefinition("Kept", Scheme("X-Kept"));
+            });
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("Kept");
+    }
 }

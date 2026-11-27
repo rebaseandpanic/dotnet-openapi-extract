@@ -255,11 +255,14 @@ public static class SecuritySchemeExtractor
                 continue;
             }
 
+            // A name ПР-6 already left unknown is not parsed: its scheme is not written, and an error of a
+            // declaration that is not in the document must not stop the document.
+            if (decided.TryGetValue(name!, out var known) && known == null)
+                continue;
+
             locations.TryAdd(name!, where);
             var scheme = TryParseSecurityScheme(view, name!, compilation, e => ArgumentValues.Resolve(e, traced.CallPath),
                 out var notStatic, out var invalidUri, out var skippedFields);
-            if (decided.TryGetValue(name!, out var known) && known == null)
-                continue;
 
             if (notStatic)
             {
