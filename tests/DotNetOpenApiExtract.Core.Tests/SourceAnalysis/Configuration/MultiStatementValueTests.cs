@@ -281,6 +281,55 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Equal(expected);
     }
 
+    [Fact]
+    public void HelperDeclaringTwoDocuments_GivesEachItsOwnName_AndTheFirstOnlyItsFields()
+    {
+        // US-5 «через метод», table of consumers: the document built is v1; v2's description is never its field.
+        var program = InSwaggerGen("""
+            Docs.Declare(c, "v1", new OpenApiInfo { Title = "A" });
+            Docs.Declare(c, "v2", new OpenApiInfo { Title = "B", Description = "Of v2" });
+            """, """
+            static class Docs
+            {
+                public static void Declare(SwaggerGenOptions c, string name, OpenApiInfo info) => c.SwaggerDoc(name, info);
+            }
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+        TraceBuild.At(document, "/info/description").Should().BeNull();
+    }
+
+    [Fact]
+    public void HelperRegisteringTwoOpenApiDocuments_GivesEachTransformerTheNameOfItsRegistration()
+    {
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            Docs.Register(builder.Services, "v1", new OpenApiInfo { Title = "A" });
+            Docs.Register(builder.Services, "v2", new OpenApiInfo { Title = "B", Description = "Of v2" });
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Register(IServiceCollection services, string name, OpenApiInfo info) =>
+                    services.AddOpenApi(name, o => o.AddDocumentTransformer((document, context, ct) =>
+                    {
+                        document.Info = info;
+                        return Task.CompletedTask;
+                    }));
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+        TraceBuild.At(document, "/info/description").Should().BeNull();
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================

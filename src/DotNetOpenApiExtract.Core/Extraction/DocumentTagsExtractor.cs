@@ -308,12 +308,15 @@ public static class DocumentTagsExtractor
                             // An unapplied registration whose writes are not seen may declare a document and set any field.
                             || a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen or OptionsKind.OpenApi }, Verdict.Kind: VerdictKind.NotApplied }))
             .ToList();
-        // The views of the arguments of each declaration, by its call: SwaggerDoc, AddOpenApi.
-        var viewsOf = new Dictionary<SyntaxNode, IReadOnlyList<ObjectView>>();
-        foreach (var traced in context.Trace.ConsumedActions)
+        // The registrations of AddOpenApi, each run with the views of its own arguments: a transformer takes the name
+        // of the run of its registration on its own call path.
+        var registrations = actions.Where(a => a.Action is { Kind: ActionKind.Call, Name: "AddOpenApi" }).ToList();
+        IReadOnlyList<ObjectView> ViewsOf(ActionRuns traced, InvocationExpressionSyntax declaration)
         {
-            if (traced.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" })
-                viewsOf.TryAdd(traced.Action.Node, traced.Action.View);
+            if (traced.Action.Node == declaration)
+                return traced.Action.View;
+            var runs = registrations.Where(r => r.Action.Node == declaration && r.CallPath.SequenceEqual(traced.CallPath)).ToList();
+            return runs.Count == 1 ? runs[0].Action.View : [];
         }
         var ordered = actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
             .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
@@ -332,7 +335,7 @@ public static class DocumentTagsExtractor
                 return null;
             // The name as the walk computed it at the declaration: a variable in its value, a captured one in its
             // last value (ПР-7), a member of an object it follows; a name written at the call as written.
-            var views = viewsOf.GetValueOrDefault(declaration) ?? [];
+            var views = ViewsOf(traced, declaration);
             string? Name(ExpressionSyntax argument)
             {
                 var stripped = ObjectView.Strip(argument);
