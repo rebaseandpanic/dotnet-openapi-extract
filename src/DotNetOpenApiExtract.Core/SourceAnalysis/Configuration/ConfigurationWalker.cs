@@ -1280,7 +1280,8 @@ internal sealed class ConfigurationWalker
             {
                 // Declarations of the project have its name and form, but none fits its arguments: the call is
                 // not proved (ПР-8), and no body is read.
-                if (!handsOn || !_targets.HasDeclarationOfItsForm(invocation.Expression))
+                // The configuration reaches it as an argument or as its receiver (an extension x.M(…) on traced options).
+                if (!_targets.HasDeclarationOfItsForm(invocation.Expression))
                     return false;
                 EvalArguments(invocation, delegates: false);
                 RecordWith(new ConfigurationLink(LinkKind.Call, invocation, LinkReason.AmbiguousDeclarations), invocation, name,

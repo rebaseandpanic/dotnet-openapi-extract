@@ -308,6 +308,12 @@ public class ConfigurationFormsCorpusTests
         builder.Build().Run();
         static class Extra { public static void AddTestScheme(SwaggerGenOptions c) => c.AddSecurityDefinition("Extra", Scheme("X-Extra")); }
         """,
+        // an extension on the options with an extra argument: no declaration fits (Ф13)
+        """
+        builder.Services.AddSwaggerGen(c => c.AddTestScheme("too", "many")); // call
+        builder.Build().Run();
+        static class Receiver { public static void AddTestScheme(this SwaggerGenOptions c) => c.AddSecurityDefinition("Receiver", Scheme("X-Receiver")); }
+        """,
         // two declarations fit
         """
         builder.Services.AddSwaggerGen(c => c.AddTestScheme()); // call
@@ -325,7 +331,7 @@ public class ConfigurationFormsCorpusTests
 
         var (document, diagnostics) = TraceBuild.WithProgramWithoutPdb(Dll, program);
 
-        TraceBuild.SchemeNames(document).Should().NotContain(["Extra", "First", "Second"]);
+        TraceBuild.SchemeNames(document).Should().NotContain(["Extra", "First", "Second", "Receiver"]);
         diagnostics.NotApplied().Should().ContainSingle(TraceBuild.Seen(diagnostics)).Which.SourceLocation.Should().Be(ProgramLine(program, "// call"));
         diagnostics.ReferencesIncomplete().SelectMany(d => d.Subjects).Should().NotContain("AddSecurityDefinition");
     }
