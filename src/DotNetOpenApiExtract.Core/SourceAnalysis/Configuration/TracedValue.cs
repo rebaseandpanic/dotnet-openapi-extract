@@ -97,3 +97,9 @@ internal sealed record ServiceProviderValue(Provenance? From) : TracedValue
 /// reading its value reads that object, not the options of the host.
 /// </summary>
 internal sealed record DetachedOptionsValue : TracedValue;
+
+/// <summary>
+/// The document a built-in document transformer of <c>AddOpenApi</c> receives: an assignment of its
+/// <c>Info</c> is an action of the info of the document <paramref name="Ref"/> registers.
+/// </summary>
+internal sealed record TransformedDocumentValue(OptionsRef Ref) : TracedValue;

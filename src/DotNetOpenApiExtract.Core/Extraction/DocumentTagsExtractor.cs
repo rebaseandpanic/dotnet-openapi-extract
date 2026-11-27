@@ -3,6 +3,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using DotNetOpenApiExtract.Core.Diagnostics;
 using DotNetOpenApiExtract.Core.SourceAnalysis;
+using DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 using static DotNetOpenApiExtract.Core.SourceAnalysis.TypeSyntaxHelper;
 
 namespace DotNetOpenApiExtract.Core.Extraction;
@@ -118,15 +119,29 @@ public sealed class DocumentTagsExtractionResult
 }
 
 /// <summary>
-/// Scans a Roslyn <see cref="SourceAnalysisContext"/> for document-level tag metadata
-/// (descriptions and externalDocs links) and root-level externalDocs registered via
-/// <c>AddSwaggerGen(c =&gt; ...)</c> or <c>AddOpenApi(o =&gt; ...)</c>.
+/// Reads the document-level metadata of the source: the info and the root-level <c>externalDocs</c> of the
+/// document the configuration declares first, from the one trace of the configuration (the entry point,
+/// the methods of the project it calls, a startup type, options classes), and the tags <c>AddTag</c>
+/// registers in the entry point.
 /// </summary>
 /// <remarks>
-/// All analysis is purely syntactic. Complex patterns (e.g. variables, configuration
-/// accessors) are skipped silently. Best-effort: if main <c>AddTag(...)</c> patterns are
-/// parseable, the result is populated; otherwise an empty result is returned without
-/// throwing.
+/// <para>
+/// A document is declared by <c>SwaggerDoc</c> on the options of <c>AddSwaggerGen</c> or by
+/// <c>AddOpenApi</c>, in the order the options apply them (every <c>Configure</c> in execution order, then
+/// every <c>PostConfigure</c>). The document built is the first one declared; a Swashbuckle document and an
+/// ASP.NET Core document are different documents even under the same name. A declaration the trace does
+/// not apply that could have been the first one (it comes before the first applied declaration and may
+/// name another document) makes the choice unknown: no info field is taken from the source.
+/// </para>
+/// <para>
+/// Each field of the info comes from the first declaration of the document built that sets it — the
+/// <c>OpenApiInfo</c> of <c>SwaggerDoc</c>, or the <c>document.Info = new OpenApiInfo { … }</c> of a
+/// built-in document transformer of <c>AddOpenApi</c>. An unapplied declaration of that document before
+/// the first applied value of a field makes that field unknown; after it, it changes nothing. The warning
+/// of an unapplied declaration, and of a transformer form that is not read (a write into the existing
+/// info, a transformer type or instance), comes from the emitter of the configuration. Values are read
+/// from literals and in-project constants; others are reported (<c>document.metadata-not-static</c>).
+/// </para>
 /// </remarks>
 public static class DocumentTagsExtractor
 {
@@ -138,8 +153,6 @@ public static class DocumentTagsExtractor
 
     /// <summary>Key of <see cref="DocumentTagsExtractionResult.InfoSourceLocations"/> for <c>Contact.Name</c>.</summary>
     public const string InfoFieldContactName = "Contact.Name";
-
-    private static readonly string[] SwaggerDocMethodNames = { "SwaggerDoc", "AddOpenApi" };
 
     /// <summary>
     /// Scans the Roslyn source context for document-level tag registrations and
@@ -166,13 +179,10 @@ public static class DocumentTagsExtractor
             return new DocumentTagsExtractionResult();
 
         var compilation = context.CompilationResult?.Compilation;
-        var builtDocumentCalls = BuiltDocumentDeclarations(context, compilation);
-        ReportUnreadMetadata(context, builtDocumentCalls, onDiagnostic);
+        var built = BuiltDocument(context, compilation);
+        ReportUnreadMetadata(context, built.Applied, onDiagnostic);
 
         var tagsByName = new Dictionary<string, TagMetadata>(StringComparer.Ordinal);
-        string? rootExternalDocsUrl = null;
-        string? rootExternalDocsDesc = null;
-        InfoMetadata infoMetadata = new();
 
         // ── 1. AddTag(new OpenApiTag { ... }) ─────────────────────────────────
         foreach (var invocation in InvocationMatcher.FindInvocations(context, "AddTag"))
@@ -193,26 +203,44 @@ public static class DocumentTagsExtractor
             }
         }
 
-        // ── 2. Info and root-level externalDocs from SwaggerDoc / AddOpenApi ──
-        // Only the calls that declare the document built, in source order: field by field, the first call that
-        // sets a field first. Another document's info never fills a field of this one.
-        foreach (var invocation in builtDocumentCalls)
+        // ── 2. Info and root-level externalDocs of the document built ─────────
+        // Field by field, the first declaration that sets a field first; another document's info never
+        // fills a field of this one. An unapplied declaration before the first value of a field makes it unknown.
+        string? rootExternalDocsUrl = null;
+        string? rootExternalDocsDesc = null;
+        InfoMetadata infoMetadata = new();
+        var unknown = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var contribution in built.Contributions)
         {
-            var (url, desc) = TryExtractRootExternalDocs(invocation, compilation);
+            var creations = contribution.Creations.ToList();
+            var (url, desc) = RootExternalDocs(creations, compilation);
+            var metadata = TryExtractInfoMetadata(creations, compilation, context.CompilationResult?.SourceRoot);
+            if (!contribution.Applied)
+            {
+                var fields = contribution.Fields ?? FieldsOf(metadata, url, desc);
+                foreach (var field in fields)
+                {
+                    if (!IsSet(field, infoMetadata, rootExternalDocsUrl, rootExternalDocsDesc))
+                        unknown.Add(field);
+                }
+                continue;
+            }
+
             if (!string.IsNullOrWhiteSpace(url))
             {
                 rootExternalDocsUrl ??= url;
                 rootExternalDocsDesc ??= desc;
             }
 
-            infoMetadata = infoMetadata.OrElse(TryExtractInfoMetadata(invocation, compilation, context.CompilationResult?.SourceRoot));
+            infoMetadata = infoMetadata.OrElse(metadata);
         }
 
+        infoMetadata = infoMetadata.Without(unknown);
         return new DocumentTagsExtractionResult
         {
             TagsByName = tagsByName,
-            ExternalDocsUrl = rootExternalDocsUrl,
-            ExternalDocsDescription = rootExternalDocsDesc,
+            ExternalDocsUrl = unknown.Contains(FieldExternalDocsUrl) ? null : rootExternalDocsUrl,
+            ExternalDocsDescription = unknown.Contains(FieldExternalDocsUrl) || unknown.Contains(FieldExternalDocsDescription) ? null : rootExternalDocsDesc,
             InfoSummary = infoMetadata.Summary,
             License = infoMetadata.License,
             InfoTitle = infoMetadata.Title,
@@ -221,38 +249,171 @@ public static class DocumentTagsExtractor
             Contact = infoMetadata.Contact,
             TermsOfService = infoMetadata.TermsOfService,
             InfoSourceLocations = infoMetadata.Locations ?? new Dictionary<string, string>(StringComparer.Ordinal),
-            InfoSourceMethod = builtDocumentCalls.Count > 0 ? InvocationMatcher.GetSimpleMethodName(builtDocumentCalls[0].Expression) : null,
+            InfoSourceMethod = built.Method,
         };
     }
 
+    // ──────────────────────────────────────────────────────────────────────────
+    // The document built and its declarations
+    // ──────────────────────────────────────────────────────────────────────────
+
+    private const string FieldExternalDocsUrl = "ExternalDocs.Url";
+    private const string FieldExternalDocsDescription = "ExternalDocs.Description";
+    private const string FieldLicenseName = "License.Name";
+    private const string FieldLicenseLink = "License.Link";
+    private const string FieldContactEmail = "Contact.Email";
+    private const string FieldContactUrl = "Contact.Url";
+
+    /// <summary>Every field a declaration can set, for one whose info is not read.</summary>
+    private static readonly string[] AllFields =
+    [
+        InfoFieldTitle, InfoFieldDescription, "Version", "Summary", "TermsOfService",
+        InfoFieldContactName, FieldContactEmail, FieldContactUrl, FieldLicenseName, FieldLicenseLink,
+        FieldExternalDocsUrl, FieldExternalDocsDescription,
+    ];
+
     /// <summary>
-    /// The <c>SwaggerDoc</c> / <c>AddOpenApi</c> calls that declare the document built — the first one declared
-    /// in source order — in source order. Two calls of one chain (<c>AddOpenApi("a").AddOpenApi("b")</c>) are
-    /// ordered by their argument lists. A Swashbuckle document and an ASP.NET Core document are different
-    /// documents even under the same name; ASP.NET Core compares its names in lower case.
+    /// What one declaration of the document built gives: whether it is applied, the <c>OpenApiInfo</c>
+    /// creations it carries, and, for an unapplied one whose info is not read, the fields it may set.
     /// </summary>
-    private static IReadOnlyList<InvocationExpressionSyntax> BuiltDocumentDeclarations(
-        SourceAnalysisContext context, CSharpCompilation? compilation)
+    private sealed record Contribution(bool Applied, IEnumerable<BaseObjectCreationExpressionSyntax> Creations, IReadOnlyList<string>? Fields);
+
+    /// <summary>
+    /// The document built: the method that declares it, its contributions in the order of application,
+    /// and the applied ones the unread metadata is reported for.
+    /// </summary>
+    private sealed record BuiltDocumentInfo(string? Method, IReadOnlyList<Contribution> Contributions, IReadOnlyList<AppliedDeclaration> Applied);
+
+    /// <summary>An applied declaration of the document built: a <c>SwaggerDoc</c> call, or the <c>Info</c> assignment of a transformer.</summary>
+    private sealed record AppliedDeclaration(InvocationExpressionSyntax? SwaggerDoc, AssignmentExpressionSyntax? InfoAssignment);
+
+    private static readonly BuiltDocumentInfo NoDocument = new(null, [], []);
+
+    /// <summary>
+    /// The document built and the declarations of it, from the trace: the <c>SwaggerDoc</c> /
+    /// <c>AddOpenApi</c> calls and the info of the built-in document transformers, in the order the options
+    /// apply them; a declaration proved to configure other options takes no part. The document built is
+    /// the first one an applied declaration names; an unapplied declaration before it that may name
+    /// another document makes the choice unknown (<see cref="NoDocument"/>).
+    /// </summary>
+    private static BuiltDocumentInfo BuiltDocument(SourceAnalysisContext context, CSharpCompilation? compilation)
     {
-        var declarations = SwaggerDocMethodNames
-            .SelectMany(m => InvocationMatcher.FindInvocations(context, m))
-            .OrderBy(invocation => invocation.ArgumentList.SpanStart)
+        var actions = context.Trace.ConsumedActions
+            .Where(a => a.Verdict.Kind != VerdictKind.Foreign && a.Action.Node is InvocationExpressionSyntax or AssignmentExpressionSyntax
+                        && (a.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" } || a.Action.Kind == ActionKind.Transformer))
+            .ToList();
+        var ordered = actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
+            .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
             .ToList();
 
-        string? builtDocument = null;
-        var calls = new List<InvocationExpressionSyntax>();
-        foreach (var invocation in declarations)
+        string? KeyOf(TracedAction traced)
         {
-            // A call whose document name is not a constant declares a document of its own.
-            var document = DocumentKey(invocation, compilation)
-                ?? UnnamedDocumentPrefix + invocation.ArgumentList.SpanStart.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            builtDocument ??= document;
-            if (string.Equals(document, builtDocument, StringComparison.Ordinal))
-                calls.Add(invocation);
+            var declaration = traced.Action.Kind == ActionKind.Transformer
+                ? traced.Action.Options?.Registration as InvocationExpressionSyntax
+                : (InvocationExpressionSyntax)traced.Action.Node;
+            if (declaration == null)
+                return null;
+            return DocumentKey(declaration, compilation)
+                   ?? UnnamedDocumentPrefix + declaration.ArgumentList.SpanStart.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        return calls;
+        // The choice of the document: the first applied declaration; an unapplied one before it that may
+        // name another document makes it unknown.
+        var declarations = ordered.Where(a => a.Action.Kind == ActionKind.Call).ToList();
+        var first = declarations.FirstOrDefault(a => a.Verdict.Kind == VerdictKind.Applied);
+        if (first == null)
+            return NoDocument;
+        var selected = KeyOf(first);
+        if (declarations.TakeWhile(a => a != first).Any(a => KeyOf(a) is not { } key || !string.Equals(key, selected, StringComparison.Ordinal)))
+            return NoDocument;
+
+        var contributions = new List<Contribution>();
+        var applied = new List<AppliedDeclaration>();
+        foreach (var traced in ordered)
+        {
+            if (!string.Equals(KeyOf(traced), selected, StringComparison.Ordinal))
+                continue;
+            var isApplied = traced.Verdict.Kind == VerdictKind.Applied;
+            switch (traced.Action)
+            {
+                case { Kind: ActionKind.Call, Name: "SwaggerDoc", Node: InvocationExpressionSyntax swaggerDoc }:
+                    var readable = SwaggerDocInfoArgument(swaggerDoc) is not { } info || ObjectCreations.Of(info.Expression) != null;
+                    contributions.Add(new Contribution(isApplied, InfoCreations(swaggerDoc), isApplied || readable ? null : AllFields));
+                    if (isApplied)
+                        applied.Add(new AppliedDeclaration(swaggerDoc, null));
+                    break;
+
+                case { Kind: ActionKind.Transformer, Node: AssignmentExpressionSyntax { Left: MemberAccessExpressionSyntax { Name.Identifier.Text: "Info" } } assignment }:
+                    var creation = ObjectCreations.Of(assignment.Right);
+                    contributions.Add(new Contribution(isApplied, creation == null ? [] : [creation], isApplied || creation != null ? null : AllFields));
+                    if (isApplied)
+                        applied.Add(new AppliedDeclaration(null, assignment));
+                    break;
+
+                case { Kind: ActionKind.Transformer, Node: AssignmentExpressionSyntax { Left: MemberAccessExpressionSyntax { Name.Identifier.Text: var member } } }:
+                    // A write into the existing info (document.Info.Title = …): not read, it may set that field.
+                    contributions.Add(new Contribution(false, [], [FieldOfInfoMember(member)]));
+                    break;
+
+                case { Kind: ActionKind.Transformer }:
+                    // A transformer type or instance: not read, it may set any field.
+                    contributions.Add(new Contribution(false, [], AllFields));
+                    break;
+            }
+        }
+
+        return new BuiltDocumentInfo(InvocationMatcher.GetSimpleMethodName(((InvocationExpressionSyntax)first.Action.Node).Expression), contributions, applied);
     }
+
+    /// <summary>The field a write of a member of <c>OpenApiInfo</c> sets; a nested object, every field of it.</summary>
+    private static string FieldOfInfoMember(string member) => member switch
+    {
+        "Contact"      => InfoFieldContactName,
+        "License"      => FieldLicenseName,
+        "ExternalDocs" => FieldExternalDocsUrl,
+        _              => member,
+    };
+
+    /// <summary>The fields <paramref name="metadata"/> and the root external docs set.</summary>
+    private static IReadOnlyList<string> FieldsOf(InfoMetadata metadata, string? url, string? description)
+    {
+        var fields = new List<string>();
+        if (metadata.Title != null) fields.Add(InfoFieldTitle);
+        if (metadata.Description != null) fields.Add(InfoFieldDescription);
+        if (metadata.Version != null) fields.Add("Version");
+        if (metadata.Summary != null) fields.Add("Summary");
+        if (metadata.TermsOfService != null) fields.Add("TermsOfService");
+        if (metadata.Contact?.Name != null) fields.Add(InfoFieldContactName);
+        if (metadata.Contact?.Email != null) fields.Add(FieldContactEmail);
+        if (metadata.Contact?.Url != null) fields.Add(FieldContactUrl);
+        if (metadata.License?.Name != null) fields.Add(FieldLicenseName);
+        if (metadata.License is { Url: not null } or { Identifier: not null }) fields.Add(FieldLicenseLink);
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            fields.Add(FieldExternalDocsUrl);
+            if (description != null)
+                fields.Add(FieldExternalDocsDescription);
+        }
+        return fields;
+    }
+
+    /// <summary>Whether <paramref name="field"/> already has a value from an applied declaration.</summary>
+    private static bool IsSet(string field, InfoMetadata metadata, string? url, string? description) => field switch
+    {
+        InfoFieldTitle               => metadata.Title != null,
+        InfoFieldDescription         => metadata.Description != null,
+        "Version"                    => metadata.Version != null,
+        "Summary"                    => metadata.Summary != null,
+        "TermsOfService"             => metadata.TermsOfService != null,
+        InfoFieldContactName         => metadata.Contact?.Name != null,
+        FieldContactEmail            => metadata.Contact?.Email != null,
+        FieldContactUrl              => metadata.Contact?.Url != null,
+        FieldLicenseName             => metadata.License?.Name != null,
+        FieldLicenseLink             => metadata.License is { Url: not null } or { Identifier: not null },
+        FieldExternalDocsUrl         => url != null,
+        FieldExternalDocsDescription => description != null,
+        _                            => false,
+    };
 
     /// <summary>The fields of the <c>OpenApiInfo</c> initializers read so far; <see langword="null"/> where none sets one.</summary>
     private sealed record InfoMetadata(
@@ -269,6 +430,30 @@ public static class DocumentTagsExtractor
             Title ?? later.Title, Description ?? later.Description, Version ?? later.Version, Summary ?? later.Summary,
             TermsOfService ?? later.TermsOfService, MergeContact(Contact, later.Contact), MergeLicense(License, later.License),
             MergeLocations(Locations, later.Locations));
+
+        /// <summary>These fields with the <paramref name="unknown"/> ones cleared, with their locations.</summary>
+        public InfoMetadata Without(IReadOnlySet<string> unknown)
+        {
+            if (unknown.Count == 0)
+                return this;
+            var contact = Contact == null ? null : new ContactMetadata(
+                unknown.Contains(InfoFieldContactName) ? null : Contact.Name,
+                unknown.Contains(FieldContactEmail) ? null : Contact.Email,
+                unknown.Contains(FieldContactUrl) ? null : Contact.Url);
+            var license = License == null ? null : new LicenseMetadata(
+                unknown.Contains(FieldLicenseName) ? null : License.Name,
+                unknown.Contains(FieldLicenseLink) ? null : License.Url,
+                unknown.Contains(FieldLicenseLink) ? null : License.Identifier);
+            return new InfoMetadata(
+                unknown.Contains(InfoFieldTitle) ? null : Title,
+                unknown.Contains(InfoFieldDescription) ? null : Description,
+                unknown.Contains("Version") ? null : Version,
+                unknown.Contains("Summary") ? null : Summary,
+                unknown.Contains("TermsOfService") ? null : TermsOfService,
+                contact is { Name: null, Email: null, Url: null } ? null : contact,
+                license is { Name: null, Url: null, Identifier: null } ? null : license,
+                Locations?.Where(l => !unknown.Contains(l.Key)).ToDictionary(l => l.Key, l => l.Value, StringComparer.Ordinal));
+        }
 
         private static LicenseMetadata? MergeLicense(LicenseMetadata? first, LicenseMetadata? later)
         {
@@ -301,10 +486,10 @@ public static class DocumentTagsExtractor
     /// <c>Title</c>, <c>Description</c>, <c>Version</c>, <c>Summary</c>, <c>TermsOfService</c>, <c>Contact</c>,
     /// <c>License</c> — from literals and in-project constants; other values are skipped, never evaluated.
     /// </summary>
-    private static InfoMetadata TryExtractInfoMetadata(InvocationExpressionSyntax invocation, CSharpCompilation? compilation, string? sourceRoot)
+    private static InfoMetadata TryExtractInfoMetadata(IEnumerable<BaseObjectCreationExpressionSyntax> creations, CSharpCompilation? compilation, string? sourceRoot)
     {
         var result = new InfoMetadata();
-        foreach (var objCreation in InfoCreations(invocation))
+        foreach (var objCreation in creations)
         {
             string? title = null, description = null, version = null, summary = null, termsOfService = null;
             ContactMetadata? contact = null;
@@ -562,12 +747,11 @@ public static class DocumentTagsExtractor
     /// <c>AddOpenApi</c> call by scanning its arguments for an <c>OpenApiInfo</c>
     /// object initializer that contains an <c>ExternalDocs</c> property.
     /// </summary>
-    private static (string? url, string? description) TryExtractRootExternalDocs(
-        InvocationExpressionSyntax invocation, CSharpCompilation? compilation)
+    private static (string? url, string? description) RootExternalDocs(
+        IEnumerable<BaseObjectCreationExpressionSyntax> creations, CSharpCompilation? compilation)
     {
-        // Scan all object-creation expressions in the argument list for OpenApiInfo
-        // with an ExternalDocs property.
-        foreach (var objCreation in InfoCreations(invocation))
+        // Scan the OpenApiInfo creations of the declaration for an ExternalDocs property.
+        foreach (var objCreation in creations)
         {
             if (objCreation.Initializer == null)
                 continue;
@@ -751,7 +935,7 @@ public static class DocumentTagsExtractor
     /// the place in the source and, as its last subjects, the CLI flags that set the value instead.
     /// </summary>
     private static void ReportUnreadMetadata(
-        SourceAnalysisContext context, IReadOnlyList<InvocationExpressionSyntax> builtDocumentCalls, Action<ExtractionDiagnostic>? onDiagnostic)
+        SourceAnalysisContext context, IReadOnlyList<AppliedDeclaration> declarations, Action<ExtractionDiagnostic>? onDiagnostic)
     {
         if (onDiagnostic == null)
             return;
@@ -808,20 +992,25 @@ public static class DocumentTagsExtractor
 
         // Only the declarations of the document built: another document's info is not read, so its values
         // are no loss of this one, and a flag would set them on the wrong document.
-        foreach (var invocation in builtDocumentCalls)
+        foreach (var declaration in declarations)
         {
-            var methodName = InvocationMatcher.GetSimpleMethodName(invocation.Expression);
-            if (SwaggerDocInfoArgument(invocation) is { } info && ObjectCreations.Of(info.Expression) == null)
-                ReportCreation("SwaggerDoc info", info.Expression, InfoFlags);
-
-            foreach (var assignment in invocation.ArgumentList.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+            IEnumerable<BaseObjectCreationExpressionSyntax> creations;
+            if (declaration.SwaggerDoc is { } invocation)
             {
-                if (assignment.Left is MemberAccessExpressionSyntax { Name.Identifier.Text: "Info" }
-                    && ObjectCreations.Of(assignment.Right) == null)
-                    ReportCreation($"{methodName} Info", assignment.Right, InfoFlags);
+                if (SwaggerDocInfoArgument(invocation) is { } info && ObjectCreations.Of(info.Expression) == null)
+                    ReportCreation("SwaggerDoc info", info.Expression, InfoFlags);
+                creations = InfoCreations(invocation);
+            }
+            else
+            {
+                var assignment = declaration.InfoAssignment!;
+                var creation = ObjectCreations.Of(assignment.Right);
+                if (creation == null)
+                    ReportCreation("AddOpenApi Info", assignment.Right, InfoFlags);
+                creations = creation == null ? [] : [creation];
             }
 
-            foreach (var creation in InfoCreations(invocation))
+            foreach (var creation in creations)
             {
                 CheckMembers(creation, "OpenApiInfo", ("Contact", ContactFlags), ("License", LicenseFlags), ("ExternalDocs", []));
                 CheckValues(creation, "OpenApiInfo",

@@ -800,9 +800,10 @@ internal sealed class ConfigurationWalker
             return receiver;
         if (symbol is { IsExtensionMethod: true, ReducedFrom: null })
             return Peek(first.Expression) is var bound and not UnknownValue ? bound : receiver;
-        if (symbol == null && receiver is UnknownValue && Peek(first.Expression) is ReceiverValue traced
+        if (symbol == null && receiver is UnknownValue && Peek(first.Expression) is var traced and (ReceiverValue or OptionsValue)
+            && Traced(traced).Kind is { } kind
             && ConfigurationSurface.MethodName(invocation.Expression) is { } name
-            && ConfigurationSurface.Find(traced.Kind, name) != null)
+            && ConfigurationSurface.Find(kind, name) != null)
             return traced;
         return receiver;
     }
@@ -958,6 +959,12 @@ internal sealed class ConfigurationWalker
                 break;
 
             case SurfaceKind.FilterOrTransformer:
+                if (surface.Name == DocumentTransformer && receiver is OptionsValue { Ref.Kind: OptionsKind.OpenApi } openApi)
+                {
+                    Record(invocation, surface.Name, ActionKind.Filter, [], field: null, openApi.Ref, []);
+                    EvalDocumentTransformer(invocation, openApi.Ref);
+                    break;
+                }
                 EvalArguments(invocation, delegates: false);
                 Record(invocation, surface.Name, ActionKind.Filter, [], field: null, (receiver as OptionsValue)?.Ref, []);
                 break;
@@ -973,6 +980,27 @@ internal sealed class ConfigurationWalker
                 surface.Kind == SurfaceKind.Builder ? surface.Options : owner.Options,
                 surface.Kind == SurfaceKind.Builder ? OptionsBinding.BuilderName(invocation, surface, symbol, _compilation) : owner.Name)
             : surface.Entry.Result == ReceiverKind.ServiceProvider ? new ServiceProviderValue(provenance) : TracedValue.Unknown;
+    }
+
+    private const string DocumentTransformer = "AddDocumentTransformer";
+
+    /// <summary>
+    /// A document transformer of <c>AddOpenApi</c>. A lambda is the built-in transformer: it is read where
+    /// it stands, its first parameter the document, and its assignment of <c>document.Info</c> is an action
+    /// of the info (a write into the existing info is a form that is not read). A transformer type or an
+    /// instance is a form that is not read: an action of the info not applied at the call.
+    /// </summary>
+    private void EvalDocumentTransformer(InvocationExpressionSyntax invocation, OptionsRef options)
+    {
+        if (invocation.ArgumentList.Arguments is [var argument] && ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax lambda)
+        {
+            WalkDelegateBody(lambda, new TransformedDocumentValue(options));
+            return;
+        }
+
+        EvalArguments(invocation, delegates: false);
+        RecordWith(new ConfigurationLink(LinkKind.Registration, invocation, LinkReason.UnreadableTransformer),
+            invocation, DocumentTransformer, ActionKind.Transformer, [ConfigurationArea.Info], field: null, options, []);
     }
 
     /// <summary>
@@ -1604,6 +1632,14 @@ internal sealed class ConfigurationWalker
                 break;
             case OptionsValue { Ref.Kind: OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext } options when path.Count > 0:
                 Record(node, RegistrationName(options.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], string.Join('.', path), options.Ref, view);
+                break;
+            case TransformedDocumentValue document when path is ["Info"] && node is AssignmentExpressionSyntax assignment:
+                Record(node, DocumentTransformer, ActionKind.Transformer, [ConfigurationArea.Info], field: null, document.Ref, [ObjectView.Of(assignment.Right)]);
+                break;
+            case TransformedDocumentValue document when path is ["Info", _, ..]:
+                // A write into the info the document already has: a form of the transformer that is not read.
+                RecordWith(new ConfigurationLink(LinkKind.Registration, node, LinkReason.UnreadableTransformer),
+                    node, DocumentTransformer, ActionKind.Transformer, [ConfigurationArea.Info], field: null, document.Ref, []);
                 break;
             case NestedOptionsValue nested when path.Count > 0:
                 Record(node, RegistrationName(nested.Ref), ActionKind.FieldWrite, [ConfigurationArea.Json], $"{nested.Member}.{string.Join('.', path)}", nested.Ref, view);
