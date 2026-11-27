@@ -193,38 +193,58 @@ public class ConfigurationFormsCorpusTests
 
     private const string JsonHeader = "using System.Text.Json;\n";
 
+    /// <summary>A fixture with a controller: the JSON policy of the controllers is seen on <c>ItemDto</c>.</summary>
+    private static readonly string ControllersDll = TestPaths.FixtureDll("RegistrationScopeApi");
+
+    private const string ControllersHeader = """
+        using System.Text.Json;
+        using Microsoft.OpenApi;
+        using Swashbuckle.AspNetCore.SwaggerGen;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var flag = builder.Environment.IsDevelopment();
+
+        """;
+
+    private const string ControllersFooter = """
+
+        var app = builder.Build();
+        app.MapControllers();
+        app.Run();
+        """;
+
     [Fact]
     public void HelperCalledTwiceWithOtherArguments_GivesTwoSetsOfActions()
     {
-        // (а) two schemes of two names; the JSON policy of the second call.
-        var program = JsonHeader + ProgramHeader + """
+        // (а) two schemes of two names; the JSON policy of the second call (the last write wins).
+        var program = ControllersHeader + """
             Setup.Add(builder.Services, "First", "X-First", JsonNamingPolicy.SnakeCaseLower);
             Setup.Add(builder.Services, "Second", "X-Second", JsonNamingPolicy.KebabCaseLower);
-            builder.Build().Run();
-            """ + Helper;
+            """ + ControllersFooter + Helper;
 
-        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(ControllersDll, program);
 
         TraceBuild.Text(document, "/components/securitySchemes/First/name").Should().Be("X-First");
         TraceBuild.Text(document, "/components/securitySchemes/Second/name").Should().Be("X-Second");
+        TraceBuild.At(document, "/components/schemas/ItemDto/properties/item-id").Should().NotBeNull();
         diagnostics.OfCode(ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Should().BeEmpty();
     }
 
     [Fact]
     public void HelperCalledTwiceWithOneName_KeepsTheFirstAndWarnsOfTheSecond()
     {
-        // (б) the fields of the first call, duplicate-scheme for the second.
-        var program = JsonHeader + ProgramHeader + """
+        // (б) the fields of the first call, duplicate-scheme for the second; the JSON policy of the second call.
+        var program = ControllersHeader + """
             Setup.Add(builder.Services, "S", "X-First", JsonNamingPolicy.SnakeCaseLower);
             Setup.Add(builder.Services, "S", "X-Second", JsonNamingPolicy.KebabCaseLower);
-            builder.Build().Run();
-            """ + Helper;
+            """ + ControllersFooter + Helper;
 
-        var (document, diagnostics) = TraceBuild.WithProgram(Dll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(ControllersDll, program);
 
         TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be("X-First");
         diagnostics.OfCode(ExtractionDiagnosticCodes.SecurityDuplicateScheme).Should().ContainSingle()
             .Which.Subjects.Should().Equal("S");
+        TraceBuild.At(document, "/components/schemas/ItemDto/properties/item-id").Should().NotBeNull();
     }
 
     [Fact]

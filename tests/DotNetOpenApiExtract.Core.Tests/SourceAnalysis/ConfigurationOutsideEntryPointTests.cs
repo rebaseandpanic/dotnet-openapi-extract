@@ -55,27 +55,27 @@ public class ConfigurationOutsideEntryPointTests
     }
 
     /// <summary>R-3 (i): the delegate leads into code that is not compiled — an error of the binding class stands on its link.</summary>
-    public static TheoryData<string> DelegatedIntoUnboundCode => new()
+    public static TheoryData<string, string> DelegatedIntoUnboundCode => new()
     {
-        "builder.Services.AddSwaggerGen(SwaggerSetup.Configure);",
-        "builder.Services.AddSwaggerGen(c => SwaggerSetup.Configure(c));",
-        "builder.Services.AddSwaggerGen(c => { c.IncludeXmlComments(\"api.xml\"); SwaggerSetup.Configure(c); });",
+        { "builder.Services.AddSwaggerGen(SwaggerSetup.Configure);", "AddSwaggerGen" },
+        { "builder.Services.AddSwaggerGen(c => SwaggerSetup.Configure(c));", "Configure" },
+        { "builder.Services.AddSwaggerGen(c => { c.IncludeXmlComments(\"api.xml\"); SwaggerSetup.Configure(c); });", "Configure" },
         // a local function of the entry point that passes the options on to another file
-        "builder.Services.AddSwaggerGen(Configure); static void Configure(SwaggerGenOptions c) => SwaggerSetup.Configure(c);",
-        "builder.Services.AddSwaggerGen(c => Configure(c)); static void Configure(SwaggerGenOptions c) { SwaggerSetup.Configure(c); }",
-        // an options class the sources do not declare
-        "builder.Services.AddSwaggerGen(); builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, ConfigureSwaggerOptions>();",
+        { "builder.Services.AddSwaggerGen(Configure); static void Configure(SwaggerGenOptions c) => SwaggerSetup.Configure(c);", "Configure" },
+        { "builder.Services.AddSwaggerGen(c => Configure(c)); static void Configure(SwaggerGenOptions c) { SwaggerSetup.Configure(c); }", "Configure" },
+        // an options class the sources do not declare, registered for the options of the document
+        { "builder.Services.AddSwaggerGen(); builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, ConfigureSwaggerOptions>();", "AddTransient" },
     };
 
     [Theory]
     [MemberData(nameof(DelegatedIntoUnboundCode))]
-    public void DelegationIntoUnboundCode_IsNamedInTheAggregate(string statements)
+    public void DelegationIntoUnboundCode_IsNamedInTheAggregate(string statements, string link)
     {
         var diagnostics = DiagnosticsOfSwaggerGenProject(statements);
 
         var aggregate = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SourceReferencesIncomplete, TraceBuild.Seen(diagnostics)).Subject;
         aggregate.SourceLocation.Should().BeNull();
-        aggregate.Subjects.Should().HaveCountGreaterThan(1, "the inputs, then the name of the call not applied for that reason");
+        aggregate.Subjects.Should().Contain(link, "the link not applied for binding is named");
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied);
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint);
     }

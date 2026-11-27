@@ -94,23 +94,36 @@ public class ConditionalConfigurationTests
     [Fact]
     public void TransformerWithReadRequirements_GivesOnlyTheWarningOfTheInfo()
     {
-        var program = ProgramHeader + """
+        // SC-002, ИНВ-1 (з): a transformer type is not read — one warning of the info at it; a global
+        // requirement is read, so the warning of the security about filters is not given.
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
             builder.Services.AddSwaggerGen(c =>
             {
                 c.AddSecurityDefinition("A", Scheme("X-A"));
                 c.AddSecurityRequirement(document => new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("A", document)] = [] });
-                c.DocumentFilter<Filter>();
             });
-            builder.Build().Run();
+            builder.Services.AddOpenApi(o => o.AddDocumentTransformer<Transformer>()); // transformer
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
 
-            sealed class Filter : IDocumentFilter
+            sealed class Transformer : IOpenApiDocumentTransformer
             {
-                public void Apply(OpenApiDocument document, DocumentFilterContext context) { }
+                public Task TransformAsync(OpenApiDocument document, OpenApiDocumentTransformerContext context, CancellationToken cancellationToken) =>
+                    Task.CompletedTask;
             }
             """;
 
-        var (_, diagnostics) = TraceBuild.WithProgram(Dll, program);
+        var (_, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("ReferencesFormsApi"), program);
 
+        diagnostics.NotApplied().Should().ContainSingle(d => d.Feature == "info")
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// transformer"));
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SecurityRequirementsMayComeFromFilter);
     }
 
