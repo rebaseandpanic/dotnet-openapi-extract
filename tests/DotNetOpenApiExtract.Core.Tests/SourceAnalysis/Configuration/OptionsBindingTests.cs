@@ -55,7 +55,8 @@ public class OptionsBindingTests
     {
         var diagnostics = Build(TestPaths.FixtureDll("EarlyReadApi"));
 
-        diagnostics.NotApplied().At("Program.cs:21").Select(d => d.Feature).Should().BeEquivalentTo(["info", "security", "json"]);
+        // The JSON of the controllers is configured before the read only: the early provider sees it complete.
+        diagnostics.NotApplied().At("Program.cs:21").Select(d => d.Feature).Should().BeEquivalentTo(["info", "security"]);
         diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic && d.SourceLocation == "Program.cs:21")
             .Select(d => d.Subjects.Single()).Should().BeEquivalentTo(["SubstituteApiVersionInUrl", "SubstitutionFormat"]);
     }
@@ -213,10 +214,10 @@ public class OptionsBindingTests
         // ПР-7: a service provider built before the end of the configuration is an early read; a Build()
         // that runs only under a condition — directly or in a helper called under one — does not end it.
         var program = ProgramHeader + """
-            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("L_Before", Scheme("X-L")));
             if (flag) { _ = builder.Build(); }
             if (flag) { Helpers.End(builder); }
             _ = builder.Services.BuildServiceProvider(); // read
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("L_After", Scheme("X-L")));
             builder.Build().Run();
             """ + SchemeFactory + """
 
@@ -268,8 +269,8 @@ public class OptionsBindingTests
             var flag = builder.Environment.IsDevelopment();
             builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_Before", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-P" }));
             if (flag) { builder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>(); } // removal branch
-            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true);
             if (flag) { _ = builder.Services.BuildServiceProvider(); } // read branch
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true);
             builder.Build().Run();
             """;
 
