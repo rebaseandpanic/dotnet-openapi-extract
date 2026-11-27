@@ -454,12 +454,14 @@ rootCommand.SetAction(async (parseResult, cancellationToken) =>
     var summary      = parseResult.GetValue(summaryOption);
     var defaultSecurityScheme = parseResult.GetValue(defaultSecuritySchemeOption);
     var securitySchemeMapEntries = parseResult.GetValue(securitySchemeMapOption);
-    var addressFlags = new (string Flag, string[]? Entries)[]
+    // Each occurrence takes one <scheme>=<url>: an occurrence without one (the flag last, or before another flag)
+    // leaves the option fewer values than occurrences.
+    var addressFlags = new (string Flag, string[]? Entries, bool Empty)[]
     {
-        ("--oauth-authorization-url", parseResult.GetValue(oauthAuthorizationUrlOption)),
-        ("--oauth-token-url", parseResult.GetValue(oauthTokenUrlOption)),
-        ("--oauth-refresh-url", parseResult.GetValue(oauthRefreshUrlOption)),
-        ("--openid-connect-url", parseResult.GetValue(openIdConnectUrlOption)),
+        ("--oauth-authorization-url", parseResult.GetValue(oauthAuthorizationUrlOption), HasEmptyOccurrence(parseResult, oauthAuthorizationUrlOption)),
+        ("--oauth-token-url", parseResult.GetValue(oauthTokenUrlOption), HasEmptyOccurrence(parseResult, oauthTokenUrlOption)),
+        ("--oauth-refresh-url", parseResult.GetValue(oauthRefreshUrlOption), HasEmptyOccurrence(parseResult, oauthRefreshUrlOption)),
+        ("--openid-connect-url", parseResult.GetValue(openIdConnectUrlOption), HasEmptyOccurrence(parseResult, openIdConnectUrlOption)),
     };
     var serverNames  = parseResult.GetValue(serverNameOption);
     var selfUrl      = parseResult.GetValue(selfUrlOption);
@@ -522,8 +524,13 @@ rootCommand.SetAction(async (parseResult, cancellationToken) =>
     // ── Parse the address flags of the security schemes ───────────────────────
     // A malformed entry is an error of the arguments, found before anything is extracted.
     var addresses = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
-    foreach (var (flag, entries) in addressFlags)
+    foreach (var (flag, entries, empty) in addressFlags)
     {
+        if (empty)
+        {
+            Console.Error.WriteLine($"Error: {flag} is given without a value: expected <scheme>=<url>.");
+            return 2;
+        }
         if (!TryParseAddressFlag(flag, entries, out var parsedAddresses, out var addressError))
         {
             Console.Error.WriteLine($"Error: {addressError}");
@@ -1183,6 +1190,12 @@ static bool TryParseSecuritySchemeMap(string[]? entries, out Dictionary<string, 
 
     return true;
 }
+
+// ── Helper: an occurrence of a repeatable option without its value ────────────
+// The parser pools the values of every occurrence of an option: an occurrence that takes none (the flag last, or
+// followed by another flag) shows only as more occurrences than values.
+static bool HasEmptyOccurrence(ParseResult parseResult, Option option) =>
+    parseResult.GetResult(option) is { } result && result.IdentifierTokenCount > result.Tokens.Count;
 
 // ── Helper: parse the address flags of the security schemes ───────────────────
 // Parses the entries "<scheme>=<url>" of one address flag: the name is the text before the first '=', the

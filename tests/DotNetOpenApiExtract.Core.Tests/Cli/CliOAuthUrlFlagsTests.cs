@@ -68,6 +68,8 @@ public class CliOAuthUrlFlagsTests
         new[] { "--oauth-token-url", "OAuth=" },
         new[] { "--oauth-token-url", "OAuth=https://flag.example.com/a", "--oauth-token-url", "OAuth=https://flag.example.com/b" },
         new[] { "--openid-connect-url", "Oidc" },
+        new[] { "--oauth-token-url", "OAuth=https://flag.example.com/token", "--oauth-token-url" },
+        new[] { "--oauth-token-url", "--oauth-token-url", "OAuth=https://flag.example.com/token" },
     };
 
     [Theory]
