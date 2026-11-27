@@ -126,4 +126,53 @@ public class ReferencesIncompleteTests
         diagnostics.NotApplied().At(WalkHarness.ProgramLine(program, "c.TuneTwice()")).Should().ContainSingle()
             .Which.Subjects[0].Should().Be("ambiguous-declarations");
     }
+
+    [Fact]
+    public void ApiExplorerSettingUnderAnUnboundRegistration_IsNamedInTheAggregate()
+    {
+        // ПР-9: links not proved for binding are gathered in the one references-incomplete, for every area;
+        // a field of ApiExplorerOptions does not also give api-version.setting-not-static.
+        var program = """
+            using Asp.Versioning.ApiExplorer;
+
+            var builder = WebApplication.CreateBuilder(args);
+            MissingVersioning.Start(builder.Services).AddApiExplorer(o => o.SubstitutionFormat = "VV");
+            builder.Build().Run();
+            """;
+
+        var diagnostics = WalkHarness.BuildWithProgram(TestPaths.FixtureDll("EarlyReadApi"), program);
+
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic);
+        diagnostics.ReferencesIncomplete().Should().ContainSingle()
+            .Which.Subjects.Should().Equal("MissingVersioning", "AddApiExplorer");
+    }
+
+    [Fact]
+    public void BindingErrorInAnArgument_IsAttributedToTheCall()
+    {
+        // ПР-8: a call left unproved because an error of the binding class stands in its arguments is not
+        // applied for binding, not for the reason of its kind.
+        var program = WalkHarness.ProgramHeader + """
+            builder.Services.AddSwaggerGen(c => c.Twice(MissingCounter.Next()));
+            builder.Build().Run();
+
+            static class TwiceFirst
+            {
+                public static void Twice(this SwaggerGenOptions c, int n) =>
+                    c.AddSecurityDefinition("V_First", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-V1" });
+            }
+
+            static class TwiceSecond
+            {
+                public static void Twice(this SwaggerGenOptions c, int n) =>
+                    c.AddSecurityDefinition("V_Second", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-V2" });
+            }
+            """;
+
+        var diagnostics = WalkHarness.BuildWithProgram(ConditionalFormsFixture.Dll, program);
+
+        diagnostics.NotApplied().Should().BeEmpty();
+        diagnostics.ReferencesIncomplete().Should().ContainSingle()
+            .Which.Subjects.Should().Equal("MissingCounter", "AddSecurityDefinition");
+    }
 }

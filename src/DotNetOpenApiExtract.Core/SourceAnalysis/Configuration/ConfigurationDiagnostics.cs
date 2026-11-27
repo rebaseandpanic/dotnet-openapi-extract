@@ -183,17 +183,23 @@ internal static class ConfigurationDiagnostics
         private static IEnumerable<Contribution> Contribute(ConfigurationAction action, ConfigurationLink decisive)
         {
             var order = (action.Node.SyntaxTree.FilePath, action.Node.SpanStart);
+
+            // Binding first, for every area: the name of the configuration call goes to the aggregate — for a
+            // field of ApiExplorerOptions, the registration it is set in.
+            if (decisive.Failure == LinkReason.Binding)
+            {
+                var name = action.Field != null && action.Options?.Registration is InvocationExpressionSyntax registration
+                    ? ConfigurationSurface.MethodName(registration.Expression) ?? action.Name
+                    : action.Name;
+                yield return new Contribution(null, decisive, name, null, order);
+                yield break;
+            }
+
             if (action.Field is { } field && action.Areas is [ConfigurationArea.Paths])
             {
                 // ApiExplorerOptions keep their unit: the field, at its assignment (at the read for an early read).
                 var place = decisive.Failure == LinkReason.EarlyRead ? decisive.Node : action.Node;
                 yield return new Contribution(new UnitKey(place, Feature(ConfigurationArea.Paths), field), decisive, field, field, order);
-                yield break;
-            }
-
-            if (decisive.Failure == LinkReason.Binding)
-            {
-                yield return new Contribution(null, decisive, action.Name, null, order);
                 yield break;
             }
 

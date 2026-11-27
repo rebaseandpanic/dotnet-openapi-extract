@@ -1653,7 +1653,12 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private (bool Attributed, string? Input) BindingInputAt(InvocationExpressionSyntax invocation, TracedValue receiver)
     {
+        // The call's name and receiver chain, and its arguments: an error there keeps the call from
+        // binding. The body of a lambda argument holds calls of its own and is not the place of this one.
         var places = new List<SyntaxNode> { invocation.Expression };
+        places.AddRange(invocation.ArgumentList.Arguments
+            .Select(a => a.Expression)
+            .Where(e => ObjectView.Strip(e) is not AnonymousFunctionExpressionSyntax));
         if (receiver.Provenance is { } provenance)
             places.AddRange(provenance.Nodes.Select(n => n is InvocationExpressionSyntax call ? call.Expression : n));
 
