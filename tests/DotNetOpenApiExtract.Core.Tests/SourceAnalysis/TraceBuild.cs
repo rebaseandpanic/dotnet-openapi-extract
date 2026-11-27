@@ -60,7 +60,7 @@ internal static class TraceBuild
     /// call (a call is not static), and the line of every statement stays the same.
     /// </summary>
     public static string Creations(string program) =>
-        System.Text.RegularExpressions.Regex.Replace(program, "Scheme\\((\"[^\"]*\")\\)",
+        System.Text.RegularExpressions.Regex.Replace(program, "\\bScheme\\((\"[^\"]*\")\\)",
             "new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = $1 }");
 
     /// <summary><c>file:N</c> of the first line of <paramref name="file"/> of the fixture <paramref name="name"/> that holds <paramref name="marker"/>.</summary>
