@@ -479,7 +479,28 @@ internal sealed class ConfigurationTrace
     {
         var result = new Dictionary<ConfigurationEvent, HashSet<OptionsKind>>();
         var visited = new HashSet<(TracedBody, int)>(new BodyMaskComparer());
-        static int Mask(IEnumerable<OptionsKind> kinds) => kinds.Aggregate(0, (m, k) => m | (1 << (int)k));
+        var ownKinds = new Dictionary<TracedBody, int>(ReferenceEqualityComparer.Instance);
+        static bool IsForeign(IEnumerable<ConfigurationLink> links) => links.Any(l => l is { Failure: not null, Foreign: true });
+
+        // The options types a body configures by actions that may reach the options of the document: an action
+        // proved to belong elsewhere (ПР-5) — on its own links or on the call that leads to it — does not count.
+        int Mask(TracedBody body)
+        {
+            if (ownKinds.TryGetValue(body, out var known))
+                return known;
+            var mask = 0;
+            foreach (var entry in body.Entries)
+            {
+                mask |= entry switch
+                {
+                    ActionEntry { Action: { Options: { } options } action } when !IsForeign(action.Links) => 1 << (int)options.Kind,
+                    CallEntry call when !IsForeign(call.Links) => Mask(call.Body),
+                    _ => 0,
+                };
+            }
+            ownKinds[body] = mask;
+            return mask;
+        }
 
         void Visit(TracedBody body, int after)
         {
@@ -501,9 +522,10 @@ internal sealed class ConfigurationTrace
                         break;
                     case CallEntry call:
                         Visit(call.Body, suffix);
-                        suffix |= Mask(call.Body.OptionsKinds);
+                        if (!IsForeign(call.Links))
+                            suffix |= Mask(call.Body);
                         break;
-                    case ActionEntry { Action.Options: { } options }:
+                    case ActionEntry { Action: { Options: { } options } action } when !IsForeign(action.Links):
                         suffix |= 1 << (int)options.Kind;
                         break;
                 }

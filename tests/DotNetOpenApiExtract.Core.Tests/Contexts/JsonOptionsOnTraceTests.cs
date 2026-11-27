@@ -415,4 +415,19 @@ public class JsonOptionsOnTraceTests
 
         ItemIdName(document, Mvc).Should().Be(Camel);
     }
+
+    [Fact]
+    public void ForeignRegistrationAfterAnEarlyProvider_DoesNotAffectTheOptionsOfTheHost()
+    {
+        // ПР-5, ПР-7 (Ф6): the MVC options of the host are configured before the provider is built; the
+        // registration after it is on another collection and does not reach them, so they are seen complete.
+        var (document, diagnostics) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            _ = builder.Services.BuildServiceProvider();
+            new ServiceCollection().AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Snake);
+        diagnostics.NotApplied().Should().NotContain(d => d.Subjects[0] == "early-read");
+    }
 }
