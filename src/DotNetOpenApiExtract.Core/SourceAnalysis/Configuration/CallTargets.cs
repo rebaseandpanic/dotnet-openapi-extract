@@ -68,7 +68,7 @@ internal sealed class CallTargets
     public CallTarget? OfCall(InvocationExpressionSyntax invocation, IMethodSymbol? symbol, TracedValue receiver)
     {
         if (symbol != null)
-            return ConfigurationSurface.IsDeclaredInSource(symbol) ? OfSymbol(symbol, receiver) : null;
+            return ConfigurationSurface.IsDeclaredInSource(symbol) ? OfSymbol(symbol, receiver, ReceiverExpression(invocation.Expression)) : null;
 
         var matching = MatchingDeclarations(invocation.Expression, invocation.ArgumentList.Arguments.Count).ToList();
         var receiverIsThis = invocation.Expression is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax;
@@ -99,24 +99,42 @@ internal sealed class CallTargets
     }
 
     /// <summary>The decision on a bound method of the project on <paramref name="receiver"/>.</summary>
-    private CallTarget OfSymbol(IMethodSymbol symbol, TracedValue receiver)
+    private CallTarget OfSymbol(IMethodSymbol symbol, TracedValue receiver, ExpressionSyntax? receiverExpression)
     {
         var method = symbol.ReducedFrom ?? symbol;
         method = method.PartialImplementationPart ?? method;
         var receiverIsThis = symbol.ReducedFrom != null;
 
-        if (!IsVirtual(method))
+        // base.M() calls the base implementation itself: not a virtual dispatch.
+        if (!IsVirtual(method) || receiverExpression is BaseExpressionSyntax)
             return Single(method, receiverIsThis);
 
-        // A virtual or interface call: the body of the exact type of the receiver, when it is known.
+        // A virtual or interface call: the body of the exact type of the receiver, when it is known — an
+        // object created straight in the walk, or an expression whose type is sealed.
         if (receiver is ObjectValue { Type: { } exact } && ImplementationOn(exact, method) is { } implementation)
             return Single(implementation, receiverIsThis);
+        if (SealedTypeOf(receiverExpression) is { } sealedType && ImplementationOn(sealedType, method) is { } inherited)
+            return Single(inherited, receiverIsThis);
         if (method.ContainingType is { IsSealed: true } || method.IsSealed)
             return Single(method, receiverIsThis);
 
         var candidates = new[] { method }.Concat(OverridesOf(method))
             .Select(BodyOf).OfType<SyntaxNode>().Distinct().ToList();
         return new CallTarget(LinkOutcome.No(LinkReason.UnknownReceiver), BySymbol: true, candidates, receiverIsThis);
+    }
+
+    /// <summary>The receiver expression of a call or group written <c>x.M</c>, if any.</summary>
+    private static ExpressionSyntax? ReceiverExpression(ExpressionSyntax expression) =>
+        expression is MemberAccessExpressionSyntax member ? member.Expression : null;
+
+    /// <summary>The type of <paramref name="receiver"/> when it binds to a sealed class or a struct: the exact type of any value it has.</summary>
+    private INamedTypeSymbol? SealedTypeOf(ExpressionSyntax? receiver)
+    {
+        if (receiver == null || !_compilation.ContainsSyntaxTree(receiver.SyntaxTree))
+            return null;
+        return _compilation.GetSemanticModel(receiver.SyntaxTree).GetTypeInfo(receiver).Type is INamedTypeSymbol { IsSealed: true, TypeKind: not TypeKind.Error } type
+            ? type
+            : null;
     }
 
     private static CallTarget Single(IMethodSymbol method, bool receiverIsThis)
@@ -274,7 +292,7 @@ internal sealed class CallTargets
         {
             if (!ConfigurationSurface.IsDeclaredInSource(symbol))
                 return null;
-            var target = OfSymbol(symbol.ReducedFrom ?? symbol, receiver);
+            var target = OfSymbol(symbol.ReducedFrom ?? symbol, receiver, ReceiverExpression(group));
             return target with { ReceiverIsThis = symbol.ReducedFrom != null };
         }
 

@@ -196,4 +196,51 @@ public class CallTargetsTests
             (ProgramLine(program, "// group branch"), "conditional"),
         ]);
     }
+
+    [Fact]
+    public void SealedReceiverOfAnInheritedMethodAndBaseCall_ReadTheirBodies()
+    {
+        // ПР-4: with a known exact type of the receiver — a sealed type — the call runs that type's body,
+        // also an inherited one; base.M() runs the base body. Neither is a call on an unknown receiver.
+        var program = ProgramHeader + """
+            SealedSetup exact = Setups.Exact();
+            builder.Services.AddSwaggerGen(c => exact.Configure(c));
+            LeafSetup leaf = Setups.Leaf();
+            builder.Services.AddSwaggerGen(c => leaf.Configure(c));
+            if (flag) { // branch
+                builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1" }));
+            }
+            builder.Build().Run();
+
+            class BaseSetup
+            {
+                public virtual void Configure(SwaggerGenOptions c) =>
+                    c.AddSecurityDefinition("U_Base", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-U" });
+            }
+
+            sealed class SealedSetup : BaseSetup
+            {
+            }
+
+            class MiddleSetup : BaseSetup
+            {
+            }
+
+            sealed class LeafSetup : MiddleSetup
+            {
+                public override void Configure(SwaggerGenOptions c) => base.Configure(c);
+            }
+
+            static class Setups
+            {
+                public static SealedSetup Exact() => new();
+
+                public static LeafSetup Leaf() => new();
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// branch"), "conditional")]);
+    }
 }
