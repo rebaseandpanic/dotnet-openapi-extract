@@ -202,26 +202,37 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
     // Conditional forms (M024, M026)
     // =========================================================================
 
-    public static TheoryData<string, string> ConditionalForms => new()
+    /// <summary>Each conditional form of the fixture and the place of its branch, as written in the fixture.</summary>
+    private static readonly (string Form, string Place)[] Forms =
+    [
+        ("if branch", "Program.cs:24"),
+        ("else branch", "Program.cs:32"),
+        ("case label", "Program.cs:46"),
+        ("arm of a switch expression", "Program.cs:62"),
+        ("arm of the conditional operator", "Program.cs:76"),
+        ("loop body", "Program.cs:89"),
+        ("catch block", "Program.cs:106"),
+        ("right side of &&", "Program.cs:120"),
+        ("right side of ||", "Program.cs:129"),
+        ("right side of ??", "Program.cs:139"),
+        ("conditional access", "Program.cs:151"),
+        ("after a conditional return", "ConditionalSetup.cs:14"),
+        ("after a conditional throw", "ConditionalSetup.cs:33"),
+        ("after a conditional break", "Program.cs:169"),
+        ("after a conditional continue", "Program.cs:188"),
+        ("after a conditional goto", "Program.cs:205"),
+    ];
+
+    public static TheoryData<string, string> ConditionalForms
     {
-        // form → the place of the branch, as written in the fixture
-        { "if branch", "Program.cs:24" },
-        { "else branch", "Program.cs:32" },
-        { "case label", "Program.cs:46" },
-        { "arm of a switch expression", "Program.cs:62" },
-        { "arm of the conditional operator", "Program.cs:76" },
-        { "loop body", "Program.cs:89" },
-        { "catch block", "Program.cs:106" },
-        { "right side of &&", "Program.cs:120" },
-        { "right side of ||", "Program.cs:129" },
-        { "right side of ??", "Program.cs:139" },
-        { "conditional access", "Program.cs:151" },
-        { "after a conditional return", "ConditionalSetup.cs:14" },
-        { "after a conditional throw", "ConditionalSetup.cs:33" },
-        { "after a conditional break", "Program.cs:169" },
-        { "after a conditional continue", "Program.cs:188" },
-        { "after a conditional goto", "Program.cs:205" },
-    };
+        get
+        {
+            var data = new TheoryData<string, string>();
+            foreach (var (form, place) in Forms)
+                data.Add(form, place);
+            return data;
+        }
+    }
 
     [Theory]
     [MemberData(nameof(ConditionalForms))]
@@ -236,9 +247,14 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
     }
 
     [Fact]
-    public void UnconditionalRegistration_GivesNoWarning()
+    public void UnconditionalRegistration_GivesNoWarning_TheWarningsAreThoseOfTheConditionalForms()
     {
-        conditional.WithPdb.NotApplied().Should().NotContain(d => d.SourceLocation == "Program.cs:10" || d.SourceLocation == "Program.cs:12");
+        // The warnings of the fixture are exactly those of its conditional forms (M024, M025): none is
+        // left for the unconditional registration of C_Unconditional, and none of the forms is lost.
+        var expected = Forms.Select(f => f.Place)
+            .Concat(["Program.cs:220", "Program.cs:225", "Program.cs:228"]);
+
+        conditional.WithPdb.NotApplied().Select(d => d.SourceLocation).Should().BeEquivalentTo(expected);
     }
 
     [Theory]

@@ -45,6 +45,8 @@ public class OptionsBindingTests
     {
         var notApplied = Build(OutputWithoutPdb.Of(RegistrationScopeDll), BuildOutputVariants.ProjectDirectory(RegistrationScopeDll)).NotApplied();
 
+        // The same build reads the registrations syntactically: the foreign name next to them is still seen.
+        notApplied.Should().Contain(d => d.SourceLocation == "Program.cs:13" && d.Subjects[0] == "foreign-name");
         notApplied.Should().NotContain(d => d.SourceLocation == "Program.cs:12" || d.SourceLocation == "Program.cs:81");
     }
 

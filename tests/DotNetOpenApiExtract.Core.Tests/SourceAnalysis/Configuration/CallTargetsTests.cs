@@ -28,7 +28,7 @@ public class CallTargetsTests
 
         warning.SourceLocation.Should().Be("Program.cs:10");
         warning.Feature.Should().BeNullOrEmpty();
-        warning.Subjects.Should().Contain("UseStartup");
+        warning.Subjects.Should().Equal("startup-by-name", "UseStartup");
     }
 
     [Fact]
