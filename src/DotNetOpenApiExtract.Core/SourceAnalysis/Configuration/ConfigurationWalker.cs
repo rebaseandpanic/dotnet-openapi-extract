@@ -141,7 +141,9 @@ internal sealed class ConfigurationWalker
         }
 
         var bound = parameters.Select(arguments).ToImmutableArray();
-        var key = new SummaryKey(body, bound, _configurationEnded);
+        var captures = CapturesOf(body);
+        var captured = captures.Symbols.Select(CapturedValue).ToImmutableArray();
+        var key = new SummaryKey(body, bound, captured, _configurationEnded);
         if (!_summaries.TryGetValue(key, out var summary) || summary.Entered.Any(_stack.Contains))
             summary = Summarize(key, parameters);
 
@@ -189,8 +191,8 @@ internal sealed class ConfigurationWalker
 
         var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.ReturnValue(), frame.Entered.ToImmutableHashSet(), ended);
         // A body that entered a body on the path above it reads differently on another path; a local
-        // function reads the locals of its caller, which its key does not hold.
-        if (frame.LowestGuard > frame.Index && key.Body.Parent is not LocalFunctionStatementSyntax)
+        // function that writes a local it captures changes its caller, which a replay would not do.
+        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
             _summaries[key] = summary;
         return summary;
     }
@@ -1746,11 +1748,15 @@ internal sealed class ConfigurationWalker
 
     private sealed record Summary(TracedBody Body, TracedValue Return, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration);
 
-    private sealed record SummaryKey(SyntaxNode Body, ImmutableArray<TracedValue> Arguments, bool ConfigurationEnded)
+    /// <summary>
+    /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
+    /// from the body that declares it (a local function), whether the configuration has ended.
+    /// </summary>
+    private sealed record SummaryKey(SyntaxNode Body, ImmutableArray<TracedValue> Arguments, ImmutableArray<TracedValue> Captured, bool ConfigurationEnded)
     {
         public bool Equals(SummaryKey? other) =>
             other != null && Body == other.Body && ConfigurationEnded == other.ConfigurationEnded
-            && Arguments.SequenceEqual(other.Arguments);
+            && Arguments.SequenceEqual(other.Arguments) && Captured.SequenceEqual(other.Captured);
 
         public override int GetHashCode()
         {
@@ -1759,8 +1765,60 @@ internal sealed class ConfigurationWalker
             hash.Add(ConfigurationEnded);
             foreach (var argument in Arguments)
                 hash.Add(argument);
+            foreach (var value in Captured)
+                hash.Add(value);
             return hash.ToHashCode();
         }
+    }
+
+    /// <summary>The locals a local function captures from the bodies around it, and whether it writes one of them.</summary>
+    private sealed record Captures(IReadOnlyList<ISymbol> Symbols, bool Writes)
+    {
+        public static Captures None { get; } = new([], false);
+    }
+
+    private readonly Dictionary<SyntaxNode, Captures> _captures = [];
+
+    /// <summary>The captures of <paramref name="body"/>: none unless it is the body of a local function.</summary>
+    private Captures CapturesOf(SyntaxNode body)
+    {
+        if (_captures.TryGetValue(body, out var known))
+            return known;
+        var captures = Captures.None;
+        if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model)
+        {
+            var symbols = new List<ISymbol>();
+            var writes = false;
+            foreach (var identifier in body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+            {
+                if (model.GetSymbolInfo(identifier).Symbol is not { } symbol || symbol is not (ILocalSymbol or IParameterSymbol)
+                    || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span)))
+                    continue;
+                if (!symbols.Contains(symbol, SymbolEqualityComparer.Default))
+                    symbols.Add(symbol);
+                writes |= identifier.Parent switch
+                {
+                    AssignmentExpressionSyntax assignment => assignment.Left == identifier,
+                    ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(SyntaxKind.None) && !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword),
+                    PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or RefExpressionSyntax => true,
+                    _ => false,
+                };
+            }
+            captures = new Captures(symbols, writes);
+        }
+        _captures[body] = captures;
+        return captures;
+    }
+
+    /// <summary>The value a captured local has in the bodies on the path, nearest first.</summary>
+    private TracedValue CapturedValue(ISymbol symbol)
+    {
+        for (var i = _frames.Count - 1; i >= 0; i--)
+        {
+            if (_frames[i].Env.TryGetValue(symbol, out var value))
+                return value;
+        }
+        return TracedValue.Unknown;
     }
 
     /// <summary>Keys of locals and parameters: by symbol when bound, by name otherwise.</summary>

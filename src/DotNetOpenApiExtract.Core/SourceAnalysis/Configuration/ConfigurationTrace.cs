@@ -284,6 +284,7 @@ internal sealed record TracedAction(
 internal sealed class ConfigurationTrace
 {
     private readonly Lazy<IReadOnlySet<SyntaxNode>> _coveredNodes;
+    private readonly Dictionary<(TracedBody, OptionsKind), ConfigurationLink?[]> _removals = new(new BodyKindComparer());
 
     internal ConfigurationTrace(TracedBody root, IReadOnlyList<string> attributedInputs)
     {
@@ -365,23 +366,40 @@ internal sealed class ConfigurationTrace
     /// <summary>
     /// The first removal of <paramref name="kind"/> after entry <paramref name="index"/> of <paramref name="body"/>,
     /// in this body and the bodies it calls after that entry; removals after the body come from its callers.
+    /// Computed once per body and options type: a body replayed at many calls is searched once.
     /// </summary>
-    internal static ConfigurationLink? RemovalAfter(TracedBody body, int index, OptionsKind kind)
+    internal ConfigurationLink? RemovalAfter(TracedBody body, int index, OptionsKind kind)
     {
-        for (var j = index + 1; j < body.Entries.Count; j++)
-        {
-            if (FirstRemoval(body.Entries[j], kind) is { } link)
-                return link;
-        }
-        return null;
+        var suffix = Suffix(body, kind);
+        return index + 1 < suffix.Length ? suffix[index + 1] : null;
     }
 
-    internal static ConfigurationLink? FirstRemoval(TraceEntry entry, OptionsKind kind) => entry switch
+    /// <summary>For each entry of <paramref name="body"/>, the first removal of <paramref name="kind"/> at or after it.</summary>
+    private ConfigurationLink?[] Suffix(TracedBody body, OptionsKind kind)
     {
-        EventEntry { Event: { Kind: LinkKind.Removal } removal } when removal.Options == kind => removal.Link,
-        CallEntry { Body: { HasEvents: true } callee } => callee.Entries.Select(e => FirstRemoval(e, kind)).FirstOrDefault(l => l != null),
-        _ => null,
-    };
+        if (_removals.TryGetValue((body, kind), out var known))
+            return known;
+        var suffix = new ConfigurationLink?[body.Entries.Count];
+        ConfigurationLink? next = null;
+        for (var j = body.Entries.Count - 1; j >= 0; j--)
+        {
+            next = body.Entries[j] switch
+            {
+                EventEntry { Event: { Kind: LinkKind.Removal } removal } when removal.Options == kind => removal.Link,
+                CallEntry { Body: { HasEvents: true } callee } when FirstIn(callee, kind) is { } inner => inner,
+                _ => next,
+            };
+            suffix[j] = next;
+        }
+        _removals[(body, kind)] = suffix;
+        return suffix;
+    }
+
+    private ConfigurationLink? FirstIn(TracedBody body, OptionsKind kind)
+    {
+        var suffix = Suffix(body, kind);
+        return suffix.Length > 0 ? suffix[0] : null;
+    }
 
     private static IEnumerable<ConfigurationEvent> CollectEvents(TracedBody root)
     {
@@ -434,5 +452,14 @@ internal sealed class ConfigurationTrace
         }
 
         return nodes;
+    }
+
+    private sealed class BodyKindComparer : IEqualityComparer<(TracedBody Body, OptionsKind Kind)>
+    {
+        public bool Equals((TracedBody Body, OptionsKind Kind) x, (TracedBody Body, OptionsKind Kind) y) =>
+            ReferenceEquals(x.Body, y.Body) && x.Kind == y.Kind;
+
+        public int GetHashCode((TracedBody Body, OptionsKind Kind) obj) =>
+            HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Body), obj.Kind);
     }
 }

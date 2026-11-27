@@ -143,7 +143,7 @@ internal static class ConfigurationDiagnostics
             {
                 var index = i;
                 ConfigurationLink? RemovalAfter(OptionsKind kind) =>
-                    ConfigurationTrace.RemovalAfter(body, index, kind) ?? relevant.Removals.GetValueOrDefault(kind);
+                    trace.RemovalAfter(body, index, kind) ?? relevant.Removals.GetValueOrDefault(kind);
 
                 switch (body.Entries[i])
                 {

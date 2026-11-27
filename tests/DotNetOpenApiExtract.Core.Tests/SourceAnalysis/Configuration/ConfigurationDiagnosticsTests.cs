@@ -362,4 +362,54 @@ public class ConfigurationDiagnosticsTests(ConditionalFormsFixture conditional) 
             (ProgramLine(program, "// do break"), "conditional"),
         ]);
     }
+
+    [Fact]
+    public void RepeatedCallsOfMethodsAndLocalFunctions_WithAnEventInTheLeaf_Finish()
+    {
+        // ИНВ-5: the walk ends on any source. Thirty levels of methods and of local functions, each
+        // calling the next twice, with an early read in the leaf: each leaf condition gives one warning.
+        // The graph stands in a registration delegate, which the reader of ApiExplorerOptions does not walk.
+        var levels = new System.Text.StringBuilder();
+        var functions = new System.Text.StringBuilder();
+        for (var level = 1; level < 30; level++)
+        {
+            levels.AppendLine($"    public static void L{level:00}(SwaggerGenOptions c, IServiceCollection s) {{ L{level + 1:00}(c, s); L{level + 1:00}(c, s); }}");
+            functions.AppendLine($"static void F{level:00}(SwaggerGenOptions c, IServiceCollection s) {{ F{level + 1:00}(c, s); F{level + 1:00}(c, s); }}");
+        }
+
+        var program = ProgramHeader + """
+            builder.Services.AddSwaggerGen(c => Graph.L01(c, builder.Services));
+            builder.Services.AddSwaggerGen(c => F01(c, builder.Services));
+            builder.Build().Run();
+
+            """ + functions + """
+            static void F30(SwaggerGenOptions c, IServiceCollection s)
+            {
+                if (DateTime.UtcNow.Ticks > 0) { // local leaf
+                    c.AddSecurityDefinition("N_Local", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-N1" });
+                }
+                _ = s.BuildServiceProvider();
+            }
+
+            static class Graph
+            {
+            """ + levels + """
+                public static void L30(SwaggerGenOptions c, IServiceCollection s)
+                {
+                    if (DateTime.UtcNow.Ticks > 0) { // static leaf
+                        c.AddSecurityDefinition("N_Static", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-N2" });
+                    }
+                    _ = s.BuildServiceProvider();
+                }
+            }
+            """;
+
+        var notApplied = BuildWithProgram(Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// local leaf"), "conditional"),
+            (ProgramLine(program, "// static leaf"), "conditional"),
+        ]);
+    }
 }
