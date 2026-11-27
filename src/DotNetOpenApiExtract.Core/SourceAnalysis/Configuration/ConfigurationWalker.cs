@@ -2203,7 +2203,7 @@ internal sealed class ConfigurationWalker
         var model = Model(lambda.SyntaxTree);
         foreach (var identifier in lambda.Body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
         {
-            if (model?.GetSymbolInfo(identifier).Symbol is not (ILocalSymbol or IParameterSymbol) symbol
+            if (model?.GetSymbolInfo(identifier).Symbol is not { } symbol || symbol is not (ILocalSymbol or IParameterSymbol)
                 || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
                 continue;
             yield return Lookup(identifier);
