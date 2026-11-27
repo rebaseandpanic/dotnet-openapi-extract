@@ -211,7 +211,7 @@ internal sealed record ConfigurationAction(
 
 /// <summary>An event of the configuration that affects the actions of an options type wherever they are.</summary>
 /// <param name="Kind">A removal (<see cref="LinkKind.Removal"/>) or a read during the configuration (<see cref="LinkKind.Read"/>).</param>
-/// <param name="Options">The options type it affects; <see langword="null"/> for every type (<c>BuildServiceProvider()</c>).</param>
+/// <param name="Options">The options type it affects; <see langword="null"/> for a service provider built during the configuration (<c>BuildServiceProvider()</c>), which affects the types that still have actions after it.</param>
 /// <param name="Link">The link the affected actions get.</param>
 internal sealed record ConfigurationEvent(LinkKind Kind, OptionsKind? Options, ConfigurationLink Link);
 
@@ -317,6 +317,7 @@ internal sealed class ConfigurationTrace
     private readonly Lazy<IReadOnlySet<SyntaxNode>> _coveredNodes;
     private readonly Dictionary<(TracedBody, OptionsKind), ConfigurationLink?[]> _removals = new(new BodyKindComparer());
     private readonly Dictionary<ConfigurationEvent, ConfigurationLink> _eventLinks;
+    private readonly Dictionary<ConfigurationEvent, HashSet<OptionsKind>> _readKinds;
 
     private readonly IReadOnlySet<SyntaxNode> _reached;
 
@@ -327,6 +328,7 @@ internal sealed class ConfigurationTrace
         AttributedInputs = attributedInputs;
         Events = CollectEvents(root).ToList();
         _eventLinks = EffectiveEventLinks(root);
+        _readKinds = KindsAfterReads(root);
         _coveredNodes = new Lazy<IReadOnlySet<SyntaxNode>>(() => CollectNodes(root, []), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -475,9 +477,73 @@ internal sealed class ConfigurationTrace
     /// </remarks>
     internal ConfigurationLink? EarlyReadOf(ConfigurationAction action) =>
         action.Options is { } options
-            && Events.FirstOrDefault(e => e.Kind == LinkKind.Read && (e.Options == null || e.Options == options.Kind)) is { } read
+            && Events.FirstOrDefault(e => e.Kind == LinkKind.Read && Affects(e, options.Kind)) is { } read
             ? _eventLinks.GetValueOrDefault(read, read.Link)
             : null;
+
+    /// <summary>
+    /// Whether the read <paramref name="read"/> affects the options of <paramref name="kind"/>: a read of
+    /// <c>IOptions&lt;T&gt;.Value</c> affects T; a service provider built during the configuration affects the
+    /// types that still have actions after it, in the execution order of the trace — a type whose whole
+    /// configuration ran before it is seen complete.
+    /// </summary>
+    private bool Affects(ConfigurationEvent read, OptionsKind kind) =>
+        read.Options is { } options
+            ? options == kind
+            : _readKinds.TryGetValue(read, out var kinds) && kinds.Contains(kind);
+
+    /// <summary>
+    /// For each read of every options type (a service provider built during the configuration), the types
+    /// that have actions after it at one of its places: the actions after it in its body and after the calls
+    /// that lead to it. Each body is visited once per set of types after it.
+    /// </summary>
+    private static Dictionary<ConfigurationEvent, HashSet<OptionsKind>> KindsAfterReads(TracedBody root)
+    {
+        var result = new Dictionary<ConfigurationEvent, HashSet<OptionsKind>>();
+        var visited = new HashSet<(TracedBody, int)>(new BodyMaskComparer());
+        static int Mask(IEnumerable<OptionsKind> kinds) => kinds.Aggregate(0, (m, k) => m | (1 << (int)k));
+
+        void Visit(TracedBody body, int after)
+        {
+            if (!body.HasEvents || !visited.Add((body, after)))
+                return;
+            var suffix = after;
+            for (var i = body.Entries.Count - 1; i >= 0; i--)
+            {
+                switch (body.Entries[i])
+                {
+                    case EventEntry { Event: { Kind: LinkKind.Read, Options: null } read }:
+                        if (!result.TryGetValue(read, out var kinds))
+                            result[read] = kinds = [];
+                        for (var k = 0; k < 32; k++)
+                        {
+                            if ((suffix & (1 << k)) != 0)
+                                kinds.Add((OptionsKind)k);
+                        }
+                        break;
+                    case CallEntry call:
+                        Visit(call.Body, suffix);
+                        suffix |= Mask(call.Body.OptionsKinds);
+                        break;
+                    case ActionEntry { Action.Options: { } options }:
+                        suffix |= 1 << (int)options.Kind;
+                        break;
+                }
+            }
+        }
+
+        Visit(root, 0);
+        return result;
+    }
+
+    private sealed class BodyMaskComparer : IEqualityComparer<(TracedBody Body, int Mask)>
+    {
+        public bool Equals((TracedBody Body, int Mask) x, (TracedBody Body, int Mask) y) =>
+            ReferenceEquals(x.Body, y.Body) && x.Mask == y.Mask;
+
+        public int GetHashCode((TracedBody Body, int Mask) obj) =>
+            HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Body), obj.Mask);
+    }
 
     /// <summary>
     /// The decisive link of each event on its own path (ПР-9): the failing link of the highest priority
