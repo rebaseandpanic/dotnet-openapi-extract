@@ -300,15 +300,21 @@ public static class DocumentTagsExtractor
     {
         var actions = context.Trace.ConsumedActions
             .Where(a => a.Verdict.Kind != VerdictKind.Foreign && a.Action.Node is InvocationExpressionSyntax or AssignmentExpressionSyntax
-                        && (a.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" } || a.Action.Kind == ActionKind.Transformer))
+                        && (a.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" } || a.Action.Kind == ActionKind.Transformer
+                            // An unapplied registration whose writes are not seen may declare a document and set any field.
+                            || a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen or OptionsKind.OpenApi }, Verdict.Kind: VerdictKind.NotApplied }))
             .ToList();
         var ordered = actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
             .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure))
             .ToList();
 
+        // The key of the document an action declares or sets; null for a registration of SwaggerGenOptions
+        // whose writes are not seen: it may be any document.
         string? KeyOf(ActionRuns traced)
         {
-            var declaration = traced.Action.Kind == ActionKind.Transformer
+            if (traced.Action is { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen })
+                return null;
+            var declaration = traced.Action.Kind is ActionKind.Transformer or ActionKind.Registration
                 ? traced.Action.Options?.Registration as InvocationExpressionSyntax
                 : (InvocationExpressionSyntax)traced.Action.Node;
             if (declaration == null)
@@ -319,7 +325,7 @@ public static class DocumentTagsExtractor
 
         // The choice of the document: the first applied declaration; an unapplied one before it that may
         // name another document makes it unknown.
-        var declarations = ordered.Where(a => a.Action.Kind == ActionKind.Call).ToList();
+        var declarations = ordered.Where(a => a.Action.Kind is ActionKind.Call or ActionKind.Registration).ToList();
         var first = declarations.FirstOrDefault(a => a.Verdict.Kind == VerdictKind.Applied);
         if (first == null)
             return NoDocument;
@@ -331,7 +337,8 @@ public static class DocumentTagsExtractor
         var applied = new List<AppliedDeclaration>();
         foreach (var traced in ordered)
         {
-            if (!string.Equals(KeyOf(traced), selected, StringComparison.Ordinal))
+            if (KeyOf(traced) is { } key && !string.Equals(key, selected, StringComparison.Ordinal)
+                || KeyOf(traced) == null && traced.Action.Kind != ActionKind.Registration)
                 continue;
             var isApplied = traced.Verdict.Kind == VerdictKind.Applied;
             switch (traced.Action)
@@ -355,8 +362,8 @@ public static class DocumentTagsExtractor
                     contributions.Add(new Contribution(false, [], [FieldOfInfoMember(member)]));
                     break;
 
-                case { Kind: ActionKind.Transformer }:
-                    // A transformer type or instance: not read, it may set any field.
+                case { Kind: ActionKind.Transformer or ActionKind.Registration }:
+                    // A transformer type or instance, a registration whose writes are not seen: not read, it may set any field.
                     contributions.Add(new Contribution(false, [], AllFields));
                     break;
             }

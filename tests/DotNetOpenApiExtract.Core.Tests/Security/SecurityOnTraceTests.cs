@@ -393,4 +393,22 @@ public class SecurityOnTraceTests
             .Which.Subjects.Should().Equal("S");
         TraceBuild.Requirements(document).Select(r => string.Join("+", r)).Should().Equal("S", "S");
     }
+
+    [Fact]
+    public void UnreadRegistrationBeforeADefinition_MakesTheNameUnknown()
+    {
+        // ПР-6 (Ф2): a registration whose writes are not seen may define any name; before the first applied
+        // definition of S it makes S unknown.
+        var program = ProgramHeader + """
+            Action<SwaggerGenOptions> configure = c => c.AddSecurityDefinition("Other", Scheme("X-Other"));
+            configure = c => c.AddSecurityDefinition("S", Scheme("X-Other"));
+            builder.Services.AddSwaggerGen(configure);
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("S", Scheme("X-S")));
+            builder.Build().Run();
+            """ + SchemeFactory;
+
+        var (document, _) = TraceBuild.WithProgram(Dll, program);
+
+        TraceBuild.SchemeNames(document).Should().NotContain("S");
+    }
 }

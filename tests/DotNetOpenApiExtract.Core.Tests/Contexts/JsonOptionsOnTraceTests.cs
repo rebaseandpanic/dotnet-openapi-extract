@@ -401,4 +401,18 @@ public class JsonOptionsOnTraceTests
 
         mvc.GlobalConverterTypeNames.Should().HaveCount(count);
     }
+
+    [Fact]
+    public void UnreadRegistrationAfterTheUnconditional_MakesThePolicyUnknown()
+    {
+        // ПР-6 (Ф2): a registration of the MVC options whose writes are not seen may set the policy.
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            Action<Microsoft.AspNetCore.Mvc.JsonOptions> configure = o => o.JsonSerializerOptions.WriteIndented = true;
+            configure = o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower;
+            builder.Services.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(configure);
+            """);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+    }
 }

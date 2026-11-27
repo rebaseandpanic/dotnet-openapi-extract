@@ -306,6 +306,20 @@ public class ApiVersionSubstitutionTests
             .Which.Subjects.Should().Equal("SubstituteApiVersionInUrl");
     }
 
+    [Fact]
+    public void UnreadRegistrationAfterTheAssignment_LeavesTheSettingUnknown()
+    {
+        // ПР-6 (Ф2): a registration of ApiExplorerOptions whose writes are not seen may set any field.
+        var (document, _) = BuildWithProgram("""
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o => o.SubstituteApiVersionInUrl = true);
+            Action<ApiExplorerOptions> configure = o => o.SubstitutionFormat = "VV";
+            configure = o => o.SubstituteApiVersionInUrl = false;
+            builder.Services.Configure(configure);
+            """);
+
+        PathParameters(Get(document, "/api/v{version}/agents/{id}")).Should().BeEquivalentTo(["version", "id"]);
+    }
+
     private static OpenApiDocumentOptions With(
         OpenApiDocumentOptions options, bool? substitute = null, string? apiVersion = null, string? format = null) => new()
     {

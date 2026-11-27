@@ -184,6 +184,17 @@ public static class JsonOptionsExtractor
         var scalars = ConfigurationTrace.InApplicationOrder(runs.Where(r => !(r.Action.Field is { } f && SettingOf(f) == "Converters")), byLastRun: true);
         foreach (var traced in scalars.Concat(converters))
         {
+            // A registration the trace does not apply and whose writes are not seen may set any scalar setting
+            // of its context (ПР-6): they are unknown from here; of both contexts when its type does not bind.
+            if (traced is { Action: { Kind: ActionKind.Registration, Options: { } registered }, Verdict.Kind: VerdictKind.NotApplied })
+            {
+                if (registered.Kind != OptionsKind.HttpJson)
+                    mvc.Forget();
+                if (registered.Kind != OptionsKind.MvcJson)
+                    http.Forget();
+                continue;
+            }
+
             if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: { } field } action
                 || traced.Verdict.Kind == VerdictKind.Foreign
                 || SettingOf(field) is not { } setting)
@@ -295,6 +306,15 @@ public static class JsonOptionsExtractor
                         WarnNonLiteral(onDiagnostic, setting, value);
                     break;
             }
+        }
+
+        /// <summary>Every scalar setting becomes unknown.</summary>
+        public void Forget()
+        {
+            _propertyNamingPolicy = null;
+            _dictionaryKeyPolicy = null;
+            _defaultIgnoreCondition = null;
+            _numberHandling = null;
         }
 
         private void Set(string setting, object? value)

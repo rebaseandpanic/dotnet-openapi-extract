@@ -128,4 +128,21 @@ public class InfoOnTraceTests
         TraceBuild.At(document, "/info/description").Should().BeNull();
         TraceBuild.Text(document, "/info/summary").Should().Be("Later summary");
     }
+
+    [Fact]
+    public void UnreadRegistrationBeforeTheFirstDeclaration_MakesTheChoiceUnknown()
+    {
+        // ПР-6 (Ф2): a registration of SwaggerGenOptions whose writes are not seen may declare the first document.
+        var program = ProgramHeader + """
+            Action<SwaggerGenOptions> configure = c => c.SwaggerDoc("other", new OpenApiInfo { Title = "Other", Version = "1" });
+            configure = c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Unseen", Version = "1" });
+            builder.Services.AddSwaggerGen(configure);
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Declared", Version = "1" }));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().NotBe("Declared").And.NotBe("Unseen");
+    }
 }

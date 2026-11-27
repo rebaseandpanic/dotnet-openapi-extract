@@ -155,7 +155,10 @@ public static class SecuritySchemeExtractor
 
         var reached = context.Trace.ConsumedActions.Where(a => a.Verdict.Kind != VerdictKind.Foreign).ToList();
         var calls = reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax }).ToList();
-        var definitions = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition"));
+        // The definitions, and the unapplied registrations of SwaggerGenOptions whose writes are not seen (a
+        // delegate the tool does not read, a section binding): such a registration may define any name.
+        var definitions = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityDefinition")
+            .Concat(reached.Where(a => a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen }, Verdict.Kind: VerdictKind.NotApplied })));
         var requirements = InApplicationOrder(calls.Where(a => a.Action.Name == "AddSecurityRequirement"));
 
         // The first name decides the scheme; null: the name is unknown, an unapplied definition came first.
@@ -209,8 +212,16 @@ public static class SecuritySchemeExtractor
 
         // ── 2. AddSecurityDefinition registrations ────────────────────────────
         var locations = new Dictionary<string, string>(StringComparer.Ordinal);
+        // Set once an unapplied action that may define any name came: every name not decided before it is unknown (ПР-6).
+        var anyNameUnknown = false;
         foreach (var traced in definitions)
         {
+            if (traced.Action.Kind == ActionKind.Registration)
+            {
+                anyNameUnknown = true;
+                continue;
+            }
+
             var invocation = (InvocationExpressionSyntax)traced.Action.Node;
             // A parameter of a helper is the argument of its call on the path of this definition.
             var view = traced.Action.View.Select(v => ObjectView.Of(ArgumentValues.Resolve(v.Expression, traced.CallPath))).ToList();
@@ -232,6 +243,12 @@ public static class SecuritySchemeExtractor
                     Message        = $"{where}: AddSecurityDefinition call with non-literal name — skipped.",
                     SourceLocation = where,
                 });
+                continue;
+            }
+
+            if (anyNameUnknown && !decided.ContainsKey(name!))
+            {
+                decided[name!] = null;
                 continue;
             }
 

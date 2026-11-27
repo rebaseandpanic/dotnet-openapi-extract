@@ -84,6 +84,17 @@ public static class ApiExplorerOptionsExtractor
 
         foreach (var traced in context.Trace.InApplicationOrder(byLastRun: true, OptionsKind.ApiExplorer))
         {
+            // A registration the trace does not apply and whose writes are not seen (a delegate the tool does
+            // not read, a section binding) may set either field (ПР-6): both are unknown from here.
+            if (traced is { Action.Kind: ActionKind.Registration, Verdict.Kind: VerdictKind.NotApplied })
+            {
+                unreadable = true;
+                substitute = null;
+                substituteLocation = null;
+                format = null;
+                continue;
+            }
+
             if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: SubstituteName or FormatName, Node: AssignmentExpressionSyntax assignment } action)
                 continue;
 
