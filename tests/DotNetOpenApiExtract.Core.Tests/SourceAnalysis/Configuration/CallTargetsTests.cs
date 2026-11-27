@@ -120,4 +120,80 @@ public class CallTargetsTests
         notApplied.Where(d => d.Subjects[0] == "unreadable-delegate").Should().ContainSingle()
             .Which.Subjects.Should().Equal("unreadable-delegate", "ConfigureServices");
     }
+
+    [Fact]
+    public void ConditionalAccess_ToStartupOptionsClassAndDelegate_IsConditional()
+    {
+        // ПР-3: the part after ?. runs only under a condition; UseStartup, an options class and a delegate
+        // reached through it give their warning at the conditional access.
+        var program = ProgramHeader + """
+            IWebHostBuilder? webHost = builder.WebHost;
+            webHost?.UseStartup(typeof(MyStartup)); // startup access
+            IServiceCollection? services = builder.Services;
+            services?.ConfigureOptions<MySetup>(); // options class access
+            var holder = new Holder();
+            builder.Services.Configure<SwaggerGenOptions>(holder?.Setup!); // delegate access
+            builder.Build().Run();
+
+            sealed class MyStartup
+            {
+                public void ConfigureServices(IServiceCollection s) =>
+                    s.AddSwaggerGen(c => c.AddSecurityDefinition("Q1", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Q1" }));
+            }
+
+            sealed class MySetup : Microsoft.Extensions.Options.IConfigureOptions<SwaggerGenOptions>
+            {
+                public void Configure(SwaggerGenOptions c) =>
+                    c.AddSecurityDefinition("Q2", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Q2" });
+            }
+
+            sealed class Holder
+            {
+                public Action<SwaggerGenOptions>? Setup { get; set; }
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Feature, string.Join(",", d.Subjects))).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// startup access"), "security", "conditional,AddSecurityDefinition"),
+            (ProgramLine(program, "// options class access"), "security", "conditional,AddSecurityDefinition"),
+            (ProgramLine(program, "// delegate access"), (string?)null, "conditional,Configure"),
+        ]);
+    }
+
+    [Fact]
+    public void WithoutBinding_ConditionalExtensionCallAndExtensionGroup_ReachTheirBodies()
+    {
+        // ПР-8: a call that does not bind is resolved by the one fitting declaration — x?.M() by an
+        // extension with this, a group x.M of a delegate of one parameter by an extension of two.
+        var program = ProgramHeader + """
+            IServiceCollection? services = builder.Services;
+            services?.AddDocs(); // conditional extension
+            builder.Services.AddSwaggerGen(services.Apply);
+            builder.Build().Run();
+
+            static class Extensions
+            {
+                public static void AddDocs(this IServiceCollection s) =>
+                    s.AddSwaggerGen(c => c.AddSecurityDefinition("Q3", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Q3" }));
+
+                public static void Apply(this IServiceCollection s, SwaggerGenOptions c)
+                {
+                    if (s.Count > 0) { // group branch
+                        c.AddSecurityDefinition("Q4", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Q4" });
+                    }
+                }
+            }
+            """;
+
+        var notApplied = BuildWithProgram(ConditionalFormsFixture.Dll, program, withObj: false).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().BeEquivalentTo(
+        [
+            (ProgramLine(program, "// conditional extension"), "conditional"),
+            (ProgramLine(program, "// group branch"), "conditional"),
+        ]);
+    }
 }

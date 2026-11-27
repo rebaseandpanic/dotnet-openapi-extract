@@ -17,9 +17,17 @@ internal static class WalkHarness
     /// in a copy of its project directory with <c>obj/</c>: the PDB confirms the compiled files, Program.cs
     /// changed after the build, every input of binding is there.
     /// </summary>
-    public static IReadOnlyList<ExtractionDiagnostic> BuildWithProgram(string assemblyPath, string program, params (string RelativePath, string Text)[] others)
+    public static IReadOnlyList<ExtractionDiagnostic> BuildWithProgram(string assemblyPath, string program, params (string RelativePath, string Text)[] others) =>
+        BuildWithProgram(assemblyPath, program, withObj: true, others);
+
+    /// <summary>
+    /// <see cref="BuildWithProgram(string, string, ValueTuple{string, string}[])"/>; without <c>obj/</c>
+    /// (<paramref name="withObj"/> false) the implicit usings are missing and the calls on framework types
+    /// do not bind: the path of degradation.
+    /// </summary>
+    public static IReadOnlyList<ExtractionDiagnostic> BuildWithProgram(string assemblyPath, string program, bool withObj, params (string RelativePath, string Text)[] others)
     {
-        using var root = BuildOutputVariants.SourceRootCopy(assemblyPath, withObj: true);
+        using var root = BuildOutputVariants.SourceRootCopy(assemblyPath, withObj);
         File.WriteAllText(Path.Combine(root.Path, "Program.cs"), program);
         foreach (var (relativePath, text) in others)
             File.WriteAllText(Path.Combine(root.Path, relativePath), text);

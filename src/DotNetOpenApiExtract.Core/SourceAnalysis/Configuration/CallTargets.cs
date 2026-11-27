@@ -71,7 +71,7 @@ internal sealed class CallTargets
             return ConfigurationSurface.IsDeclaredInSource(symbol) ? OfSymbol(symbol, receiver) : null;
 
         var matching = MatchingDeclarations(invocation.Expression, invocation.ArgumentList.Arguments.Count).ToList();
-        var receiverIsThis = invocation.Expression is MemberAccessExpressionSyntax;
+        var receiverIsThis = invocation.Expression is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax;
         return matching.Count switch
         {
             0 => null,
@@ -217,6 +217,9 @@ internal sealed class CallTargets
 
         return _declarationsByName[name].Where(declaration => expression switch
         {
+            // x?.M(…): an extension on the receiver; the receiver is not a type here.
+            MemberBindingExpressionSyntax =>
+                declaration is MethodDeclarationSyntax bound && IsExtension(bound) && Accepts(bound.ParameterList, arguments + 1),
             MemberAccessExpressionSyntax member =>
                 declaration is MethodDeclarationSyntax method
                 && (IsExtension(method) && Accepts(method.ParameterList, arguments + 1)
@@ -277,7 +280,7 @@ internal sealed class CallTargets
 
         // A group on a receiver fits an extension by its this parameter, a static method by its whole list.
         var matching = group is MemberAccessExpressionSyntax
-            ? MatchingDeclarations(group, parameters - 1).Where(IsExtension)
+            ? MatchingDeclarations(group, parameters).Where(IsExtension)
                 .Concat(MatchingDeclarations(group, parameters).Where(d => !IsExtension(d)))
                 .Distinct().ToList()
             : MatchingDeclarations(group, parameters).ToList();
@@ -415,6 +418,7 @@ internal sealed class CallTargets
         var name = invocation.Expression switch
         {
             MemberAccessExpressionSyntax member => member.Name,
+            MemberBindingExpressionSyntax binding => binding.Name,
             SimpleNameSyntax simple => simple,
             _ => null,
         };

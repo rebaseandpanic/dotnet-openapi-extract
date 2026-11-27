@@ -1047,8 +1047,15 @@ internal sealed class ConfigurationWalker
         var value = ObjectView.Strip(argument);
         if (IsChoice(value) != null)
         {
-            foreach (var candidate in Candidates(value))
+            var candidates = Candidates(value).ToList();
+            foreach (var candidate in candidates)
                 ReadDelegate(registration, name, candidate, arguments, receiver, options, arity);
+            // A choice whose values the tool cannot take apart (x?.Setup) is not read, under its condition.
+            if (candidates.Count == 0)
+            {
+                Eval(value);
+                UnreadDelegate(registration, name, value, receiver, options, LinkOutcome.No(LinkReason.UnreadableDelegate), bound: true);
+            }
             return;
         }
 
