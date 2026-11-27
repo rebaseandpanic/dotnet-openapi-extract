@@ -113,6 +113,20 @@ public sealed class BuildRecordSelectionTests
             .Which.Subjects.Should().Contain(["Program.cs", "Program.Old.cs"]);
     }
 
+    /// <summary>
+    /// A partial match whose only entry-point candidate is a copy the PDB does not name (Program.cs, which
+    /// the PDB names, is absent): the copy is not read as the program.
+    /// </summary>
+    [Fact]
+    public void PartialMatch_LoneCopyNotInThePdb_IsNotTheEntryPoint()
+    {
+        using var root = SourceRoot(("Controllers/ItemsController.cs", Controller), ("Program.Old.cs", StrayProgram));
+
+        var (document, _) = Build(TestPaths.StrayEntryApiDll, root.Path);
+
+        SchemeNames(document).Should().NotContain("Stray");
+    }
+
     // ── M008: changed files are an overlay on the state ──────────────────────
 
     [Fact]

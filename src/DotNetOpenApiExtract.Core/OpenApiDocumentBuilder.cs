@@ -2834,7 +2834,7 @@ public sealed class OpenApiDocumentBuilder
 
             // 3. Locate entry-point syntax node.
             var candidates = EntryPointFinder.FindAll(loader.Assembly.EntryPoint, compilationResult.Compilation);
-            var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, record.PdbMatchedFiles, diagnostics);
+            var entryPointNode = ChooseEntryPoint(candidates, sourceRoot, record.State == CompiledFilesState.Partial, record.PdbMatchedFiles, diagnostics);
 
             return new SourceAnalysisContext(compilationResult, entryPointNode, record, configurationReadable: true);
         }
@@ -2868,19 +2868,30 @@ public sealed class OpenApiDocumentBuilder
     /// The entry point among <paramref name="candidates"/>. One is the entry point. Several happen only when
     /// the compiled files are not confirmed and the source root holds files the assembly was not built from
     /// (a <c>Program.Old.cs</c> copy, a file excluded with <c>&lt;Compile Remove&gt;</c>): a warning names the
-    /// candidates, and the one file among them the PDB names (<paramref name="pdbFiles"/>, a partial match)
-    /// is taken; without such a file, the <c>Program.cs</c> nearest to the source root; when there is no
-    /// such single file, none is taken — a guess could read the configuration of code the assembly does
-    /// not contain.
+    /// candidates. In a partial match only the one candidate the PDB names (<paramref name="pdbFiles"/>) is
+    /// taken, a lone candidate included; when the PDB names none, none is taken, with the warning. Without
+    /// a PDB match the <c>Program.cs</c> nearest to the source root is taken; when there is no such single
+    /// file, none is — a guess could read the configuration of code the assembly does not contain.
     /// </summary>
     private static SyntaxNode? ChooseEntryPoint(
         IReadOnlyList<SyntaxNode> candidates,
         string sourceRoot,
+        bool partialMatch,
         IReadOnlyList<string> pdbFiles,
         DiagnosticBag diagnostics)
     {
-        if (candidates.Count <= 1)
+        var named = candidates
+            .Where(c => pdbFiles.Contains(c.SyntaxTree.FilePath, StringComparer.Ordinal))
+            .ToList();
+
+        // A partial match reads every file under the root for the walk, but only the file the PDB names
+        // is the entry point: a lone candidate the PDB does not name is a copy, not the program.
+        if (partialMatch && candidates.Count == 1 && named.Count == 1)
+            return named[0];
+        if (!partialMatch && candidates.Count <= 1)
             return candidates.FirstOrDefault();
+        if (candidates.Count == 0)
+            return null;
 
         string Relative(SyntaxNode node) => Path.GetRelativePath(sourceRoot, node.SyntaxTree.FilePath).Replace('\\', '/');
         int Depth(SyntaxNode node) => Relative(node).Count(c => c == '/');
@@ -2888,11 +2899,10 @@ public sealed class OpenApiDocumentBuilder
         var programs = candidates
             .Where(c => string.Equals(Path.GetFileName(c.SyntaxTree.FilePath), "Program.cs", StringComparison.OrdinalIgnoreCase))
             .ToList();
-        var named = candidates
-            .Where(c => pdbFiles.Contains(c.SyntaxTree.FilePath, StringComparer.Ordinal))
-            .ToList();
         var nearest = programs.Count == 0 ? [] : programs.Where(p => Depth(p) == programs.Min(Depth)).ToList();
-        var chosen = named.Count == 1 ? named[0] : nearest.Count == 1 ? nearest[0] : null;
+        var chosen = partialMatch
+            ? (named.Count == 1 ? named[0] : null)
+            : nearest.Count == 1 ? nearest[0] : null;
 
         var names = candidates.Select(Relative).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
         diagnostics.Report(new ExtractionDiagnostic
