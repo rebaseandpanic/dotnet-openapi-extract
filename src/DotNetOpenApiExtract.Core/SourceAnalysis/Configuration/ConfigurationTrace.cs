@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 
@@ -355,6 +356,34 @@ internal sealed class ConfigurationTrace
         Expand(Root, [], [Root.Node], ImmutableList<ConfigurationLink>.Empty, static _ => null);
 
     /// <summary>
+    /// The actions as the consumers fold them, in execution order: <see cref="Actions"/>, except that a call
+    /// repeated right after an equal one is read once. Equal calls lead to one traced body (the same key
+    /// of its summary), write their arguments the same way, have links with one verdict and hold no
+    /// removal and no read of options: the second runs the same actions with the same values and verdicts,
+    /// and every fold of a consumer — the last value wins, the first value wins, an unapplied action makes
+    /// a value unknown — ends the same after it. A call graph that calls each helper twice stays linear.
+    /// </summary>
+    /// <remarks>
+    /// What the repeat would add is only a copy of what the first call added: a requirement, a converter,
+    /// a definition of the same name. A consumer that warns of a definition repeated with equal values does
+    /// so for the first repeat of different values, which this stream keeps.
+    /// </remarks>
+    public IEnumerable<TracedAction> ConsumedActions =>
+        Expand(Root, [], [Root.Node], ImmutableList<ConfigurationLink>.Empty, static _ => null, collapseRepeats: true);
+
+    /// <summary>
+    /// The consumed actions that configure options of a kind <paramref name="kinds"/> holds, in the order
+    /// the options apply them: every <c>Configure</c> in execution order, then every <c>PostConfigure</c>
+    /// in execution order (Microsoft.Extensions.Options).
+    /// </summary>
+    public IEnumerable<TracedAction> InApplicationOrder(params OptionsKind[] kinds)
+    {
+        var actions = ConsumedActions.Where(a => a.Action.Options is { } options && kinds.Contains(options.Kind)).ToList();
+        return actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
+            .Concat(actions.Where(a => a.Action.Phase == OptionsPhase.PostConfigure));
+    }
+
+    /// <summary>
     /// The actions of <paramref name="body"/> on their full paths. <paramref name="removalAfterBody"/>
     /// gives, for an options type, the first removal that runs after the body in its callers.
     /// </summary>
@@ -363,12 +392,17 @@ internal sealed class ConfigurationTrace
         ImmutableList<SyntaxNode> callPath,
         ImmutableList<SyntaxNode> bodies,
         ImmutableList<ConfigurationLink> prefix,
-        Func<OptionsKind, ConfigurationLink?> removalAfterBody)
+        Func<OptionsKind, ConfigurationLink?> removalAfterBody,
+        bool collapseRepeats = false)
     {
         for (var i = 0; i < body.Entries.Count; i++)
         {
             var index = i;
             ConfigurationLink? RemovalAfterEntry(OptionsKind kind) => RemovalAfter(body, index, kind) ?? removalAfterBody(kind);
+
+            if (collapseRepeats && i > 0 && body.Entries[i] is CallEntry repeat && body.Entries[i - 1] is CallEntry previous
+                && IsRepeat(previous, repeat))
+                continue;
 
             switch (body.Entries[i])
             {
@@ -380,12 +414,27 @@ internal sealed class ConfigurationTrace
                     break;
 
                 case CallEntry call:
-                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), bodies.Add(call.Body.Node), prefix.AddRange(call.Links), RemovalAfterEntry))
+                    foreach (var inner in Expand(call.Body, callPath.Add(call.Call), bodies.Add(call.Body.Node), prefix.AddRange(call.Links), RemovalAfterEntry, collapseRepeats))
                         yield return inner;
                     break;
             }
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="repeat"/>, right after <paramref name="previous"/>, runs the same actions
+    /// with the same values and verdicts: one traced body without events, arguments written alike, links
+    /// with one verdict.
+    /// </summary>
+    private static bool IsRepeat(CallEntry previous, CallEntry repeat) =>
+        ReferenceEquals(previous.Body, repeat.Body)
+        && !repeat.Body.HasEvents
+        && previous.Call is InvocationExpressionSyntax first && repeat.Call is InvocationExpressionSyntax second
+        && Microsoft.CodeAnalysis.CSharp.SyntaxFactory.AreEquivalent(first.ArgumentList, second.ArgumentList)
+        && VerdictClass(previous.Links) == VerdictClass(repeat.Links);
+
+    private static (LinkReason? Reason, bool Foreign) VerdictClass(IReadOnlyList<ConfigurationLink> links) =>
+        (LinkProof.Decisive(links)?.Failure, links.Any(l => l is { Failure: not null, Foreign: true }));
 
     /// <summary>
     /// The occurrence of the registration of <paramref name="action"/>: the nearest body on its path that
