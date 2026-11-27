@@ -57,9 +57,9 @@ public sealed class JsonContextOptions
         || GlobalConverterTypeNames.Count > 0;
 
     /// <summary>
-    /// Whether the configuration applies at least one setting of the serializer options of this context —
-    /// any setting, wherever it is written, whatever its value: kept apart from the values above, which
-    /// may be unknown although a setting was applied.
+    /// Whether the configuration applies at least one setting of the JSON options of this context — any
+    /// setting, of the options or of their serializer options, wherever it is written, whatever its value:
+    /// kept apart from the values above, which may be unknown although a setting was applied.
     /// </summary>
     internal bool HasAppliedSetting { get; init; }
 
@@ -195,10 +195,20 @@ public static class JsonOptionsExtractor
                 continue;
             }
 
-            if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: { } field } action
-                || traced.Verdict.Kind == VerdictKind.Foreign
-                || SettingOf(field) is not { } setting)
+            if (traced.Action is not { Kind: ActionKind.FieldWrite, Field: { } field } action || traced.Verdict.Kind == VerdictKind.Foreign)
                 continue;
+
+            // Any applied write of the options counts as a setting of JSON for --naming-policy (US-4), a property
+            // of JsonOptions itself included; only those of the serializer options are read as values.
+            if (SettingOf(field) is not { } setting)
+            {
+                if (traced.Verdict.Kind == VerdictKind.Applied)
+                {
+                    if (action.Options!.Kind == OptionsKind.MvcJson) mvc.MarkApplied();
+                    else if (action.Options.Kind == OptionsKind.HttpJson) http.MarkApplied();
+                }
+                continue;
+            }
 
             if (action.Options!.Kind == OptionsKind.JsonUnknownContext)
             {
@@ -308,6 +318,9 @@ public static class JsonOptionsExtractor
                     break;
             }
         }
+
+        /// <summary>The context applies a setting of JSON whose value is not read.</summary>
+        public void MarkApplied() => _applied = true;
 
         /// <summary>Every scalar setting becomes unknown.</summary>
         public void Forget()

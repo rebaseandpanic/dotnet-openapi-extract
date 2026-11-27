@@ -498,4 +498,15 @@ public class JsonOptionsOnTraceTests
         mvc.GlobalConverterTypeNames.Should().HaveCount(count);
         diagnostics.Any(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting).Should().Be(warned);
     }
+
+    [Fact]
+    public void AppliedSettingOfTheJsonOptionsThemselves_KeepsTheFlagOut()
+    {
+        // US-4 «ни одной применённой настройки JSON (любой)» (Ф14): a property of JsonOptions itself counts.
+        var (document, _) = Build("""
+            builder.Services.AddControllers().AddJsonOptions(o => o.AllowInputFormatterExceptionMessages = false);
+            """, namingPolicy: JsonNamingPolicy.KebabCaseLower);
+
+        ItemIdName(document, Mvc).Should().Be(Camel);
+    }
 }
