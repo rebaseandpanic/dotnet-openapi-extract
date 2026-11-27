@@ -63,6 +63,7 @@ public class CompiledSourceSelectionTests
 
         SchemeNames(document).Should().Equal("Real");
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SourceEntryPointAmbiguous);
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed);
     }
 
     public static TheoryData<string> StrayFileNames =>
@@ -119,6 +120,7 @@ public class CompiledSourceSelectionTests
         SchemeNames(document).Should().BeEmpty();
         diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SourceCompiledFilesAmbiguous)
             .Which.Subjects.Should().Equal("Program.cs", "StrayEntryApi/Program.cs");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed);
     }
 
     /// <summary>

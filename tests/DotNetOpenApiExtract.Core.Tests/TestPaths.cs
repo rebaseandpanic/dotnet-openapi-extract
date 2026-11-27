@@ -78,6 +78,24 @@ internal static class TestPaths
     public static string PackageTypesApiDll  => FindFixtureDll("PackageTypesApi");
 
     /// <summary>
+    /// Path to the JwtConstantEntryApi test fixture DLL: Program.cs declares a security scheme named by
+    /// <c>JwtBearerDefaults.AuthenticationScheme</c> of the JWT bearer package.
+    /// </summary>
+    public static string JwtConstantEntryApiDll => FindFixtureDll("JwtConstantEntryApi");
+
+    /// <summary>
+    /// Path to the PreprocessorSymbolApi test fixture DLL: <c>#if SYMBOL</c> / <c>#elif OTHER</c> /
+    /// <c>#else</c> schemes, built with the symbol <c>SYMBOL</c> only.
+    /// </summary>
+    public static string PreprocessorSymbolApiDll => FindFixtureDll("PreprocessorSymbolApi");
+
+    /// <summary>The same sources as <see cref="PreprocessorSymbolApiDll"/>, built with the symbol <c>OTHER</c> only.</summary>
+    public static string PreprocessorOtherApiDll => FindFixtureDll("PreprocessorOtherApi");
+
+    /// <summary>The same sources as <see cref="PreprocessorSymbolApiDll"/>, built without any preprocessor symbol.</summary>
+    public static string PreprocessorNoneApiDll => FindFixtureDll("PreprocessorNoneApi");
+
+    /// <summary>
     /// Path to the built CLI (<c>src/DotNetOpenApiExtract.Cli/bin/**/DotNetOpenApiExtract.Cli.dll</c>),
     /// resolved by the same convention as the fixtures.
     /// </summary>
