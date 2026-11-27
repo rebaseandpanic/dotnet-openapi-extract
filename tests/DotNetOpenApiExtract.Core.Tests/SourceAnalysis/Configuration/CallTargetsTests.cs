@@ -243,4 +243,27 @@ public class CallTargetsTests
 
         notApplied.Select(d => (d.SourceLocation, d.Subjects[0])).Should().Equal([(ProgramLine(program, "// branch"), "conditional")]);
     }
+
+    [Fact]
+    public void BodyOutsideTheCompilation_IsMatchedByItsSignature_AndNestedOptionsCarryConfiguration()
+    {
+        // ПР-2: a call into a body that is not in the compilation is not applied. The target assembly
+        // declares LinkedSwaggerSetup.AddLinkedSwagger with one parameter and not as an extension: a call
+        // with another number of arguments, or as an extension, is not that method. A call that hands it
+        // the serializer options of JSON options carries configuration.
+        var program = """
+            using LinkedFileApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            LinkedSwaggerSetup.AddLinkedSwagger(builder.Services, 5);
+            builder.Services.AddLinkedSwagger();
+            builder.Services.AddControllers().AddJsonOptions(o => LinkedSwaggerSetup.AddLinkedSwagger(o.JsonSerializerOptions)); // nested
+            builder.Build().Run();
+            """;
+
+        var notApplied = BuildWithProgram(TestPaths.FixtureDll("LinkedFileApi"), program).NotApplied();
+
+        notApplied.Select(d => (d.SourceLocation, string.Join(",", d.Subjects))).Should().Equal(
+            [(ProgramLine(program, "// nested"), "not-compiled,AddLinkedSwagger")]);
+    }
 }

@@ -90,11 +90,14 @@ internal sealed class CallTargets
         if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name)
             return false;
         var methods = TargetMethodsOfAssembly();
+        var arguments = invocation.ArgumentList.Arguments.Count;
         return invocation.Expression switch
         {
-            MemberAccessExpressionSyntax member when Receiver(member.Expression) is { } type && methods.Declares(type, name) => true,
-            MemberAccessExpressionSyntax => methods.DeclaresExtension(name),
-            _ => methods.DeclaresAny(name),
+            // T.M(…): a static method of T; x.M(…) on a value: an extension method taking x as this.
+            MemberAccessExpressionSyntax member when Receiver(member.Expression) is { } type
+                                                     && methods.Find(name).Any(m => m.Type == type && m.Accepts(arguments)) => true,
+            MemberAccessExpressionSyntax or MemberBindingExpressionSyntax => methods.Find(name).Any(m => m.IsExtension && m.Accepts(arguments + 1)),
+            _ => methods.Find(name).Any(m => m.Accepts(arguments)),
         };
     }
 
@@ -462,17 +465,19 @@ internal sealed class CallTargets
     }
 
     /// <summary>The methods the target assembly declares, by the simple name of their type.</summary>
+    /// <summary>A method the target assembly declares: its type, its parameters, whether it is an extension.</summary>
+    private sealed record TargetMethod(string Type, int Parameters, int Optional, bool IsExtension)
+    {
+        /// <summary>Whether a call with <paramref name="arguments"/> arguments fits it.</summary>
+        public bool Accepts(int arguments) => arguments <= Parameters && arguments >= Parameters - Optional;
+    }
+
+    /// <summary>The methods the target assembly declares, by name.</summary>
     private sealed class TargetMethods
     {
-        private readonly Dictionary<string, HashSet<string>> _byType = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _extensions = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _all = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<TargetMethod>> _byName = new(StringComparer.Ordinal);
 
-        public bool Declares(string type, string method) => _byType.TryGetValue(type, out var methods) && methods.Contains(method);
-
-        public bool DeclaresExtension(string method) => _extensions.Contains(method);
-
-        public bool DeclaresAny(string method) => _all.Contains(method);
+        public IReadOnlyList<TargetMethod> Find(string name) => _byName.TryGetValue(name, out var methods) ? methods : [];
 
         public static TargetMethods Read(string? path)
         {
@@ -493,17 +498,22 @@ internal sealed class CallTargets
                     var tick = typeName.IndexOf('`');
                     if (tick >= 0)
                         typeName = typeName[..tick];
-                    var isStaticClass = (type.Attributes & System.Reflection.TypeAttributes.Abstract) != 0
-                                        && (type.Attributes & System.Reflection.TypeAttributes.Sealed) != 0;
                     foreach (var methodHandle in type.GetMethods())
                     {
-                        var name = reader.GetString(reader.GetMethodDefinition(methodHandle).Name);
-                        if (!methods._byType.TryGetValue(typeName, out var set))
-                            methods._byType[typeName] = set = new HashSet<string>(StringComparer.Ordinal);
-                        set.Add(name);
-                        methods._all.Add(name);
-                        if (isStaticClass)
-                            methods._extensions.Add(name);
+                        var definition = reader.GetMethodDefinition(methodHandle);
+                        var name = reader.GetString(definition.Name);
+                        var signature = reader.GetBlobReader(definition.Signature);
+                        var header = signature.ReadSignatureHeader();
+                        if (header.IsGeneric)
+                            signature.ReadCompressedInteger();
+                        var count = signature.ReadCompressedInteger();
+                        var optional = definition.GetParameters()
+                            .Select(reader.GetParameter)
+                            .Count(p => p.SequenceNumber > 0 && (p.Attributes & System.Reflection.ParameterAttributes.Optional) != 0);
+                        var extension = definition.GetCustomAttributes().Any(a => IsExtensionAttribute(reader, reader.GetCustomAttribute(a)));
+                        if (!methods._byName.TryGetValue(name, out var list))
+                            methods._byName[name] = list = [];
+                        list.Add(new TargetMethod(typeName, count, optional, extension));
                     }
                 }
             }
@@ -513,6 +523,22 @@ internal sealed class CallTargets
             }
 
             return methods;
+        }
+
+        private static bool IsExtensionAttribute(MetadataReader reader, CustomAttribute attribute)
+        {
+            var parent = attribute.Constructor.Kind switch
+            {
+                HandleKind.MemberReference => reader.GetMemberReference((MemberReferenceHandle)attribute.Constructor).Parent,
+                HandleKind.MethodDefinition => reader.GetMethodDefinition((MethodDefinitionHandle)attribute.Constructor).GetDeclaringType(),
+                _ => default(EntityHandle),
+            };
+            return parent.Kind switch
+            {
+                HandleKind.TypeReference => reader.GetString(reader.GetTypeReference((TypeReferenceHandle)parent).Name) == "ExtensionAttribute",
+                HandleKind.TypeDefinition => reader.GetString(reader.GetTypeDefinition((TypeDefinitionHandle)parent).Name) == "ExtensionAttribute",
+                _ => false,
+            };
         }
     }
 }

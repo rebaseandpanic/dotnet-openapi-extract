@@ -1259,6 +1259,11 @@ internal sealed class ConfigurationWalker
             when ConfigurationSurface.ApplicationBuilderMembers.ContainsKey(member.Name.Identifier.Text)
                  && Lookup(owner) is ReceiverValue { Kind: ReceiverKind.ApplicationBuilder } builder =>
             new ReceiverValue(ConfigurationSurface.ApplicationBuilderMembers[member.Name.Identifier.Text], builder.Origin, builder.From),
+        // The serializer options of traced JSON options keep them.
+        MemberAccessExpressionSyntax { Expression: IdentifierNameSyntax owner } member
+            when ConfigurationSurface.JsonSerializerMembers.Contains(member.Name.Identifier.Text)
+                 && Lookup(owner) is OptionsValue { Ref.Kind: OptionsKind.MvcJson or OptionsKind.HttpJson or OptionsKind.JsonUnknownContext } options =>
+            new NestedOptionsValue(options.Ref, member.Name.Identifier.Text, options.From),
         _ => TracedValue.Unknown,
     };
 
