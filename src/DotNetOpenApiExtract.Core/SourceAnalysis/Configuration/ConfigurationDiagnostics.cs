@@ -416,6 +416,7 @@ internal static class ConfigurationDiagnostics
         LinkReason.SectionBinding            => "binds the options to a configuration section, whose values are not static",
         LinkReason.UnreadableTransformer     => "is a form of transformer the tool does not read",
         LinkReason.UnknownBody               => "registers an options class whose running body cannot be decided without binding",
+        LinkReason.Repetition                => "calls a method in more distinct states than the tool follows for one method, so this call is not read",
         _                                    => "reads the options while the configuration is still running, so the moment they are observed is not known",
     };
 
@@ -438,6 +439,7 @@ internal static class ConfigurationDiagnostics
         LinkReason.SectionBinding            => "section-binding",
         LinkReason.UnreadableTransformer     => "unreadable-transformer",
         LinkReason.UnknownBody               => "unknown-body",
+        LinkReason.Repetition                => RepetitionToken,
         _                                    => "early-read",
     };
 }

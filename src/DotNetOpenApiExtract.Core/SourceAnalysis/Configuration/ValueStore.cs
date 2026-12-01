@@ -141,6 +141,12 @@ internal sealed class ObjectState
     /// <summary>The state after the object went to code the tool does not read at <paramref name="failure"/>: nothing written so far is known.</summary>
     public ObjectState Escaped(FailedValue failure) => new([], [], failure, failure);
 
+    /// <summary>This state with every value of its members and entries passed through <paramref name="map"/>.</summary>
+    public ObjectState Map(Func<TracedValue, TracedValue> map) => new(
+        [.. Members.Select(m => m with { Value = map(m.Value) })],
+        [.. Entries.Select(e => e with { Key = map(e.Key), Value = map(e.Value) })],
+        Failure, EntriesFailure);
+
     /// <summary>
     /// The state after code that may or may not have run changed this one into <paramref name="after"/> (ПР-3):
     /// a member it wrote is unknown at its write, the entries it changed are unknown, an escape stays.

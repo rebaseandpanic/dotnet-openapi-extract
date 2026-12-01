@@ -109,6 +109,12 @@ internal enum LinkReason
 
     /// <summary>The body of an options class of the project that runs is not decided without binding (US-4).</summary>
     UnknownBody,
+
+    /// <summary>
+    /// The method is called in more distinct states than the walk follows for one body (ИНВ-5): this call is not
+    /// read, and what it could set is unknown.
+    /// </summary>
+    Repetition,
 }
 
 /// <summary>A link of the path of an action, with the reason it is not proved, if it is not.</summary>

@@ -970,6 +970,41 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh");
     }
 
+    [Fact]
+    public void GraphOfRepeatedCallsCreatingAnObject_IsWalkedInFiniteTime_WithTheCreatedObject()
+    {
+        // ИНВ-5 and US-5: every call of the leaf creates its own contact; the calls in the same states are one walk.
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "Graph", Version = "1" };
+            Graph.L0(info);
+            c.SwaggerDoc("v1", info);
+            """, "static class Graph\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info) => info.Contact = new OpenApiContact {{ Name = \"Fresh\" }};\n}}\n");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic);
+    }
+
+    [Fact]
+    public void MethodCalledInMoreStatesThanTheWalkFollows_LeavesTheObjectUnknown_AtTheLastCallNotFollowed()
+    {
+        // ИНВ-5: one body is walked in a bounded number of distinct states; a call past the bound is not read, and the
+        // object it receives is unknown from it (US-5 «отказ»): the warning of its area is at the last such call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Docs.Set(info, \"v{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var program = InSwaggerGen("var info = new OpenApiInfo { Title = \"T\", Version = \"1\" };\n" + calls + "\nc.SwaggerDoc(\"v1\", info);",
+            "static class Docs { public static void Set(OpenApiInfo info, string version) => info.Version = version; }\n");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/version").Should().NotBe("v299");
+        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic)
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

@@ -189,17 +189,30 @@ internal sealed class ConfigurationWalker
         // A body called under a registration proved to configure other options makes no write (ПР-5), and its summary
         // says so: the same body called on the host's path is another summary.
         var foreign = InForeign || callLink is { Failure: not null, Foreign: true };
-        var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(bound.Concat(captured))) { Foreign = foreign };
-        if (!_summaries.TryGetValue(key, out var summary) || summary.Entered.Any(_stack.Contains))
-            summary = Summarize(key, parameters);
-        else
+        var reached = ValueStore.Reached(bound.Concat(captured)).ToImmutableArray();
+        var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(reached)) { Foreign = foreign };
+        var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached);
+        // The summary of the same objects, or of objects in the same states that the body reads only through its
+        // arguments and captures (И1): a replay maps the objects of that summary onto these.
+        var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
+            && !summary.Entered.Any(_stack.Contains);
+        if (!replay && _walks.GetValueOrDefault(body) >= WalkBudget)
         {
-            // A replay makes the writes the body makes into the objects it was given, as a walk would (US-5).
-            foreach (var (tracked, state) in summary.Effects)
-                Write(tracked, state);
+            // ИНВ-5: the body was walked in as many distinct states as the walk follows for one body.
+            NotFollowed(call, callLink, body, bound, captured, captures);
+            return;
         }
 
-        foreach (var entered in summary.Entered)
+        if (replay)
+            Replay(summary!, call, reached);
+        else
+        {
+            _walks[body] = _walks.GetValueOrDefault(body) + 1;
+            summary = Summarize(key, parameters, shape, reached);
+            _lastSummary[body] = summary;
+        }
+
+        foreach (var entered in summary!.Entered)
             _frame.Entered.Add(entered);
         _frame.Entries.Add(new CallEntry(call, _links.Add(callLink), summary.Body));
         // The configuration ends with the body only when the call to it is proved to run.
@@ -207,7 +220,7 @@ internal sealed class ConfigurationWalker
             _configurationEnded = true;
     }
 
-    private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters)
+    private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters, ShapeKey shape, ImmutableArray<TrackedObject> reached)
     {
         var caller = _frame;
         var callerLinks = _links;
@@ -249,16 +262,137 @@ internal sealed class ConfigurationWalker
         // the state those objects had in the key, a replay gives them the same states.
         var effects = before.Where(b => !ReferenceEquals(b.Object.State, b.State)).Select(b => (b.Object, b.Object.State)).ToImmutableArray();
         var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended, effects);
-        // A body that entered a body on the path above it reads differently on another path; a local
-        // function that writes a local it captures changes its caller, which a replay would not do; a body that hands
-        // an object it creates to an object of its caller would hand the same object again on a replay, where a walk
-        // creates a new one.
+        // The objects the body creates and hands to an object of its caller: a replay hands fresh copies of them, as a
+        // walk creates new ones (US-5) — unless an action of the body itself shows one of them, which a replay shares
+        // with the first walk: then a replay hands a value not computed instead.
         var created = new HashSet<TrackedObject>(_objects.Skip(createdBefore), ReferenceEqualityComparer.Instance);
-        var handsOut = created.Count > 0 && ValueStore.Reached(effects.SelectMany(e =>
-            e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value)))).Any(created.Contains);
-        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes && !handsOut)
-            _summaries[key] = summary;
+        var handed = created.Count == 0
+            ? []
+            : ValueStore.Reached(effects.SelectMany(e => e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value))))
+                .Where(created.Contains).ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+        summary = summary with { Handed = handed, HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)) };
+        // A body that entered a body on the path above it reads differently on another path; a local
+        // function that writes a local it captures changes its caller, which a replay would not do.
+        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
+        {
+            _summaries[key] = summary with { Objects = reached };
+            // The summary holds for other objects in the same states when the body changes only objects its arguments
+            // and captures reach, and no action of it shows one of them: the views of its actions are shared by
+            // every replay, and an object they show is the object of the first walk.
+            var given = reached.ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+            if (effects.All(e => given.Contains(e.Object)) && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
+                _shapes[shape] = summary with { Objects = reached };
+        }
         return summary;
+    }
+
+    /// <summary>The most bodies of one method the walk reads in distinct states before it stops following its calls (ИНВ-5).</summary>
+    private const int WalkBudget = 256;
+
+    /// <summary>How many times each body was walked.</summary>
+    private readonly Dictionary<SyntaxNode, int> _walks = [];
+
+    /// <summary>The latest summary of each body: what a call the walk no longer follows may do.</summary>
+    private readonly Dictionary<SyntaxNode, Summary> _lastSummary = [];
+
+    /// <summary>
+    /// A replay of <paramref name="summary"/> at <paramref name="call"/>: the writes the body makes into the objects it
+    /// was given, as a walk would make them (US-5). An object the body creates and hands out is a fresh copy at each
+    /// replay — or, when an action of the body shows it, a value not computed at the call.
+    /// </summary>
+    private void Replay(Summary summary, SyntaxNode call, ImmutableArray<TrackedObject> reached)
+    {
+        // The objects of the summary's walk, in the order the key reached them, are these objects in the same order.
+        var objects = new Dictionary<TrackedObject, TrackedObject>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < summary.Objects.Length; i++)
+        {
+            if (!ReferenceEquals(summary.Objects[i], reached[i]))
+                objects[summary.Objects[i]] = reached[i];
+        }
+
+        FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
+        if (summary.Handed.Count > 0 && failed == null)
+        {
+            foreach (var original in summary.Handed)
+                objects[original] = new TrackedObject(original.Creation);
+        }
+
+        TracedValue Map(TracedValue value) => value switch
+        {
+            ReferenceValue { Object: var o } when failed != null && summary.Handed.Contains(o) => failed,
+            ReferenceValue { Object: var o } when objects.TryGetValue(o, out var mapped) => new ReferenceValue(mapped),
+            _ => value,
+        };
+
+        if (failed == null)
+        {
+            foreach (var original in summary.Handed)
+            {
+                var copy = objects[original];
+                copy.State = original.State.Map(Map);
+                _objects.Add(copy);
+            }
+        }
+
+        foreach (var (tracked, state) in summary.Effects)
+            Write(objects.GetValueOrDefault(tracked, tracked), objects.Count > 0 || failed != null ? state.Map(Map) : state);
+    }
+
+    /// <summary>The summaries that hold for any objects in the states of their key (И1).</summary>
+    private readonly Dictionary<ShapeKey, Summary> _shapes = [];
+
+    /// <summary>Whether a view of an action of <paramref name="body"/>, at any depth of its calls, reaches one of <paramref name="objects"/>.</summary>
+    private static bool Shows(TracedBody body, IReadOnlySet<TrackedObject> objects, HashSet<TracedBody> seen)
+    {
+        if (!seen.Add(body))
+            return false;
+        foreach (var entry in body.Entries)
+        {
+            switch (entry)
+            {
+                case ActionEntry { Action.View: var views }
+                    when ValueStore.Reached(views.Select(v => v.Stored).OfType<TracedValue>()).Any(objects.Contains):
+                    return true;
+                case CallEntry { Body: var nested } when Shows(nested, objects, seen):
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A call of a body the walk no longer reads in a new state (ИНВ-5): what the body could do is not known. Its actions —
+    /// as its latest summary has them — are not applied for <see cref="LinkReason.Repetition"/>: each one makes unknown
+    /// what it could set and gives the warning of its area at the call (ПР-6, ПР-9); every object its arguments and
+    /// captures reach goes to code the tool does not read at the call; a captured variable it writes is not known.
+    /// </summary>
+    private void NotFollowed(
+        SyntaxNode call, ConfigurationLink callLink, SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
+    {
+        if (_lastSummary.TryGetValue(body, out var latest))
+        {
+            foreach (var entered in latest.Entered)
+                _frame.Entered.Add(entered);
+            _frame.Entries.Add(new CallEntry(call, _links.Add(callLink).Add(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition)), latest.Body));
+        }
+
+        var failure = new FailedValue(call, ValueFailureKind.Escaped);
+        foreach (var tracked in ValueStore.Reached(bound.Concat(captured)).ToList())
+            Write(tracked, tracked.State.Escaped(failure));
+        // A registration proved to configure other options writes nothing of the host's (ПР-5).
+        if (!captures.Writes || _configurationEnded || InForeign)
+            return;
+        foreach (var symbol in captures.Symbols)
+        {
+            for (var i = _frames.Count - 1; i >= 0; i--)
+            {
+                if (_frames[i].Env.ContainsKey(symbol))
+                {
+                    SetLocal(_frames[i], symbol, new FailedValue(call, ValueFailureKind.NotStraight), call);
+                    break;
+                }
+            }
+        }
     }
 
     private void BindParameters(SeparatedSyntaxList<ParameterSyntax> parameters, Func<ParameterSyntax, TracedValue> values)
@@ -2415,8 +2549,8 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>The fingerprint of the state values can read: each object they reach, with the state it has.</summary>
-    private static ImmutableArray<object> Fingerprint(IEnumerable<TracedValue> values) =>
-        [.. ValueStore.Reached(values).SelectMany(o => new object[] { o, o.State })];
+    private static ImmutableArray<object> Fingerprint(ImmutableArray<TrackedObject> reached) =>
+        [.. reached.SelectMany(o => new object[] { o, o.State })];
 
     // =========================================================================
     // Symbols and values
@@ -2528,7 +2662,17 @@ internal sealed class ConfigurationWalker
     /// the objects created before it — the state it leaves each one it changed in (US-5).
     /// </summary>
     private sealed record Summary(
-        TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration, ImmutableArray<(TrackedObject Object, ObjectState State)> Effects);
+        TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration, ImmutableArray<(TrackedObject Object, ObjectState State)> Effects)
+    {
+        /// <summary>The objects the body creates and hands to an object of its caller.</summary>
+        public ImmutableHashSet<TrackedObject> Handed { get; init; } = [];
+
+        /// <summary>Whether an action of the body shows one of <see cref="Handed"/>.</summary>
+        public bool HandedShown { get; init; }
+
+        /// <summary>The objects the arguments and captures of the walk reached, in the order of its key.</summary>
+        public ImmutableArray<TrackedObject> Objects { get; init; } = [];
+    }
 
     /// <summary>
     /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
@@ -2560,6 +2704,77 @@ internal sealed class ConfigurationWalker
                 hash.Add(part);
             return hash.ToHashCode();
         }
+    }
+
+    /// <summary>
+    /// A key of a call that does not tell objects apart: each object its arguments and captures reach is its position in
+    /// the order they reach it, and its state holds the positions of the objects it holds. Two calls have the same
+    /// shape when they pass objects in the same states, linked the same way.
+    /// </summary>
+    private sealed class ShapeKey : IEquatable<ShapeKey>
+    {
+        private static readonly List<TrackedObject> Positions = [];
+
+        private readonly SyntaxNode _body;
+        private readonly bool _ended;
+        private readonly bool _foreign;
+        private readonly ImmutableArray<object> _parts;
+        private readonly int _hash;
+
+        private ShapeKey(SyntaxNode body, bool ended, bool foreign, ImmutableArray<object> parts)
+        {
+            _body = body;
+            _ended = ended;
+            _foreign = foreign;
+            _parts = parts;
+            var hash = new HashCode();
+            hash.Add(body);
+            hash.Add(ended);
+            hash.Add(foreign);
+            foreach (var part in parts)
+                hash.Add(part);
+            _hash = hash.ToHashCode();
+        }
+
+        public static ShapeKey Of(
+            SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, bool ended, bool foreign, ImmutableArray<TrackedObject> reached)
+        {
+            var position = new Dictionary<TrackedObject, TrackedObject>(ReferenceEqualityComparer.Instance);
+            lock (Positions)
+            {
+                for (var i = 0; i < reached.Length; i++)
+                {
+                    if (Positions.Count == i)
+                        Positions.Add(new TrackedObject(null));
+                    position[reached[i]] = Positions[i];
+                }
+            }
+
+            TracedValue Map(TracedValue value) =>
+                value is ReferenceValue { Object: var o } && position.TryGetValue(o, out var at) ? new ReferenceValue(at) : value;
+
+            var parts = ImmutableArray.CreateBuilder<object>();
+            parts.Add(bound.Length);
+            foreach (var value in bound)
+                parts.Add(Map(value));
+            parts.Add(captured.Length);
+            foreach (var value in captured)
+                parts.Add(Map(value));
+            foreach (var tracked in reached)
+            {
+                parts.Add(tracked.Creation ?? (object)tracked);
+                parts.Add(tracked.State.Map(Map));
+            }
+            return new ShapeKey(body, ended, foreign, parts.ToImmutable());
+        }
+
+        public bool Equals(ShapeKey? other) =>
+            other != null && _hash == other._hash && _body == other._body && _ended == other._ended && _foreign == other._foreign
+            && _parts.SequenceEqual(other._parts);
+
+        public override bool Equals(object? obj) => Equals(obj as ShapeKey);
+
+        public override int GetHashCode() => _hash;
     }
 
     /// <summary>The locals a local function captures from the bodies around it, and whether it writes one of them.</summary>
