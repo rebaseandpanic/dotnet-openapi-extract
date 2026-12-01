@@ -2802,6 +2802,7 @@ internal sealed class ConfigurationWalker
             var hash = new HashCode();
             hash.Add(Body);
             hash.Add(ConfigurationEnded);
+            hash.Add(Foreign);
             foreach (var argument in Arguments)
                 hash.Add(argument);
             foreach (var value in Captured)
