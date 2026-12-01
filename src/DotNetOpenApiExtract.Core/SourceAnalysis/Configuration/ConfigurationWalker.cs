@@ -77,12 +77,13 @@ internal sealed class ConfigurationWalker
 
         public int Frame { get; } = frame;
 
-        public Dictionary<(TrackedObject Object, string Member), TracedValue> Members { get; } = [];
+        /// <summary>The members of objects the delegate has written, by any write: its own, a method it calls, a replay.</summary>
+        public HashSet<(TrackedObject Object, string Member)> Members { get; } = [];
 
         public HashSet<VariableCell> Variables { get; } = new(ReferenceEqualityComparer.Instance);
     }
 
-    /// <summary>The cells of members taken at a call in a delegate, by the member: a later write of the delegate makes them unknown.</summary>
+    /// <summary>The cells of members taken at a call in a delegate, by the member: a later write of a delegate makes them unknown.</summary>
     private readonly Dictionary<(TrackedObject Object, string Member), List<VariableCell>> _pinnedMembers = [];
 
     /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
@@ -427,11 +428,13 @@ internal sealed class ConfigurationWalker
         var exits = new List<Exit>();
         var saved = _links;
         var resolvedBefore = _frame.ResolvedLabels.ToHashSet(StringComparer.Ordinal);
-        var pushed = new List<(ConfigurationLink Link, string Label, List<(TrackedObject Object, ObjectState State)> States, Dictionary<object, TracedValue> Locals)>();
+        var pushed = new List<(ConfigurationLink Link, string Label, List<(TrackedObject Object, ObjectState State)> States, Dictionary<object, TracedValue> Locals, List<(VariableCell Cell, TracedValue Value)> Pinned)>();
         string? skipUntil = null;
         // The values before the first conditional exit: what the code after it writes may not be written (US-5).
         List<(TrackedObject Object, ObjectState State)>? beforeExit = null;
         Dictionary<object, TracedValue>? localsBeforeExit = null;
+        List<(VariableCell Cell, TracedValue Value)>? pinnedBeforeExit = null;
+        SyntaxNode? firstExit = null;
         var list = statements.ToList();
         var labels = list.OfType<LabeledStatementSyntax>().Select(l => l.Identifier.Text).ToHashSet(StringComparer.Ordinal);
         // Set when the walk goes on at the label of a conditional goto after an exit taken always: that label is
@@ -457,7 +460,7 @@ internal sealed class ConfigurationWalker
                     // have been written; what follows the label is written on every path (US-5).
                     foreach (var entry in pushed.Where(p => p.Label == label).ToList())
                     {
-                        ConditionalizeSince(entry.States, entry.Locals);
+                        ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
                         pushed.Remove(entry);
                     }
                 }
@@ -473,7 +476,7 @@ internal sealed class ConfigurationWalker
             foreach (var entry in pushed.Where(p => _frame.ResolvedLabels.Contains(p.Label)).ToList())
             {
                 _links = _links.Remove(entry.Link);
-                ConditionalizeSince(entry.States, entry.Locals);
+                ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
                 pushed.Remove(entry);
             }
 
@@ -498,12 +501,14 @@ internal sealed class ConfigurationWalker
                     if (!_frame.PendingGotos.TryGetValue(exit.Label!, out var links))
                         _frame.PendingGotos[exit.Label!] = links = [];
                     links.Add(link);
-                    pushed.Add((link, exit.Label!, Snapshot(), new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer)));
+                    pushed.Add((link, exit.Label!, Snapshot(), new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer), PinnedSnapshot()));
                 }
                 else
                 {
                     beforeExit ??= Snapshot();
                     localsBeforeExit ??= new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
+                    pinnedBeforeExit ??= PinnedSnapshot();
+                    firstExit ??= exit.Node;
                 }
             }
 
@@ -526,9 +531,9 @@ internal sealed class ConfigurationWalker
         _links = saved;
         // A goto whose label this list does not reach, and an exit, leave the rest of the list conditional.
         foreach (var entry in pushed)
-            ConditionalizeSince(entry.States, entry.Locals);
+            ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
         if (beforeExit != null)
-            ConditionalizeSince(beforeExit, localsBeforeExit!);
+            ConditionalizeSince(beforeExit, localsBeforeExit!, pinnedBeforeExit!, firstExit!);
         return exits;
     }
 
@@ -536,9 +541,11 @@ internal sealed class ConfigurationWalker
     /// What was written since <paramref name="states"/> and <paramref name="locals"/> were taken may not have been
     /// written: the objects and the locals of the store it changed are conditional from there (US-5).
     /// </summary>
-    private void ConditionalizeSince(List<(TrackedObject Object, ObjectState State)> states, Dictionary<object, TracedValue> locals)
+    private void ConditionalizeSince(
+        List<(TrackedObject Object, ObjectState State)> states, Dictionary<object, TracedValue> locals, List<(VariableCell Cell, TracedValue Value)> pinned, SyntaxNode node)
     {
         Conditionalize(states);
+        ConditionalizePinned(pinned, node);
         foreach (var (key, value) in _frame.Env.ToList())
         {
             if (locals.TryGetValue(key, out var previous) && !Equals(previous, value)
@@ -740,6 +747,7 @@ internal sealed class ConfigurationWalker
         var savedEnded = _configurationEnded;
         var before = new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
         var states = Snapshot();
+        var pinned = PinnedSnapshot();
         _links = _links.Add(LinkProof.Conditional(kind, node));
         try
         {
@@ -756,6 +764,7 @@ internal sealed class ConfigurationWalker
                     SetLocal(_frame, key, ConditionalValue(key, previous, value), place: null);
             }
             Conditionalize(states);
+            ConditionalizePinned(pinned, node);
         }
     }
 
@@ -2246,16 +2255,18 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A member of a captured object an argument passes at a call in a delegate (ПР-7, US-5): the value the delegate
-    /// wrote to it before the call, if it did; else the member as the configuration leaves the object — unless the
-    /// delegate writes the member after the call, when its value at the call is not known (US-5, «отказ»).
+    /// A member of a captured object an argument passes at a call in a delegate (ПР-7, US-5, И3). When the delegate
+    /// wrote it before the call, the value is the member as the object holds it now: the delegate runs after the whole
+    /// configuration, and the state holds the paths merged — a write under a condition is a value not computed. Else
+    /// the member as the configuration leaves the object, in a cell that a write of a delegate, which runs after the
+    /// call, freezes at the value before it (<see cref="NoteWrite"/>).
     /// </summary>
     private TracedValue MemberAtTheCall(DeferredMemberValue member, HostDelegate host)
     {
         if (ValueStore.Deref(member.Owner) is not ReferenceValue { Object: var tracked })
             return member;
-        if (host.Members.TryGetValue((tracked, member.Member), out var written))
-            return written;
+        if (host.Members.Contains((tracked, member.Member)))
+            return tracked.State.Member(member.Member)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
         var pinned = new VariableCell(member) { Owner = host.Lambda };
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
@@ -2388,7 +2399,76 @@ internal sealed class ConfigurationWalker
         // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made.
         if (_configurationEnded || InForeign)
             return;
+        if (_hostDelegates.Count > 0 || _pinnedMembers.Count > 0)
+            NoteWrite(tracked, tracked.State, state);
         tracked.State = state;
+    }
+
+    /// <summary>
+    /// The one place every write of a member is accounted for, by whatever path it comes — an assignment, a method,
+    /// a replay of a summary, an escape (И3). A write of a delegate of a registration: the member is one the delegate
+    /// wrote, which a later call in it reads as the object holds it; a cell a call took that still reads the member
+    /// as the configuration leaves it freezes at the value before the write, since the write runs after the call. A
+    /// write of the configuration: a frozen cell takes the new value, since the configuration runs before every
+    /// delegate. Code that may not run makes a changed cell conditional (<see cref="ConditionalizePinned"/>).
+    /// </summary>
+    private void NoteWrite(TrackedObject tracked, ObjectState before, ObjectState after)
+    {
+        var failed = !Equals(before.Failure, after.Failure);
+        var names = before.Members.Select(m => m.Name).Concat(after.Members.Select(m => m.Name)).Distinct(StringComparer.Ordinal)
+            .Where(name => failed || !Equals(before.Member(name), after.Member(name)))
+            .ToList();
+        if (failed)
+            names.AddRange(_pinnedMembers.Keys.Where(k => ReferenceEquals(k.Object, tracked)).Select(k => k.Member).Except(names, StringComparer.Ordinal));
+        foreach (var name in names)
+        {
+            foreach (var host in _hostDelegates)
+                host.Members.Add((tracked, name));
+            if (!_pinnedMembers.TryGetValue((tracked, name), out var pinned))
+                continue;
+            foreach (var cell in pinned)
+            {
+                if (_hostDelegates.Count > 0)
+                {
+                    if (cell.Value is DeferredMemberValue)
+                        cell.Value = MemberValue(before, name);
+                }
+                else if (cell.Value is not DeferredMemberValue)
+                    cell.Value = MemberValue(after, name);
+            }
+        }
+    }
+
+    private static TracedValue MemberValue(ObjectState state, string name) =>
+        state.Member(name)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown;
+
+    /// <summary>The value of every cell of a member taken at a call, before code that may not run.</summary>
+    private List<(VariableCell Cell, TracedValue Value)> PinnedSnapshot() =>
+        [.. _pinnedMembers.Values.SelectMany(cells => cells).Select(c => (c, c.Value))];
+
+    /// <summary>
+    /// Every frozen cell of a member taken at a call that a write of the configuration in code which may not have run
+    /// changed: its value is not computed, as the member of the object (ПР-3, И3). A freeze itself is not conditional:
+    /// the write of the delegate that froze the cell runs after the call on every path, and the cell holds the value
+    /// the configuration leaves on each.
+    /// </summary>
+    private void ConditionalizePinned(List<(VariableCell Cell, TracedValue Value)> before, SyntaxNode node)
+    {
+        if (before.Count == 0)
+            return;
+        var changed = before.Where(b => b.Value is not DeferredMemberValue && !Equals(b.Cell.Value, b.Value))
+            .Select(b => b.Cell).ToHashSet(ReferenceEqualityComparer.Instance);
+        if (changed.Count == 0)
+            return;
+        foreach (var ((tracked, name), cells) in _pinnedMembers)
+        {
+            foreach (var cell in cells.Where(changed.Contains))
+            {
+                cell.Value = MemberValue(tracked.State, name) is FailedValue failure
+                    ? failure
+                    : new FailedValue(tracked.State.Member(name)?.Place ?? node, ValueFailureKind.ConditionalWrite);
+            }
+        }
     }
 
     /// <summary>A write of a member of an object the walk follows: <c>info.Version = …</c>, <c>info.License.Name = …</c>, through any alias.</summary>
@@ -2401,27 +2481,7 @@ internal sealed class ConfigurationWalker
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
         var name = target.Name.Identifier.Text;
-        var previous = tracked.State.Member(name)?.Value ?? (TracedValue?)tracked.State.Failure;
         Write(tracked, tracked.State.With(name, held, assignment, assignment.Right));
-        if (_configurationEnded || InForeign)
-            return;
-        foreach (var host in _hostDelegates)
-            host.Members[(tracked, name)] = held;
-        // A member a call of a delegate took: the delegate writes it after the call, which the call does not see — the
-        // cell keeps the value it has now and takes only the writes of the configuration, which run before the delegate.
-        if (_pinnedMembers.TryGetValue((tracked, name), out var pinned))
-        {
-            foreach (var cell in pinned)
-            {
-                if (_hostDelegates.Any(h => h.Lambda == cell.Owner))
-                {
-                    if (cell.Value is DeferredMemberValue)
-                        cell.Value = previous ?? TracedValue.Unknown;
-                }
-                else if (cell.Value is not DeferredMemberValue)
-                    cell.Value = held;
-            }
-        }
     }
 
     /// <summary>

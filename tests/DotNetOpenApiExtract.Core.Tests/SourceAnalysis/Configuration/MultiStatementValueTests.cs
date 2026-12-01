@@ -281,6 +281,70 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Equal(expected);
     }
 
+    public static TheoryData<string, string> MemberPassedToAMethodUnderACondition => new()
+    {
+        // what the delegate does around the call, what the configuration does after the registration
+        { "if (flag) info.Version = \"Conditional\";\n    Schemes.Define(c, info.Version!);", "info.Version = \"Between\";" },
+        { "Schemes.Define(c, info.Version!);\n    info.Version = \"After\";", "if (flag) info.Version = \"Between\";" },
+    };
+
+    [Theory]
+    [MemberData(nameof(MemberPassedToAMethodUnderACondition))]
+    public void MemberPassedToAMethodWrittenUnderACondition_IsNotGuessed(string inDelegate, string afterRegistration)
+    {
+        // ПР-3, ПР-7, US-5: the value at the call depends on a condition — the scheme it names is not defined, and the
+        // area warns of it.
+        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\", Version = \"Before\" };\n"
+            + "builder.Services.AddSwaggerGen(c =>\n{\n    " + inDelegate + "\n});\n"
+            + afterRegistration + "\nbuilder.Build().Run();\n" + """
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void MemberPassedToAMethod_TakesAWriteOfTheConfigurationMadeByAMethodItCallsAgain()
+    {
+        // US-5 «через метод», ПР-7: the configuration after the registration runs before the delegate; a write it makes
+        // through a method called again in the same state is seen at the call like any other.
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "T" };
+            Docs.Reset(info);
+            Docs.Set(info);
+            info.Version = "Early";
+            builder.Services.AddSwaggerGen(c =>
+            {
+                Schemes.Define(c, info.Version!);
+                info.Version = "After";
+            });
+            Docs.Reset(info);
+            Docs.Set(info);
+            builder.Build().Run();
+            static class Docs
+            {
+                public static void Reset(OpenApiInfo info) => info.Version = "Before";
+                public static void Set(OpenApiInfo info) => info.Version = "Between";
+            }
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("Between");
+    }
+
     [Fact]
     public void HelperDeclaringTwoDocuments_GivesEachItsOwnName_AndTheFirstOnlyItsFields()
     {
