@@ -100,6 +100,25 @@ internal sealed class ConfigurationWalker
     /// <summary>Whether the code being read runs only for other options (ПР-5): a proved foreign link on its path.</summary>
     private bool InForeign => _inForeign || _links.Any(l => l is { Failure: not null, Foreign: true });
 
+    /// <summary>
+    /// The outermost code read under a registration proved to configure other options: the delegate read under the
+    /// foreign link, or the body called under it, and the frame it is read in.
+    /// </summary>
+    private (SyntaxNode Node, int Frame)? _foreignScope;
+
+    /// <summary>Whether the variable <paramref name="key"/> of <paramref name="frame"/> belongs to the foreign code <paramref name="scope"/>.</summary>
+    private static bool InForeignScope(Frame frame, object key, (SyntaxNode Node, int Frame) scope)
+    {
+        if (frame.Index != scope.Frame)
+            return frame.Index > scope.Frame;
+        // A body called under the link owns its frame; a delegate shares the frame of the code around it, and owns
+        // only the variables declared in it.
+        if (scope.Node is not AnonymousFunctionExpressionSyntax lambda)
+            return true;
+        return key is ISymbol symbol
+               && symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span));
+    }
+
     private ConfigurationWalker(SourceAnalysisContext context)
     {
         _context = context;
@@ -234,6 +253,9 @@ internal sealed class ConfigurationWalker
         var callerEnded = _configurationEnded;
         var callerForeign = _inForeign;
         _inForeign = key.Foreign;
+        var callerScope = _foreignScope;
+        if (key.Foreign && _foreignScope == null)
+            _foreignScope = (key.Body, _stack.Count);
 
         var frame = new Frame(key.Body, _stack.Count);
         var before = Snapshot();
@@ -257,6 +279,7 @@ internal sealed class ConfigurationWalker
             _links = callerLinks;
             _conditionalReceiver = callerReceiver;
             _inForeign = callerForeign;
+            _foreignScope = callerScope;
         }
 
         frame.Entered.Add(key.Body);
@@ -916,11 +939,6 @@ internal sealed class ConfigurationWalker
             if (ForgetCaptured(assignment.Left))
                 return value;
             var symbol = Model(assignment.Left.SyntaxTree)?.GetSymbolInfo(assignment.Left).Symbol;
-            // A delegate of a registration proved to configure other options does not run for the host (ПР-5): its
-            // write of a variable from around it is not made.
-            if (InForeign && _hostDelegates.Count > 0 && symbol != null
-                && !symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == _hostDelegates[^1].Lambda.SyntaxTree && _hostDelegates[^1].Lambda.Span.Contains(r.Span)))
-                return value;
             SetLocal(_frame, key, assignment.IsKind(SyntaxKind.SimpleAssignmentExpression)
                 ? Stored(assignment.Right, value, assignment, TypeOf(symbol))
                 : TracedValue.Unknown, assignment);
@@ -1487,6 +1505,9 @@ internal sealed class ConfigurationWalker
 
         // The host runs the delegate when it creates the options: a variable it reads from around it is read in its last value.
         _hostDelegates.Add(new HostDelegate(lambda, _frame.Index));
+        var foreignScope = _foreignScope;
+        if (InForeign && _foreignScope == null)
+            _foreignScope = (lambda, _frame.Index);
         try
         {
             switch (lambda.Body)
@@ -1502,6 +1523,7 @@ internal sealed class ConfigurationWalker
         finally
         {
             _hostDelegates.RemoveAt(_hostDelegates.Count - 1);
+            _foreignScope = foreignScope;
         }
     }
 
@@ -2161,6 +2183,11 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void SetLocal(Frame frame, object key, TracedValue value, SyntaxNode? place)
     {
+        // Code of a registration proved to configure other options does not run for the host (ПР-5): a write of a
+        // variable outside it — by an assignment, ref or out, a local function it calls — is not made; its own
+        // variables keep their values, for the reading of its own code.
+        if (InForeign && _foreignScope is { } scope && !InForeignScope(frame, key, scope))
+            return;
         frame.Env[key] = value;
         if (place != null)
             frame.LastWrite[key] = place;
