@@ -953,6 +953,41 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/version").Should().Be("deep");
     }
 
+    [Fact]
+    public void GraphReadingTheSameCapturedMemberAtEachLevel_IsWalkedInFiniteTime_WithItsValueAtTheCall()
+    {
+        // ИНВ-5, ПР-7: each level passes the member of the object captured from outside the delegate, read anew; no
+        // write of the delegate comes between the reads, so each is the same value — the one the configuration leaves.
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"    void L{i}(string name) {{ L{i + 1}(info.Version!); L{i + 1}(info.Version!); }}"));
+        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\", Version = \"Before\" };\n"
+            + "builder.Services.AddSwaggerGen(c =>\n{\n" + levels + "\n"
+            + $"    void L{depth}(string name) => c.AddSecurityDefinition(name, new OpenApiSecurityScheme {{ Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = \"X-Key\" }});\n"
+            + "    L0(info.Version!);\n});\ninfo.Version = \"Between\";\nbuilder.Build().Run();\n";
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("Between");
+    }
+
+    [Fact]
+    public void LocalFunctionsJoiningInDiamondsWithACycle_AreReadInFiniteTime_WithTheCapturedValue()
+    {
+        // ИНВ-5: forty diamonds of local functions and a conditional call back to the first; the captures of each
+        // function are found once, and the captured title reaches the document.
+        const int depth = 40;
+        var diamonds = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"void D{i}() {{ E{i}(); F{i}(); }}\nvoid E{i}() => D{i + 1}();\nvoid F{i}() => D{i + 1}();"));
+        var program = InSwaggerGen("var title = \"Captured\";\nvar info = new OpenApiInfo { Title = \"T\", Version = \"1\" };\n"
+            + "void A() { info.Title = title; D0(); }\n" + diamonds + $"\nvoid D{depth}() {{ if (flag) A(); }}\n"
+            + "A();\nc.SwaggerDoc(\"v1\", info);");
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Captured");
+    }
+
     public static TheoryData<string, string> LocalFunctionChains => new()
     {
         { "void G() =>", "G()" },

@@ -180,7 +180,7 @@ internal sealed class ConfigurationWalker
         var onPath = _stack.IndexOf(body);
         if (onPath >= 0)
         {
-            _frame.LowestGuard = Math.Min(_frame.LowestGuard, onPath);
+            _frame.Cut.Add(body);
             return;
         }
 
@@ -195,8 +195,10 @@ internal sealed class ConfigurationWalker
         var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached);
         // The summary of the same objects, or of objects in the same states that the body reads only through its
         // arguments and captures (И1): a replay maps the objects of that summary onto these.
+        // A summary holds where the bodies it entered are not on the path, and the bodies its walk found on the path —
+        // whose calls it did not follow — are on it again: the walk would enter and stop at the same bodies.
         var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
-            && !summary.Entered.Any(_stack.Contains);
+            && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains);
         if (!replay && _walks.GetValueOrDefault(body) >= WalkBudget)
         {
             // ИНВ-5: the body was walked in as many distinct states as the walk follows for one body.
@@ -205,7 +207,10 @@ internal sealed class ConfigurationWalker
         }
 
         if (replay)
-            Replay(summary!, call, reached);
+        {
+            _frame.Cut.UnionWith(summary!.Cut);
+            Replay(summary, call, reached);
+        }
         else
         {
             _walks[body] = _walks.GetValueOrDefault(body) + 1;
@@ -257,7 +262,9 @@ internal sealed class ConfigurationWalker
         frame.Entered.Add(key.Body);
         var ended = _configurationEnded && !callerEnded;
         _configurationEnded = callerEnded;
-        caller.LowestGuard = Math.Min(caller.LowestGuard, frame.LowestGuard);
+        // The bodies above it on the path whose calls the walk did not follow: a call of itself it resolves itself.
+        var cuts = frame.Cut.Where(_stack.Contains).ToImmutableHashSet();
+        caller.Cut.UnionWith(cuts);
 
         // The effect of the body on the objects created before it: the state each one it changed is left in. With
         // the state those objects had in the key, a replay gives them the same states.
@@ -271,10 +278,11 @@ internal sealed class ConfigurationWalker
             ? []
             : ValueStore.Reached(effects.SelectMany(e => e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value))))
                 .Where(created.Contains).ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-        summary = summary with { Handed = handed, HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)) };
-        // A body that entered a body on the path above it reads differently on another path; a local
-        // function that writes a local it captures changes its caller, which a replay would not do.
-        if (frame.LowestGuard > frame.Index && !CapturesOf(key.Body).Writes)
+        summary = summary with { Handed = handed, HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)), Cut = cuts };
+        // A local function that writes a local it captures changes its caller, which a replay would not do. A body
+        // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
+        // path again.
+        if (!CapturesOf(key.Body).Writes)
         {
             _summaries[key] = summary with { Objects = reached };
             // The summary holds for other objects in the same states when the body changes only objects its arguments
@@ -2267,9 +2275,14 @@ internal sealed class ConfigurationWalker
             return member;
         if (host.Members.Contains((tracked, member.Member)))
             return tracked.State.Member(member.Member)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
-        var pinned = new VariableCell(member) { Owner = host.Lambda };
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
+        // A cell this delegate took that still reads the member as the configuration leaves it saw no write of a
+        // delegate since, and the configuration does not run while the delegate is read: this call observes the same
+        // value, and passes the same cell, so the bodies it reaches find their summaries (ИНВ-5).
+        if (pinnedCells.FirstOrDefault(c => c.Owner == host.Lambda && c.Value is DeferredMemberValue) is { } taken)
+            return new CapturedValue(taken);
+        var pinned = new VariableCell(member) { Owner = host.Lambda };
         pinnedCells.Add(pinned);
         return new CapturedValue(pinned);
     }
@@ -2707,8 +2720,8 @@ internal sealed class ConfigurationWalker
         /// <summary>The bodies the walk of this one entered, itself included.</summary>
         public HashSet<SyntaxNode> Entered { get; } = [];
 
-        /// <summary>The lowest position on the path of a body a call inside this one did not enter (recursion).</summary>
-        public int LowestGuard { get; set; } = int.MaxValue;
+        /// <summary>The bodies on the path whose calls this body, or a body it called, did not follow.</summary>
+        public HashSet<SyntaxNode> Cut { get; } = [];
 
         /// <summary>The latest write of each local: where its value came from.</summary>
         public Dictionary<object, SyntaxNode> LastWrite { get; } = new(KeyComparer.Instance);
@@ -2732,6 +2745,9 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The objects the arguments and captures of the walk reached, in the order of its key.</summary>
         public ImmutableArray<TrackedObject> Objects { get; init; } = [];
+
+        /// <summary>The bodies above it on the path whose calls the walk did not follow.</summary>
+        public ImmutableHashSet<SyntaxNode> Cut { get; init; } = [];
     }
 
     /// <summary>
@@ -2849,31 +2865,33 @@ internal sealed class ConfigurationWalker
     /// The captures of <paramref name="body"/>: none unless it is the body of a local function. A local function it
     /// calls reads and writes for it: its captures from outside this one are this one's too.
     /// </summary>
-    private Captures CapturesOf(SyntaxNode body) => CapturesOf(body, [], out _);
-
-    /// <summary>
-    /// The captures of <paramref name="body"/>; <paramref name="cuts"/> holds the bodies on <paramref name="visiting"/>
-    /// whose answer a cycle of local functions left out. An answer is kept once no body above it cut it: the body
-    /// that closes a cycle gets the whole cycle, the bodies inside it get theirs when asked from outside.
-    /// </summary>
-    private Captures CapturesOf(SyntaxNode body, HashSet<SyntaxNode> visiting, out HashSet<SyntaxNode> cuts)
+    private Captures CapturesOf(SyntaxNode body)
     {
-        cuts = [];
         if (_captures.TryGetValue(body, out var known))
             return known;
-        if (!visiting.Add(body))
-        {
-            cuts.Add(body);
-            return Captures.None;
-        }
+        var order = new Dictionary<SyntaxNode, (int Index, int Low)>();
+        var stack = new List<SyntaxNode>();
+        var onStack = new HashSet<SyntaxNode>();
+        Component(body, order, stack, onStack);
+        return _captures[body];
+    }
 
-        var captures = Captures.None;
+    /// <summary>What a body of a local function uses itself: the variables from outside it, whether it writes one, the local functions it calls or passes.</summary>
+    private sealed record DirectUse(List<ISymbol> Symbols, bool Writes, List<SyntaxNode> Callees, Func<ISymbol, bool> Inside);
+
+    private readonly Dictionary<SyntaxNode, DirectUse> _directUses = [];
+
+    private DirectUse DirectUseOf(SyntaxNode body)
+    {
+        if (_directUses.TryGetValue(body, out var known))
+            return known;
+        var symbols = new List<ISymbol>();
+        var callees = new List<SyntaxNode>();
+        var writes = false;
+        Func<ISymbol, bool> inside = static _ => false;
         if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model)
         {
-            var symbols = new List<ISymbol>();
-            var writes = false;
-            var called = new HashSet<SyntaxNode>();
-            bool Inside(ISymbol symbol) => symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span));
+            inside = symbol => symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == function.SyntaxTree && function.Span.Contains(r.Span));
             // Every name: a variable, or a local function called or passed — generic ones included (G<int>()).
             foreach (var identifier in body.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
             {
@@ -2885,17 +2903,12 @@ internal sealed class ConfigurationWalker
                     && ((SyntaxNode?)declaration.Body ?? declaration.ExpressionBody) is { } calledBody)
                 {
                     // A call of itself adds nothing; each local function counts once.
-                    if (calledBody == body || !called.Add(calledBody))
-                        continue;
-                    var nested = CapturesOf(calledBody, visiting, out var nestedCuts);
-                    cuts.UnionWith(nestedCuts);
-                    foreach (var captured in nested.Symbols.Where(c => !Inside(c) && !symbols.Contains(c, SymbolEqualityComparer.Default)))
-                        symbols.Add(captured);
-                    writes |= nested.Writes;
+                    if (calledBody != body && !callees.Contains(calledBody))
+                        callees.Add(calledBody);
                     continue;
                 }
 
-                if (identifier is not IdentifierNameSyntax || symbol is not (ILocalSymbol or IParameterSymbol) || Inside(symbol))
+                if (identifier is not IdentifierNameSyntax || symbol is not (ILocalSymbol or IParameterSymbol) || inside(symbol))
                     continue;
                 if (!symbols.Contains(symbol, SymbolEqualityComparer.Default))
                     symbols.Add(symbol);
@@ -2907,14 +2920,75 @@ internal sealed class ConfigurationWalker
                     _ => false,
                 };
             }
-            captures = new Captures(symbols, writes);
         }
 
-        visiting.Remove(body);
-        cuts.Remove(body);
-        if (cuts.Count == 0)
-            _captures[body] = captures;
-        return captures;
+        return _directUses[body] = new DirectUse(symbols, writes, callees, inside);
+    }
+
+    /// <summary>
+    /// The captures of every body the local functions from <paramref name="body"/> reach (Tarjan's strongly connected
+    /// components): a local function it calls reads and writes for it, so its captures from outside the caller are the
+    /// caller's too. The functions of one cycle are solved together to a fixed point; every body is answered once, so
+    /// the work is polynomial in the local functions however their calls branch and join (ИНВ-5).
+    /// </summary>
+    private void Component(
+        SyntaxNode body, Dictionary<SyntaxNode, (int Index, int Low)> order, List<SyntaxNode> stack, HashSet<SyntaxNode> onStack)
+    {
+        var index = order.Count;
+        order[body] = (index, index);
+        stack.Add(body);
+        onStack.Add(body);
+        foreach (var callee in DirectUseOf(body).Callees)
+        {
+            if (_captures.ContainsKey(callee))
+                continue;
+            if (!order.ContainsKey(callee))
+            {
+                Component(callee, order, stack, onStack);
+                order[body] = (index, Math.Min(order[body].Low, order[callee].Low));
+            }
+            else if (onStack.Contains(callee))
+                order[body] = (index, Math.Min(order[body].Low, order[callee].Index));
+        }
+
+        if (order[body].Low != index)
+            return;
+        var start = stack.IndexOf(body);
+        var members = stack.GetRange(start, stack.Count - start);
+        stack.RemoveRange(start, stack.Count - start);
+        onStack.ExceptWith(members);
+
+        var symbols = members.ToDictionary(m => m, m => new List<ISymbol>(DirectUseOf(m).Symbols));
+        var writes = members.ToDictionary(m => m, m => DirectUseOf(m).Writes);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var member in members)
+            {
+                var use = DirectUseOf(member);
+                foreach (var callee in use.Callees)
+                {
+                    var (calleeSymbols, calleeWrites) = _captures.TryGetValue(callee, out var done)
+                        ? ((IReadOnlyList<ISymbol>)done.Symbols, done.Writes)
+                        : (symbols[callee], writes[callee]);
+                    foreach (var captured in calleeSymbols.Where(c => !use.Inside(c) && !symbols[member].Contains(c, SymbolEqualityComparer.Default)).ToList())
+                    {
+                        symbols[member].Add(captured);
+                        changed = true;
+                    }
+                    if (calleeWrites && !writes[member])
+                    {
+                        writes[member] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        foreach (var member in members)
+        {
+            _captures[member] = symbols[member].Count == 0 && !writes[member] ? Captures.None : new Captures(symbols[member], writes[member]);
+        }
     }
 
     /// <summary>The value a captured local has in the bodies on the path, nearest first.</summary>
