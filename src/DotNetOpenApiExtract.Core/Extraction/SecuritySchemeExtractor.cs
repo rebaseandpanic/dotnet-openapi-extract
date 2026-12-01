@@ -842,9 +842,12 @@ public static class SecuritySchemeExtractor
             };
             if (needed.Any(m => !written.Contains(m)))
                 issues.NotComputed(escaped);
-            // The metadata address of OAuth 2 is a value the scheme needs resolved (no flag sets it): not written again,
-            // it is not known, and the scheme stays out.
+            // The metadata address of OAuth 2 and Deprecated are values the scheme needs resolved (no flag sets them, and
+            // a write of them the tool does not compute keeps the scheme out too): not written again, they are not
+            // known — the unread code may have set them — and the scheme stays out.
             if (scheme.Type == SecuritySchemeType.OAuth2 && !written.Contains("OAuth2MetadataUrl"))
+                issues.NotComputed(escaped);
+            if (!written.Contains("Deprecated"))
                 issues.NotComputed(escaped);
             foreach (var descriptive in new[] { "Description", "BearerFormat" }.Where(m => !written.Contains(m)))
                 issues.SkippedFields.Add(new SkippedField(descriptive, view.Expression, escaped.Place));

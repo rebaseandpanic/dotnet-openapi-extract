@@ -731,7 +731,8 @@ public class MultiStatementValueTests
     {
         // what is written again after the scheme went to code the tool does not read, the name in the document (none:
         // the scheme is omitted), the code at the call
-        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\";", "X-New", ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic },
+        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\"; scheme.Deprecated = false;", "X-New", ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic },
+        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\";", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic },
         { "scheme.Name = \"X-New\";", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic },
     };
 
@@ -740,7 +741,8 @@ public class MultiStatementValueTests
     public void SchemeWrittenAgainAfterUnreadCode_KeepsTheMembersWrittenAfter_AndOnlyTheOthersAreUnknown(string again, string? name, string? code)
     {
         // US-5 «отказ»: the members written after the call are computed; a member the scheme needs that is not written
-        // again keeps it out, a descriptive one is left out with its warning.
+        // again keeps it out — Deprecated among them, which must be static as when it is written — and a descriptive one
+        // is left out with its warning.
         var program = InSwaggerGen($$"""
             var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Old" };
             ArgumentNullException.ThrowIfNull(scheme); // MARK
@@ -761,8 +763,8 @@ public class MultiStatementValueTests
     }
 
     [Theory]
-    [InlineData("", false)]
-    [InlineData("scheme.OAuth2MetadataUrl = null;", true)]
+    [InlineData("scheme.Deprecated = false;", false)]
+    [InlineData("scheme.OAuth2MetadataUrl = null; scheme.Deprecated = false;", true)]
     public void OAuthSchemeWrittenAgainAfterUnreadCode_NeedsItsMetadataAddressWrittenAgain(string metadata, bool written)
     {
         // US-5 «отказ»: the metadata address is a value the scheme needs; after unread code only a write of it again
