@@ -1170,10 +1170,13 @@ public static class DocumentTagsExtractor
                 if (member.Value.Failure is { } failure)
                     ReportNotComputed($"{owner}.{member.Name}", member.Value, failure, known.Flags);
                 else if (member.Value.UnwrittenFailure is { } escaped)
+                {
                     // Only the fields of the nested object not written again after the call are unknown: their flags.
-                    ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped,
-                        [.. NotComputedFields([creation]).Where(f => f.StartsWith(member.Name + ".", StringComparison.Ordinal))
-                            .SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
+                    // Every field written again — nothing is unknown, and nothing to warn of.
+                    var unknown = NotComputedFields([creation]).Where(f => f.StartsWith(member.Name + ".", StringComparison.Ordinal)).ToList();
+                    if (unknown.Count > 0)
+                        ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped, [.. unknown.SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
+                }
                 // A value known to be absent (null, default — through a variable too) is no loss.
                 else if (!member.Value.IsObject && !IsNoValue(member.Value.Value))
                     ReportCreation($"{owner}.{member.Name}", Written(member), known.Flags);
@@ -1214,8 +1217,13 @@ public static class DocumentTagsExtractor
                 if (computed.Failure is { } failure)
                     ReportNotComputed(place, computed, failure, InfoFlags);
                 else if (computed.UnwrittenFailure is { } escaped)
-                    // Only the fields not written again after the call are unknown: the warning names their flags.
-                    ReportNotComputed(place, computed, escaped, [.. NotComputedFields([computed]).SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
+                {
+                    // Only the fields not written again after the call are unknown: the warning names their flags; with
+                    // every field written again, nothing is unknown.
+                    var unknown = NotComputedFields([computed]);
+                    if (unknown.Count > 0)
+                        ReportNotComputed(place, computed, escaped, [.. unknown.SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
+                }
                 else if (!computed.IsObject)
                     ReportCreation(place, computed.Value, InfoFlags);
                 views = computed.Failure == null && computed.IsObject ? [computed] : [];

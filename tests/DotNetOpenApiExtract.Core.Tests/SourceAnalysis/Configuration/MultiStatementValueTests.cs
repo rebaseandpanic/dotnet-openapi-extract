@@ -838,6 +838,27 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void ContactWrittenAgainInFullAfterUnreadCode_IsKnown_WithNoWarning()
+    {
+        // US-5: every field the extractor reads of the contact is written again after the unread code — none is unknown.
+        var program = InSwaggerGen("""
+            var contact = new OpenApiContact { Name = "Before" };
+            ArgumentNullException.ThrowIfNull(contact);
+            contact.Name = "Again";
+            contact.Email = "team@example.com";
+            contact.Url = new Uri("https://example.com/team");
+            c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1", Contact = contact });
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Again");
+        TraceBuild.Text(document, "/info/contact/email").Should().Be("team@example.com");
+        TraceBuild.Text(document, "/info/contact/url").Should().Be("https://example.com/team");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void ContactWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfItsFieldsStillUnknown()
     {
         // US-5 «отказ»: the name written again is computed; the warning names the email and url flags only.
