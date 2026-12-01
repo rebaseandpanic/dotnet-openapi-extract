@@ -423,6 +423,33 @@ public class MultiStatementValueTests
         diagnostics.NotApplied().Where(d => d.Feature == "security").Should().ContainSingle(TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void LabelsReachedOnlyByConditionalGotos_InTheReverseOrderOfTheirGotos_AreEachConditional()
+    {
+        // ПР-3, ПР-9: each label after the return is reached only by its goto; the walk reaches both, each conditional.
+        var program = InSwaggerGen("""
+            c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1" });
+            if (flag) goto later;
+            if (!flag) goto earlier;
+            return;
+            earlier:
+            c.AddSecurityDefinition("E", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-E" });
+            return;
+            later:
+            c.AddSecurityDefinition("L", new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-L" });
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        // Both definitions are reached and not applied: one warning at the first goto on both paths (ПР-9), and none
+        // says the code after the earlier label is out of the walk.
+        diagnostics.NotApplied().Where(d => d.Feature == "security").Should().ContainSingle(TraceBuild.Seen(diagnostics))
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "goto later"));
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint && d.SourceLocation!.StartsWith("Program.cs"))
+            .Should().BeEmpty();
+    }
+
     // =========================================================================
     // M078 · US-5 «псевдоним и вложенные»
     // =========================================================================

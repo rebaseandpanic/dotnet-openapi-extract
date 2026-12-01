@@ -545,8 +545,11 @@ internal sealed class ConfigurationWalker
 
             if (!reachable)
             {
-                // A conditional goto to a label further down still reaches it: the walk goes on there.
-                if (pushed.FirstOrDefault(p => labels.Contains(p.Label) && !_frame.SeenLabels.Contains(p.Label)) is { Label: { } pending })
+                // A conditional goto to a label further down still reaches it: the walk goes on at the nearest such
+                // label in the list, the code before it not reached; a later one is reached from there in its turn.
+                if (pushed.Where(p => labels.Contains(p.Label) && !_frame.SeenLabels.Contains(p.Label))
+                        .OrderBy(p => list.FindIndex(l => l is LabeledStatementSyntax labeled && labeled.Identifier.Text == p.Label))
+                        .FirstOrDefault() is { Label: { } pending })
                 {
                     skipUntil = pending;
                     onlyByGoto = true;
