@@ -228,6 +228,10 @@ internal sealed class ActionRunsBuilder(ConfigurationTrace trace)
             AssignmentExpressionSyntax assignment when action.View.Count == 0 => [assignment.Right],
             _ => action.View.Select(v => v.Expression),
         };
+        // An action of a transformer belongs to the document its registration names: the arguments of the
+        // registration are values of it, so the runs under two registrations of other names stay two entries.
+        if (action is { Kind: ActionKind.Transformer, Options.Registration: InvocationExpressionSyntax registration })
+            values = values.Concat(registration.ArgumentList.Arguments.Select(a => a.Expression));
         return [.. values
             .SelectMany(v => v.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
             .Select(id => ArgumentValues.ParameterOf(id) is { } parameter ? (ValueRef)new Pending(parameter.Method, parameter.Parameter) : null)

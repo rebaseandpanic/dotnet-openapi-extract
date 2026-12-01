@@ -301,9 +301,18 @@ public class MultiStatementValueTests
         TraceBuild.At(document, "/info/description").Should().BeNull();
     }
 
-    [Fact]
-    public void HelperRegisteringTwoOpenApiDocuments_GivesEachTransformerTheNameOfItsRegistration()
+    public static TheoryData<string> TransformerInfoWrites => new()
     {
+        "document.Info = info;",
+        "Docs.ApplyInfo(document, info);",
+    };
+
+    [Theory]
+    [MemberData(nameof(TransformerInfoWrites))]
+    public void HelperRegisteringTwoOpenApiDocuments_GivesEachTransformerTheNameOfItsRegistration(string write)
+    {
+        // The name of the document of a transformer is the name of its registration's run, also when the transformer
+        // sets the info in a method of the project it calls.
         var program = """
             using Microsoft.AspNetCore.OpenApi;
             using Microsoft.OpenApi;
@@ -318,11 +327,13 @@ public class MultiStatementValueTests
                 public static void Register(IServiceCollection services, string name, OpenApiInfo info) =>
                     services.AddOpenApi(name, o => o.AddDocumentTransformer((document, context, ct) =>
                     {
-                        document.Info = info;
+                        WRITE
                         return Task.CompletedTask;
                     }));
+
+                public static void ApplyInfo(OpenApiDocument document, OpenApiInfo info) => document.Info = info;
             }
-            """;
+            """.Replace("WRITE", write);
 
         var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
 

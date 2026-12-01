@@ -309,13 +309,15 @@ public static class DocumentTagsExtractor
                             || a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen or OptionsKind.OpenApi }, Verdict.Kind: VerdictKind.NotApplied }))
             .ToList();
         // The registrations of AddOpenApi, each run with the views of its own arguments: a transformer takes the name
-        // of the run of its registration on its own call path.
+        // of the run of its registration — the run on the calls that lead to the body of the registration on the
+        // transformer's own path, however deep in methods of the project the transformer's action is (И2).
         var registrations = actions.Where(a => a.Action is { Kind: ActionKind.Call, Name: "AddOpenApi" }).ToList();
         IReadOnlyList<ObjectView> ViewsOf(ActionRuns traced, InvocationExpressionSyntax declaration)
         {
             if (traced.Action.Node == declaration)
                 return traced.Action.View;
-            var runs = registrations.Where(r => r.Action.Node == declaration && r.CallPath.SequenceEqual(traced.CallPath)).ToList();
+            var path = traced.Traced.Registration?.CallPath ?? traced.CallPath;
+            var runs = registrations.Where(r => r.Action.Node == declaration && r.CallPath.SequenceEqual(path)).ToList();
             return runs.Count == 1 ? runs[0].Action.View : [];
         }
         var ordered = actions.Where(a => a.Action.Phase == OptionsPhase.Configure)
