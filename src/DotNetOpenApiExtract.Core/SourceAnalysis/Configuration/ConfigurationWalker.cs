@@ -305,10 +305,15 @@ internal sealed class ConfigurationWalker
             ? []
             : ValueStore.Reached(effects.SelectMany(e => e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value))))
                 .Where(created.Contains).ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+        // The writes of members of the objects it was given — a write of the same value included — are the caller's
+        // writes too, and a replay makes them again (ПР-7): a delegate that wrote a member reads it as it wrote it.
+        var memberWrites = frame.MemberWrites.Where(w => !created.Contains(w.Object)).ToImmutableArray();
+        caller.MemberWrites.UnionWith(memberWrites);
         // The states the handed objects have as the body leaves them (Ж3): a write of the caller after the call does not
         // reach a later copy.
         summary = summary with
         {
+            MemberWrites = memberWrites,
             Handed = handed,
             HandedStates = [.. handed.Select(o => (o, o.State))],
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
@@ -381,8 +386,16 @@ internal sealed class ConfigurationWalker
             }
         }
 
+        var writes = summary.MemberWrites.ToLookup<(TrackedObject Object, string Member), TrackedObject, string>(w => w.Object, w => w.Member, ReferenceEqualityComparer.Instance);
         foreach (var (tracked, state) in summary.Effects)
-            Write(objects.GetValueOrDefault(tracked, tracked), objects.Count > 0 || failed != null ? state.Map(Map) : state);
+            Write(objects.GetValueOrDefault(tracked, tracked), objects.Count > 0 || failed != null ? state.Map(Map) : state, [.. writes[tracked]]);
+        // A write that left a member as it was changed no state, and is made again all the same.
+        var changed = summary.Effects.Select(e => e.Object).ToHashSet(ReferenceEqualityComparer.Instance);
+        foreach (var group in writes.Where(g => !changed.Contains(g.Key)))
+        {
+            var tracked = objects.GetValueOrDefault(group.Key, group.Key);
+            Write(tracked, tracked.State, [.. group]);
+        }
     }
 
     /// <summary>The summaries that hold for any objects in the states of their key (И1).</summary>
@@ -2474,14 +2487,36 @@ internal sealed class ConfigurationWalker
     /// Gives <paramref name="tracked"/> the state <paramref name="state"/>: a write, unless the configuration has
     /// ended (the document reads the options as the configuration leaves them).
     /// </summary>
-    private void Write(TrackedObject tracked, ObjectState state)
+    private void Write(TrackedObject tracked, ObjectState state, IReadOnlyCollection<string>? written = null)
     {
         // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made.
         if (_configurationEnded || InForeign)
             return;
+        var names = WrittenNames(tracked.State, state, tracked, written);
+        // The writes a body makes, kept by its summary: a replay makes them again, value equal or not (ПР-7).
+        foreach (var name in names)
+            _frame.MemberWrites.Add((tracked, name));
         if (_hostDelegates.Count > 0 || _pinnedMembers.Count > 0)
-            NoteWrite(tracked, tracked.State, state);
+            NoteWrite(tracked, tracked.State, state, names);
         tracked.State = state;
+    }
+
+    /// <summary>
+    /// The members a write of <paramref name="tracked"/> from <paramref name="before"/> to <paramref name="after"/> writes:
+    /// those it names (<paramref name="written"/>, a write of the same value included), those whose value changed, and
+    /// — when the object goes to code the tool does not read — every member a call took.
+    /// </summary>
+    private List<string> WrittenNames(ObjectState before, ObjectState after, TrackedObject tracked, IReadOnlyCollection<string>? written)
+    {
+        var failed = !Equals(before.Failure, after.Failure);
+        var names = before.Members.Select(m => m.Name).Concat(after.Members.Select(m => m.Name)).Distinct(StringComparer.Ordinal)
+            .Where(name => failed || !Equals(before.Member(name), after.Member(name)))
+            .ToList();
+        if (written != null)
+            names.AddRange(written.Except(names, StringComparer.Ordinal));
+        if (failed)
+            names.AddRange(_pinnedMembers.Keys.Where(k => ReferenceEquals(k.Object, tracked)).Select(k => k.Member).Except(names, StringComparer.Ordinal));
+        return names;
     }
 
     /// <summary>
@@ -2492,14 +2527,8 @@ internal sealed class ConfigurationWalker
     /// write of the configuration: a frozen cell takes the new value, since the configuration runs before every
     /// delegate. Code that may not run makes a changed cell conditional (<see cref="ConditionalizePinned"/>).
     /// </summary>
-    private void NoteWrite(TrackedObject tracked, ObjectState before, ObjectState after)
+    private void NoteWrite(TrackedObject tracked, ObjectState before, ObjectState after, List<string> names)
     {
-        var failed = !Equals(before.Failure, after.Failure);
-        var names = before.Members.Select(m => m.Name).Concat(after.Members.Select(m => m.Name)).Distinct(StringComparer.Ordinal)
-            .Where(name => failed || !Equals(before.Member(name), after.Member(name)))
-            .ToList();
-        if (failed)
-            names.AddRange(_pinnedMembers.Keys.Where(k => ReferenceEquals(k.Object, tracked)).Select(k => k.Member).Except(names, StringComparer.Ordinal));
         foreach (var name in names)
         {
             foreach (var host in _hostDelegates)
@@ -2561,7 +2590,7 @@ internal sealed class ConfigurationWalker
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
         var name = target.Name.Identifier.Text;
-        Write(tracked, tracked.State.With(name, held, assignment, assignment.Right));
+        Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
     }
 
     /// <summary>
@@ -2790,6 +2819,9 @@ internal sealed class ConfigurationWalker
         /// <summary>The bodies on the path whose calls this body, or a body it called, did not follow.</summary>
         public HashSet<SyntaxNode> Cut { get; } = [];
 
+        /// <summary>The members of objects this body, or a body it called, wrote.</summary>
+        public HashSet<(TrackedObject Object, string Member)> MemberWrites { get; } = [];
+
         /// <summary>The latest write of each local: where its value came from.</summary>
         public Dictionary<object, SyntaxNode> LastWrite { get; } = new(KeyComparer.Instance);
 
@@ -2806,6 +2838,9 @@ internal sealed class ConfigurationWalker
     {
         /// <summary>The objects the body creates and hands to an object of its caller.</summary>
         public ImmutableHashSet<TrackedObject> Handed { get; init; } = [];
+
+        /// <summary>The members of objects the body was given that it writes, a write of the same value included.</summary>
+        public ImmutableArray<(TrackedObject Object, string Member)> MemberWrites { get; init; } = [];
 
         /// <summary>Each of <see cref="Handed"/> in the state the body leaves it in: what a replay copies.</summary>
         public ImmutableArray<(TrackedObject Object, ObjectState State)> HandedStates { get; init; } = [];

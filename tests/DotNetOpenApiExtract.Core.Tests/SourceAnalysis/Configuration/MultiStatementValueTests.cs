@@ -371,6 +371,34 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["Old", "New"]);
     }
 
+    [Theory]
+    [InlineData("Docs.Set(info);")]
+    [InlineData("Docs.Set(info);\nDocs.Set(info);")]
+    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall(string before)
+    {
+        // ПР-7: the delegate runs after the configuration; its write before the call is the value the call sees, though
+        // the configuration wrote the same value before — once, or twice so that the delegate's call is a replay.
+        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\" };\n" + before + "\n" + """
+            builder.Services.AddSwaggerGen(c =>
+            {
+                Docs.Set(info);
+                Schemes.Define(c, info.Version!);
+            });
+            info.Version = "FromHost";
+            builder.Build().Run();
+            static class Docs { public static void Set(OpenApiInfo info) => info.Version = "FromDelegate"; }
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("FromDelegate");
+    }
+
     [Fact]
     public void HelperDeclaringTwoDocuments_GivesEachItsOwnName_AndTheFirstOnlyItsFields()
     {
