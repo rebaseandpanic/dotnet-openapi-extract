@@ -31,12 +31,20 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// conditional, its link being the node of the choice.
 /// </para>
 /// <para>
-/// A body is read once per key — its node, the abstract values of its parameters, whether the
-/// configuration has ended — and the traced body is replayed at every call with that key, the paths and
-/// identities being bound to each call when the trace is expanded. A body whose walk entered a body on
-/// the path above it (a recursive component) is not reused, and a reused body is never replayed under a
-/// call path that holds a body it entered: the replay gives the same actions, identities and links as a
-/// walk without reuse, in time linear in the number of distinct keys.
+/// A body is read once per key — its node, the values of its parameters and captures, the states of the
+/// objects they reach, whether the configuration has ended, whether it runs under a foreign registration —
+/// and its summary is replayed at every call with that key: its traced body, the states it leaves the
+/// objects it was given in, the members it writes, the objects it hands out as fresh copies of their states
+/// as it left them. A summary also serves a call with other objects in the same states when the body changes
+/// only what it was given and no action of it shows those objects. A summary that stopped at a body above it
+/// on the path holds where those bodies are on the path again, and is never replayed under a path that holds
+/// a body it entered.
+/// </para>
+/// <para>
+/// Each body is walked a bounded number of times, and its replays hand out a bounded number of objects
+/// (ИНВ-5): a call past the bound is not read. It takes nothing of another call: a call that receives
+/// configuration is a registration whose writes are not seen, and the objects it receives go to code the
+/// tool does not read at the call.
 /// </para>
 /// </remarks>
 internal sealed class ConfigurationWalker
@@ -83,7 +91,12 @@ internal sealed class ConfigurationWalker
         public HashSet<VariableCell> Variables { get; } = new(ReferenceEqualityComparer.Instance);
     }
 
-    /// <summary>The cells of members taken at a call in a delegate, by the member: a later write of a delegate makes them unknown.</summary>
+    /// <summary>
+    /// The cells of members taken at a call in a delegate, by the member. A cell reads the member as the configuration
+    /// leaves the object until a write of a delegate, which runs after the call, freezes it at the value before that
+    /// write; a write of the configuration then reaches it, and code that may not run makes a cell it changed not
+    /// computed (<see cref="NoteWrite"/>, <see cref="ConditionalizePinned"/>).
+    /// </summary>
     private readonly Dictionary<(TrackedObject Object, string Member), List<VariableCell>> _pinnedMembers = [];
 
     /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
