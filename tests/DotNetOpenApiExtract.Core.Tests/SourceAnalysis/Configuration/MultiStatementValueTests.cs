@@ -1261,15 +1261,18 @@ public class MultiStatementValueTests
     {
         // ИНВ-5: one body is walked in a bounded number of distinct states; a call past the bound is not read, and the
         // object it receives is unknown from it (US-5 «отказ»): the warning of its area is at the last such call.
-        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Docs.Set(info, \"v{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Docs.Set(info, \"w{i}\");{(i == 299 ? " // MARK" : "")}"));
         var program = InSwaggerGen("var info = new OpenApiInfo { Title = \"T\", Version = \"1\" };\n" + calls + "\nc.SwaggerDoc(\"v1\", info);",
             "static class Docs { public static void Set(OpenApiInfo info, string version) => info.Version = version; }\n");
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/version").Should().NotBe("v299");
-        diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic)
-            .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        // The version is not known: none of the values the calls write, but the one the tool gives a document without
+        // a version — and the warning names its flag.
+        TraceBuild.Text(document, "/info/version").Should().Be("v1");
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
+        warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+        warning.Subjects.Should().Contain("--version");
     }
 
     [Fact]
