@@ -2343,10 +2343,11 @@ internal sealed class ConfigurationWalker
             return tracked.State.Member(member.Member)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
-        // A cell this delegate took that still reads the member as the configuration leaves it saw no write of a
-        // delegate since, and the configuration does not run while the delegate is read: this call observes the same
-        // value, and passes the same cell, so the bodies it reaches find their summaries (ИНВ-5).
-        if (pinnedCells.FirstOrDefault(c => c.Owner == host.Lambda && c.Value is DeferredMemberValue) is { } taken)
+        // A cell this delegate took of the same read — the same captured root, the same members — that still reads it as
+        // the configuration leaves it saw no write of a delegate since, and the configuration does not run while the
+        // delegate is read: this call observes the same value, and passes the same cell, so the bodies it reaches find
+        // their summaries (ИНВ-5). Another variable holding the object now may hold another one when the delegate runs.
+        if (pinnedCells.FirstOrDefault(c => c.Owner == host.Lambda && Equals(c.Value, member)) is { } taken)
             return new CapturedValue(taken);
         var pinned = new VariableCell(member) { Owner = host.Lambda };
         pinnedCells.Add(pinned);

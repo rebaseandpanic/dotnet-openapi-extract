@@ -346,6 +346,32 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void MembersReadThroughTwoVariablesOfOneObject_AreEachTheValueOfTheirVariableWhenTheDelegateRuns()
+    {
+        // ПР-7: the delegate runs after the configuration; b holds another object by then, a still holds the first.
+        var program = ProgramHeader + """
+            var a = new OpenApiInfo { Title = "T", Version = "Old" };
+            var b = a;
+            builder.Services.AddSwaggerGen(c =>
+            {
+                Schemes.Define(c, a.Version!);
+                Schemes.Define(c, b.Version!);
+            });
+            b = new OpenApiInfo { Title = "T", Version = "New" };
+            builder.Build().Run();
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["Old", "New"]);
+    }
+
+    [Fact]
     public void HelperDeclaringTwoDocuments_GivesEachItsOwnName_AndTheFirstOnlyItsFields()
     {
         // US-5 «через метод», table of consumers: the document built is v1; v2's description is never its field.
