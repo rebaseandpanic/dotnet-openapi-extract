@@ -218,15 +218,20 @@ internal sealed class ConfigurationWalker
         // whose calls it did not follow — are on it again: the walk would enter and stop at the same bodies.
         var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
             && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains);
-        if (!replay && _walks.GetValueOrDefault(body) >= WalkBudget)
+        // A replay that hands out fresh objects makes as many as the summary hands: their count is part of the cost of
+        // the body (Ж2), so the objects replays make are bounded as the walks are.
+        var copies = replay && !summary!.HandedShown ? summary.Handed.Count : 0;
+        if (replay ? _copies.GetValueOrDefault(body) + copies > CopyBudget : _walks.GetValueOrDefault(body) >= WalkBudget)
         {
-            // ИНВ-5: the body was walked in as many distinct states as the walk follows for one body.
+            // ИНВ-5: the body was walked in as many distinct states, or its replays handed out as many objects, as the
+            // walk follows for one body.
             NotFollowed(call, callLink, bound, captured, captures);
             return;
         }
 
         if (replay)
         {
+            _copies[body] = _copies.GetValueOrDefault(body) + copies;
             _frame.Cut.UnionWith(summary!.Cut);
             Replay(summary, call, reached);
         }
@@ -330,6 +335,12 @@ internal sealed class ConfigurationWalker
 
     /// <summary>How many times each body was walked.</summary>
     private readonly Dictionary<SyntaxNode, int> _walks = [];
+
+    /// <summary>The most objects the replays of one body hand out (ИНВ-5, Ж2): a replay past it is a call not followed.</summary>
+    private const int CopyBudget = 4096;
+
+    /// <summary>How many objects the replays of each body handed out.</summary>
+    private readonly Dictionary<SyntaxNode, int> _copies = [];
 
     /// <summary>
     /// A replay of <paramref name="summary"/> at <paramref name="call"/>: the writes the body makes into the objects it

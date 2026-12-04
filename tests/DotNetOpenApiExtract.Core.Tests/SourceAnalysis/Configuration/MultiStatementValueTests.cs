@@ -1197,6 +1197,25 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void TreeOfObjectsEachLevelCreatesTwiceOver_IsBuiltInBoundedMemory_AndLeavesTheObjectUnknown()
+    {
+        // ИНВ-5: each level creates two dictionaries and fills each with the level below, so the tree doubles at every
+        // level; the objects replays make are bounded, and a call past the bound makes what it receives unknown (US-5).
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"    public static void L{i}(OpenApiInfo info, Dictionary<string, object> root) {{ var left = new Dictionary<string, object>(); var right = new Dictionary<string, object>(); L{i + 1}(info, left); L{i + 1}(info, right); root[\"left\"] = left; root[\"right\"] = right; }}"));
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "Tree", Version = "1" };
+            Tree.L0(info, new Dictionary<string, object>());
+            c.SwaggerDoc("v1", info);
+            """, "static class Tree\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info, Dictionary<string, object> root) {{ }}\n}}\n");
+
+        var (_, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServices_MakesTheDocumentUnknown_WithNothingOfAnotherCall()
     {
         // ИНВ-5, ПР-6: past the bound, a call of the method is not read; what it registers is not known — not what an
