@@ -316,6 +316,10 @@ public static class DocumentTagsExtractor
         {
             if (traced.Action.Node == declaration)
                 return traced.Action.View;
+            // The views of the run of the registration the action was read under (И2): exact however the delegate that
+            // registers is reached — a method, a delegate read twice.
+            if (traced.Action.Options?.RegistrationView is { } own)
+                return own;
             var path = traced.Traced.Registration?.CallPath ?? traced.CallPath;
             var runs = registrations.Where(r => r.Action.Node == declaration && r.CallPath.SequenceEqual(path)).ToList();
             return runs.Count == 1 ? runs[0].Action.View : [];

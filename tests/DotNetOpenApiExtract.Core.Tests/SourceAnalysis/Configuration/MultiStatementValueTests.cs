@@ -406,6 +406,38 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void DelegateRegisteringAnOpenApiDocumentPassedTwice_GivesItsTransformerTheNameOfItsRegistration()
+    {
+        // US-3, ПР-4, table of consumers: one delegate passed to the host twice registers the document twice under the
+        // name of a variable; the transformer sets the info in a method, and takes the name of the run it is read in.
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var name = "v1";
+            Action<HostBuilderContext, IServiceCollection> configure = (context, services) =>
+                services.AddOpenApi(name, o => o.AddDocumentTransformer((document, transformerContext, ct) =>
+                {
+                    Docs.ApplyInfo(document);
+                    return Task.CompletedTask;
+                }));
+            builder.Host.ConfigureServices(configure);
+            builder.Host.ConfigureServices(configure);
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void ApplyInfo(OpenApiDocument document) => document.Info = new OpenApiInfo { Title = "A" };
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+    }
+
+    [Fact]
     public void LabelReachedOnlyByAConditionalGoto_IsConditional_AndItsActionIsNotApplied()
     {
         // ПР-3, ПР-9: the code after the label runs only when the goto is taken.

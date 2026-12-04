@@ -1416,7 +1416,9 @@ internal sealed class ConfigurationWalker
         }
 
         var name = NameArgument(invocation);
-        var options = new OptionsRef(kind, invocation, surface.Entry.Phase, name, surface.Entry.AllNames);
+        // The views of this run's arguments go with the options: an action read under them takes the name of this run.
+        var views = surface.Entry.Area != null ? Views(invocation) : null;
+        var options = new OptionsRef(kind, invocation, surface.Entry.Phase, name, surface.Entry.AllNames) { RegistrationView = views };
         if (OptionsBinding.BindsSection(invocation, surface, symbol))
         {
             EvalArguments(invocation, delegates: false);
@@ -1425,8 +1427,7 @@ internal sealed class ConfigurationWalker
         }
 
         if (surface.Entry.Area is { } area)
-            Record(invocation, surface.Name, ActionKind.Call, [area], field: null, options,
-                Views(invocation));
+            Record(invocation, surface.Name, ActionKind.Call, [area], field: null, options, views!);
 
         var optionsValue = new OptionsValue(options, provenance);
         foreach (var (argument, index) in invocation.ArgumentList.Arguments.Select((a, i) => (a, i)))

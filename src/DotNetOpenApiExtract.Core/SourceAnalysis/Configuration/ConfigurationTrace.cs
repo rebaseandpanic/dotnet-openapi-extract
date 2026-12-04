@@ -187,7 +187,23 @@ internal enum ActionKind
 /// <param name="Phase">The phase of the registration.</param>
 /// <param name="Name">The name the registration keys: the document of <c>AddOpenApi</c>, the options name; <see langword="null"/> for the default.</param>
 /// <param name="AllNames">The registration applies to every name (<c>…All</c>).</param>
-internal sealed record OptionsRef(OptionsKind Kind, SyntaxNode Registration, OptionsPhase Phase, string? Name = null, bool AllNames = false);
+internal sealed record OptionsRef(OptionsKind Kind, SyntaxNode Registration, OptionsPhase Phase, string? Name = null, bool AllNames = false)
+{
+    /// <summary>
+    /// The views of the arguments of the run of the registration this reference comes from, as the walk computed them
+    /// there: what an action under it — a transformer of <c>AddOpenApi</c> — reads the name of its document from. Not
+    /// part of the identity of the options.
+    /// </summary>
+    public IReadOnlyList<ObjectView>? RegistrationView { get; init; }
+
+    /// <inheritdoc/>
+    public bool Equals(OptionsRef? other) =>
+        other != null && Kind == other.Kind && Registration == other.Registration && Phase == other.Phase
+        && Name == other.Name && AllNames == other.AllNames;
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => HashCode.Combine(Kind, Registration, Phase, Name, AllNames);
+}
 
 /// <summary>
 /// A configuration action as its body sees it: the node, what it is and sets, and the links from the
