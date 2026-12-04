@@ -1169,6 +1169,33 @@ public class MultiStatementValueTests
             .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
     }
 
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServices_MakesTheDocumentUnknown_WithNothingOfAnotherCall()
+    {
+        // ИНВ-5, ПР-6: past the bound, a call of the method is not read; what it registers is not known — not what an
+        // earlier call registered. The registration of v1 it would make keeps v2 from being proved the document.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(_ => "Setup.Dispatch(builder.Services, new NoopSetup());"));
+        var program = ProgramHeader + calls + "\nSetup.Dispatch(builder.Services, new SwaggerSetup()); // MARK\n"
+            + "builder.Services.AddSwaggerGen(c => c.SwaggerDoc(\"v2\", new OpenApiInfo { Title = \"Two\", Version = \"2\" }));\n"
+            + "builder.Build().Run();\n" + """
+            interface ISetup { void Configure(IServiceCollection services); }
+            class NoopSetup : ISetup { public void Configure(IServiceCollection services) { } }
+            class SwaggerSetup : ISetup
+            {
+                public void Configure(IServiceCollection services) =>
+                    services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "One", Version = "1" }));
+            }
+            static class Setup { public static void Dispatch(IServiceCollection services, ISetup setup) => setup.Configure(services); }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().NotBeEmpty(TraceBuild.Seen(diagnostics))
+            .And.OnlyContain(d => d.Subjects[0] == "repetition");
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

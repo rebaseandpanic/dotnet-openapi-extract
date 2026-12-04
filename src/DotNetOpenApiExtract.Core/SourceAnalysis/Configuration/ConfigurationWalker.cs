@@ -221,7 +221,7 @@ internal sealed class ConfigurationWalker
         if (!replay && _walks.GetValueOrDefault(body) >= WalkBudget)
         {
             // ИНВ-5: the body was walked in as many distinct states as the walk follows for one body.
-            NotFollowed(call, callLink, body, bound, captured, captures);
+            NotFollowed(call, callLink, bound, captured, captures);
             return;
         }
 
@@ -234,7 +234,6 @@ internal sealed class ConfigurationWalker
         {
             _walks[body] = _walks.GetValueOrDefault(body) + 1;
             summary = Summarize(key, parameters, shape, reached);
-            _lastSummary[body] = summary;
         }
 
         foreach (var entered in summary!.Entered)
@@ -324,9 +323,6 @@ internal sealed class ConfigurationWalker
     /// <summary>How many times each body was walked.</summary>
     private readonly Dictionary<SyntaxNode, int> _walks = [];
 
-    /// <summary>The latest summary of each body: what a call the walk no longer follows may do.</summary>
-    private readonly Dictionary<SyntaxNode, Summary> _lastSummary = [];
-
     /// <summary>
     /// A replay of <paramref name="summary"/> at <paramref name="call"/>: the writes the body makes into the objects it
     /// was given, as a walk would make them (US-5). An object the body creates and hands out is a fresh copy at each
@@ -393,19 +389,39 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A call of a body the walk no longer reads in a new state (ИНВ-5): what the body could do is not known. Its actions —
-    /// as its latest summary has them — are not applied for <see cref="LinkReason.Repetition"/>: each one makes unknown
-    /// what it could set and gives the warning of its area at the call (ПР-6, ПР-9); every object its arguments and
-    /// captures reach goes to code the tool does not read at the call; a captured variable it writes is not known.
+    /// A call of a body the walk no longer reads (ИНВ-5, Ж1): what the body could do is not known, and nothing of another
+    /// call stands for it. A call that receives configuration is a registration whose writes are not seen, not applied
+    /// for <see cref="LinkReason.Repetition"/> at the call — as a call into code outside the compilation: it may declare
+    /// a document and set any field (ПР-6, ПР-9). Every object its arguments and captures reach goes to code the tool
+    /// does not read at the call; a captured variable it writes is not known.
     /// </summary>
+    private static readonly OptionsKind[] NotFollowedKinds =
+        [OptionsKind.SwaggerGen, OptionsKind.OpenApi, OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.ApiExplorer];
+
     private void NotFollowed(
-        SyntaxNode call, ConfigurationLink callLink, SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
+        SyntaxNode call, ConfigurationLink callLink, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
     {
-        if (_lastSummary.TryGetValue(body, out var latest))
+        var values = bound.Concat(captured).Select(ValueStore.Deref).ToList();
+        if (values.Any(IsConfigurationValue))
         {
-            foreach (var entered in latest.Entered)
-                _frame.Entered.Add(entered);
-            _frame.Entries.Add(new CallEntry(call, _links.Add(callLink).Add(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition)), latest.Body));
+            var name = call switch
+            {
+                InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member } => member.Name.Identifier.Text,
+                InvocationExpressionSyntax { Expression: SimpleNameSyntax simple } => simple.Identifier.Text,
+                _ => call.ToString(),
+            };
+            // The options it receives, or — given a collection or a builder of the host — every options type a consumer
+            // reads: the body may register any of them.
+            var received = values.Select(OptionsOf).OfType<OptionsRef>().Distinct().ToList();
+            var options = received.Count > 0
+                ? received
+                : [.. NotFollowedKinds.Select(kind => new OptionsRef(kind, call, OptionsPhase.Configure))];
+            var saved = _links;
+            _links = _links.Add(callLink);
+            foreach (var registered in options)
+                RecordWith(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition, Subjects: [name]), call, name, ActionKind.Registration,
+                    ConfigurationSurface.AreasOf(registered.Kind), field: null, registered, []);
+            _links = saved;
         }
 
         var failure = new FailedValue(call, ValueFailureKind.Escaped);
