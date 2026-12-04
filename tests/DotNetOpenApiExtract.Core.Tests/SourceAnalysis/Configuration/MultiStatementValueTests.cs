@@ -1038,6 +1038,23 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/title").Should().Be("Captured");
     }
 
+    [Fact]
+    public void LocalFunctionsWritingOnlyTheirOwnLocals_AreSummarized_AndTheGraphGivesTheExactValue()
+    {
+        // ИНВ-5, US-5: a local function a level calls writes a local of that level, not a variable the level captures —
+        // each level is summarized as any other, and the graph of forty levels gives the write of its leaf.
+        const int depth = 40;
+        var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
+            $"void L{i}() {{ var n = 0; void Bump() => n = 1; Bump(); L{i + 1}(); L{i + 1}(); }}"));
+        var program = InSwaggerGen("var info = new OpenApiInfo { Title = \"T\", Version = \"1\" };\n" + levels
+            + $"\nvoid L{depth}() => info.Version = \"deep\";\nL0();\nc.SwaggerDoc(\"v1\", info);");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/version").Should().Be("deep");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
     public static TheoryData<string, string> LocalFunctionChains => new()
     {
         { "void G() =>", "G()" },

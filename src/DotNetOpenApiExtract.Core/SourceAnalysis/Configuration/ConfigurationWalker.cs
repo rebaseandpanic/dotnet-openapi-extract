@@ -2923,9 +2923,12 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>The locals a local function captures from the bodies around it, and whether it writes one of them.</summary>
-    private sealed record Captures(IReadOnlyList<ISymbol> Symbols, bool Writes)
+    private sealed record Captures(IReadOnlyList<ISymbol> Symbols, IReadOnlyList<ISymbol> Written)
     {
-        public static Captures None { get; } = new([], false);
+        public static Captures None { get; } = new([], []);
+
+        /// <summary>Whether the function writes a variable it captures.</summary>
+        public bool Writes => Written.Count > 0;
     }
 
     private readonly Dictionary<SyntaxNode, Captures> _captures = [];
@@ -2945,8 +2948,8 @@ internal sealed class ConfigurationWalker
         return _captures[body];
     }
 
-    /// <summary>What a body of a local function uses itself: the variables from outside it, whether it writes one, the local functions it calls or passes.</summary>
-    private sealed record DirectUse(List<ISymbol> Symbols, bool Writes, List<SyntaxNode> Callees, Func<ISymbol, bool> Inside);
+    /// <summary>What a body of a local function uses itself: the variables from outside it, those it writes, the local functions it calls or passes.</summary>
+    private sealed record DirectUse(List<ISymbol> Symbols, List<ISymbol> Written, List<SyntaxNode> Callees, Func<ISymbol, bool> Inside);
 
     private readonly Dictionary<SyntaxNode, DirectUse> _directUses = [];
 
@@ -2955,8 +2958,8 @@ internal sealed class ConfigurationWalker
         if (_directUses.TryGetValue(body, out var known))
             return known;
         var symbols = new List<ISymbol>();
+        var written = new List<ISymbol>();
         var callees = new List<SyntaxNode>();
-        var writes = false;
         Func<ISymbol, bool> inside = static _ => false;
         if (body.Parent is LocalFunctionStatementSyntax function && Model(body.SyntaxTree) is { } model)
         {
@@ -2981,17 +2984,19 @@ internal sealed class ConfigurationWalker
                     continue;
                 if (!symbols.Contains(symbol, SymbolEqualityComparer.Default))
                     symbols.Add(symbol);
-                writes |= identifier.Parent switch
+                var writes = identifier.Parent switch
                 {
                     AssignmentExpressionSyntax assignment => assignment.Left == identifier,
                     ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(SyntaxKind.None) && !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword),
                     PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or RefExpressionSyntax => true,
                     _ => false,
                 };
+                if (writes && !written.Contains(symbol, SymbolEqualityComparer.Default))
+                    written.Add(symbol);
             }
         }
 
-        return _directUses[body] = new DirectUse(symbols, writes, callees, inside);
+        return _directUses[body] = new DirectUse(symbols, written, callees, inside);
     }
 
     /// <summary>
@@ -3028,7 +3033,7 @@ internal sealed class ConfigurationWalker
         onStack.ExceptWith(members);
 
         var symbols = members.ToDictionary(m => m, m => new List<ISymbol>(DirectUseOf(m).Symbols));
-        var writes = members.ToDictionary(m => m, m => DirectUseOf(m).Writes);
+        var written = members.ToDictionary(m => m, m => new List<ISymbol>(DirectUseOf(m).Written));
         for (var changed = true; changed;)
         {
             changed = false;
@@ -3037,17 +3042,18 @@ internal sealed class ConfigurationWalker
                 var use = DirectUseOf(member);
                 foreach (var callee in use.Callees)
                 {
-                    var (calleeSymbols, calleeWrites) = _captures.TryGetValue(callee, out var done)
-                        ? ((IReadOnlyList<ISymbol>)done.Symbols, done.Writes)
-                        : (symbols[callee], writes[callee]);
+                    var (calleeSymbols, calleeWritten) = _captures.TryGetValue(callee, out var done)
+                        ? (done.Symbols, done.Written)
+                        : ((IReadOnlyList<ISymbol>)symbols[callee], (IReadOnlyList<ISymbol>)written[callee]);
+                    // A variable of the caller itself that the callee writes is the caller's own: not a write of a capture.
                     foreach (var captured in calleeSymbols.Where(c => !use.Inside(c) && !symbols[member].Contains(c, SymbolEqualityComparer.Default)).ToList())
                     {
                         symbols[member].Add(captured);
                         changed = true;
                     }
-                    if (calleeWrites && !writes[member])
+                    foreach (var captured in calleeWritten.Where(c => !use.Inside(c) && !written[member].Contains(c, SymbolEqualityComparer.Default)).ToList())
                     {
-                        writes[member] = true;
+                        written[member].Add(captured);
                         changed = true;
                     }
                 }
@@ -3056,7 +3062,7 @@ internal sealed class ConfigurationWalker
 
         foreach (var member in members)
         {
-            _captures[member] = symbols[member].Count == 0 && !writes[member] ? Captures.None : new Captures(symbols[member], writes[member]);
+            _captures[member] = symbols[member].Count == 0 && written[member].Count == 0 ? Captures.None : new Captures(symbols[member], written[member]);
         }
     }
 
