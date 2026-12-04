@@ -300,7 +300,15 @@ internal sealed class ConfigurationWalker
             ? []
             : ValueStore.Reached(effects.SelectMany(e => e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value))))
                 .Where(created.Contains).ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-        summary = summary with { Handed = handed, HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)), Cut = cuts };
+        // The states the handed objects have as the body leaves them (Ж3): a write of the caller after the call does not
+        // reach a later copy.
+        summary = summary with
+        {
+            Handed = handed,
+            HandedStates = [.. handed.Select(o => (o, o.State))],
+            HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
+            Cut = cuts,
+        };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
         // path again.
@@ -354,10 +362,10 @@ internal sealed class ConfigurationWalker
 
         if (failed == null)
         {
-            foreach (var original in summary.Handed)
+            foreach (var (original, state) in summary.HandedStates)
             {
                 var copy = objects[original];
-                copy.State = original.State.Map(Map);
+                copy.State = state.Map(Map);
                 _objects.Add(copy);
             }
         }
@@ -2785,6 +2793,9 @@ internal sealed class ConfigurationWalker
     {
         /// <summary>The objects the body creates and hands to an object of its caller.</summary>
         public ImmutableHashSet<TrackedObject> Handed { get; init; } = [];
+
+        /// <summary>Each of <see cref="Handed"/> in the state the body leaves it in: what a replay copies.</summary>
+        public ImmutableArray<(TrackedObject Object, ObjectState State)> HandedStates { get; init; } = [];
 
         /// <summary>Whether an action of the body shows one of <see cref="Handed"/>.</summary>
         public bool HandedShown { get; init; }

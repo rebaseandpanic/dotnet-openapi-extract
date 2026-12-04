@@ -1170,6 +1170,33 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void MethodCalledAgainInTheSameState_GivesAnObjectAsTheMethodMakesIt_NotAsTheFirstWasEditedSince()
+    {
+        // US-5, ПР-7: each call creates its own contact as the method writes it; editing the first one after its call
+        // does not change the one the second call creates.
+        var program = InSwaggerGen("""
+            var info = new OpenApiInfo { Title = "T", Version = "1" };
+            Docs.Reset(info);
+            Docs.Make(info);
+            var first = info.Contact!;
+            first.Name = "Edited";
+            Docs.Reset(info);
+            Docs.Make(info);
+            c.SwaggerDoc("v1", info);
+            """, """
+            static class Docs
+            {
+                public static void Reset(OpenApiInfo info) => info.Contact = null;
+                public static void Make(OpenApiInfo info) => info.Contact = new OpenApiContact { Name = "Fresh" };
+            }
+            """);
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh");
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServices_MakesTheDocumentUnknown_WithNothingOfAnotherCall()
     {
         // ИНВ-5, ПР-6: past the bound, a call of the method is not read; what it registers is not known — not what an
