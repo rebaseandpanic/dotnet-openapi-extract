@@ -1554,6 +1554,39 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void LocalFunctionPassingAVariableOfItsCallerToAHelperInItsDelegate_GivesEachCallTheLastValueOfItsOwnVariable()
+    {
+        // ПР-7: each call of Add registers a delegate that hands its own meta, read in its last value, to the helper that
+        // declares the scheme — "First" for the first call, "Second" for the second — though the local function is called
+        // in the same state both times.
+        var program = ProgramHeader + """
+            var services = builder.Services;
+            var seed = new OpenApiInfo { Title = "T", Version = "Seed" };
+            Setup.Add(services, seed, "First");
+            Setup.Add(services, seed, "Second");
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Add(IServiceCollection services, OpenApiInfo seed, string finalName)
+                {
+                    var meta = seed;
+                    Register();
+                    meta = new OpenApiInfo { Version = finalName };
+
+                    void Register() => services.AddSwaggerGen(o => Define(o, meta.Version!));
+                }
+
+                static void Define(SwaggerGenOptions o, string name) =>
+                    o.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["First", "Second"]);
+    }
+
+    [Fact]
     public void TreeOfObjectsEachLevelCreatesTwiceOver_IsBuiltInBoundedMemory_AndLeavesTheObjectUnknown()
     {
         // ИНВ-5: each level creates two dictionaries and fills each with the level below, so the tree doubles at every

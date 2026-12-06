@@ -106,8 +106,8 @@ internal sealed class ConfigurationWalker
     private readonly Dictionary<VariableCell, Frame> _cellFrames = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
-    /// The cells each traced body depends on that its walk neither was given nor made (Л2): the cells of variables of the
-    /// frames around it, and the cells taken at calls in a delegate before it.
+    /// The cells each traced body holds that its walk did not make (Л2, Н2): the cells of variables of the frames around it,
+    /// the cells taken at calls in a delegate, and the cells its key was given — which its caller proves again.
     /// </summary>
     private readonly Dictionary<TracedBody, ImmutableHashSet<VariableCell>> _freeCells = new(ReferenceEqualityComparer.Instance);
 
@@ -356,16 +356,19 @@ internal sealed class ConfigurationWalker
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
         };
-        // The cells it depends on that are not the key's and not of a frame its walk made (Л2): a cell taken at a call
-        // before it is taken anew at each call — such a summary is not replayed; a cell of a frame around it is the same
-        // where that frame is on the path.
+        // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
+        // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
+        // proved for that call only: this body holds them too, and its caller proves them again with its own key.
         var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
                 .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))));
-        var free = holdings.Cells
+        var held = holdings.Cells
             .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
-            .Where(c => !keyCells.Contains(c) && !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
+            .Where(c => !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
             .ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
-        _freeCells[summary.Body] = free;
+        _freeCells[summary.Body] = held;
+        // Of them, the ones its own key does not prove: a cell taken at a call is taken anew at each call — such a summary
+        // is not replayed; a cell of a frame around it is the same where that frame is on the path.
+        var free = held.Where(c => !keyCells.Contains(c)).ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
         // Cells it holds past what the gathering visits, here or in a body it calls, are not known to be proved: no
         // replay of it nor of a body that calls it (Н1).
         if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
