@@ -31,6 +31,30 @@ internal sealed record Provenance(SyntaxNode Node, Provenance? Previous)
     /// <summary><paramref name="previous"/> extended with <paramref name="node"/>.</summary>
     public static Provenance Through(SyntaxNode node, Provenance? previous) => new(node, previous);
 
+    /// <summary>The same nodes in the same order, compared along the list without recursion (ИНВ-5).</summary>
+    public bool Equals(Provenance? other)
+    {
+        Provenance? left = this;
+        var right = other;
+        while (!ReferenceEquals(left, right))
+        {
+            if (left is null || right is null || !Equals(left.Node, right.Node))
+                return false;
+            (left, right) = (left.Previous, right.Previous);
+        }
+        return true;
+    }
+
+    /// <summary>The hash of the latest nodes: equal lists have equal latest nodes.</summary>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        Provenance? p = this;
+        for (var i = 0; i < 8 && p != null; i++, p = p.Previous)
+            hash.Add(p.Node);
+        return hash.ToHashCode();
+    }
+
     /// <summary>The nodes from the latest back.</summary>
     public IEnumerable<SyntaxNode> Nodes
     {

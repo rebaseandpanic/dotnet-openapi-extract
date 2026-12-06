@@ -111,6 +111,9 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private readonly Dictionary<TracedBody, ImmutableHashSet<VariableCell>> _freeCells = new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
+    private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
+
     /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
     private readonly Dictionary<VariableCell, List<VariableCell>> _cellHomes = new(ReferenceEqualityComparer.Instance);
 
@@ -294,7 +297,8 @@ internal sealed class ConfigurationWalker
 
         var frame = new Frame(key.Body, _stack.Count, _frameSerial++);
         // The cells the key gives the walk: the same cells at every call with this key.
-        var keyCells = CellsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State))));
+        // Fewer of them than there are only takes the identity of fewer cells as proved (Н1).
+        var keyCells = HoldingsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State)))).Cells;
         var before = Snapshot();
         var createdBefore = _objects.Count;
         _stack.Add(key.Body);
@@ -355,13 +359,18 @@ internal sealed class ConfigurationWalker
         // The cells it depends on that are not the key's and not of a frame its walk made (Л2): a cell taken at a call
         // before it is taken anew at each call — such a summary is not replayed; a cell of a frame around it is the same
         // where that frame is on the path.
-        var free = CellsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
-                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))))
+        var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
+                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))));
+        var free = holdings.Cells
             .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
             .Where(c => !keyCells.Contains(c) && !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
             .ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
         _freeCells[summary.Body] = free;
-        var replayable = free.All(c => c.Owner == null && _cellFrames.ContainsKey(c));
+        // Cells it holds past what the gathering visits, here or in a body it calls, are not known to be proved: no
+        // replay of it nor of a body that calls it (Н1).
+        if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
+            _partlyGathered.Add(summary.Body);
+        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c));
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
@@ -2472,7 +2481,7 @@ internal sealed class ConfigurationWalker
             // still leads to this object then (Л2, ПР-7).
             var written = tracked.State.Member(member.Member);
             var value = written?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
-            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? new FrozenMemberValue(member, tracked, value, place) : value;
+            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? ValueStore.Frozen(member, tracked, value, place) : value;
         }
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
@@ -2661,7 +2670,7 @@ internal sealed class ConfigurationWalker
                 {
                     // Frozen for this object only: the path it was read through may lead elsewhere when the delegate runs (И4).
                     if (cell.Value is DeferredMemberValue path)
-                        cell.Value = new FrozenMemberValue(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
+                        cell.Value = ValueStore.Frozen(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
                 }
                 else if (cell.Value is not DeferredMemberValue)
                     SetFrozen(cell, MemberValue(after, name));
@@ -2674,7 +2683,7 @@ internal sealed class ConfigurationWalker
 
     /// <summary>Gives a frozen cell of a member <paramref name="value"/>, keeping the path and the object it holds for (И4).</summary>
     private static void SetFrozen(VariableCell cell, TracedValue value) =>
-        cell.Value = cell.Value is FrozenMemberValue frozen ? frozen with { Value = value } : value;
+        cell.Value = cell.Value is FrozenMemberValue frozen ? ValueStore.Frozen(frozen.Path, frozen.Object, value, frozen.Place) : value;
 
     /// <summary>The value of every cell of a member taken at a call, before code that may not run.</summary>
     private List<(VariableCell Cell, TracedValue Value)> PinnedSnapshot() =>
@@ -2850,36 +2859,62 @@ internal sealed class ConfigurationWalker
     private static IEnumerable<TracedValue> ViewValues(ConfigurationAction action) =>
         action.View.Concat(action.Options?.RegistrationView ?? []).Select(v => v.Stored).OfType<TracedValue>();
 
+    /// <summary>The most values one gathering of <see cref="HoldingsOf"/> visits (ИНВ-5, Н1).</summary>
+    private const int HoldingsBudget = 4096;
+
     /// <summary>
-    /// The cells of captured variables <paramref name="values"/> read through, at any depth: through the cells, the
-    /// owners of members read through them, and the members and entries of the objects they reach.
+    /// What values hold, at any depth: the cells of captured variables they read through, and the objects they reach —
+    /// through the cells, the owners of members read through them, the objects of frozen members, and the members and
+    /// entries of the objects they reach. <see cref="Complete"/> is <see langword="false"/> when the values hold more than
+    /// the gathering visits: whoever needs all of them then takes the way that keeps nothing (Н1).
     /// </summary>
-    private static HashSet<VariableCell> CellsOf(IEnumerable<TracedValue> values)
+    private sealed class Holdings
     {
-        var cells = new HashSet<VariableCell>(ReferenceEqualityComparer.Instance);
-        var objects = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+        public HashSet<VariableCell> Cells { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public HashSet<TrackedObject> Objects { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public bool Complete { get; set; } = true;
+    }
+
+    /// <summary>The holdings of <paramref name="values"/>: each value visited once, over a stack of its own (Н1).</summary>
+    private static Holdings HoldingsOf(IEnumerable<TracedValue> values)
+    {
+        var holdings = new Holdings();
+        var seen = new HashSet<TracedValue>(ReferenceEqualityComparer.Instance);
+        var expanded = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<TracedValue>(values);
         while (pending.TryPop(out var value))
         {
+            if (!seen.Add(value))
+                continue;
+            if (seen.Count > HoldingsBudget)
+            {
+                holdings.Complete = false;
+                break;
+            }
             switch (value)
             {
-                case CapturedValue { Cell: var cell } when cells.Add(cell):
+                case CapturedValue { Cell: var cell } when holdings.Cells.Add(cell):
                     pending.Push(cell.Value);
                     break;
                 case DeferredMemberValue deferred:
                     pending.Push(deferred.Owner);
                     break;
                 case FrozenMemberValue frozen:
+                    // The object it holds for is compared, not read: its state is not part of the value.
+                    holdings.Objects.Add(frozen.Object);
                     pending.Push(frozen.Path);
                     pending.Push(frozen.Value);
                     break;
-                case ReferenceValue { Object: var tracked } when objects.Add(tracked):
+                case ReferenceValue { Object: var tracked } when expanded.Add(tracked):
+                    holdings.Objects.Add(tracked);
                     foreach (var held in ValuesOf(tracked.State))
                         pending.Push(held);
                     break;
             }
         }
-        return cells;
+        return holdings;
     }
 
     /// <summary>

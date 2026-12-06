@@ -50,7 +50,14 @@ internal sealed record CapturedValue(VariableCell Cell) : TracedValue
 /// </summary>
 /// <param name="Owner">The captured variable, or a member read through it.</param>
 /// <param name="Member">The member.</param>
-internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : TracedValue;
+internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : TracedValue
+{
+    /// <summary>Equal by the members read and the root, compared without recursion and within a bound (Н1).</summary>
+    public bool Equals(DeferredMemberValue? other) => other is not null && ValueStore.PathEquals(this, other);
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => ValueStore.PathHash(this);
+}
 
 /// <summary>
 /// A member read through a captured variable, taken at a call in a delegate and frozen by a write the delegate makes after
@@ -63,7 +70,14 @@ internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : T
 /// <param name="Object">The object the path led to at the write.</param>
 /// <param name="Value">The member before the write, as the configuration leaves it.</param>
 /// <param name="Place">The write that froze it.</param>
-internal sealed record FrozenMemberValue(DeferredMemberValue Path, TrackedObject Object, TracedValue Value, SyntaxNode Place) : TracedValue;
+internal sealed record FrozenMemberValue(DeferredMemberValue Path, TrackedObject Object, TracedValue Value, SyntaxNode Place) : TracedValue
+{
+    /// <summary>Equal by the path, the object, the value and the place, compared without recursion and within a bound (Н1).</summary>
+    public bool Equals(FrozenMemberValue? other) => other is not null && ValueStore.PathEquals(this, other);
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => ValueStore.PathHash(this);
+}
 
 /// <summary>A local variable a delegate captures: its value follows every write until the configuration ends.</summary>
 internal sealed class VariableCell(TracedValue value)
@@ -268,6 +282,126 @@ internal static class ValueStore
         return Resolve(value, ref steps, ref broken, [], null);
     }
 
+    /// <summary>The most pairs of nodes one comparison of two values walks (ИНВ-5, Н1): past it, they are not equal.</summary>
+    private const int EqualityBudget = 1024;
+
+    /// <summary>The most nodes of a value its hash reads, along the owner of a member and the value of a frozen member (Н1).</summary>
+    private const int HashDepth = 8;
+
+    /// <summary>The deepest value a frozen member holds (ИНВ-5, Н1): a deeper one is a value not computed at its write.</summary>
+    private const int MaxNesting = 64;
+
+    /// <summary>The most nodes the measure of the nesting of one value visits (Н1).</summary>
+    private const int NestingBudget = 1024;
+
+    /// <summary>
+    /// Whether two values read through members are equal: the same members, the same objects and places, and leaves that
+    /// are equal. The comparison goes over a stack of its own, not the call stack, and walks at most
+    /// <see cref="EqualityBudget"/> pairs: past it, the values are not equal — every user of the equality takes
+    /// «not equal» as the way that keeps nothing (a walk anew, a cell anew, a member written), never a wrong value (Н1).
+    /// </summary>
+    internal static bool PathEquals(TracedValue left, TracedValue right)
+    {
+        var pending = new Stack<(TracedValue Left, TracedValue Right)>();
+        pending.Push((left, right));
+        var pairs = 0;
+        while (pending.TryPop(out var pair))
+        {
+            var (a, b) = pair;
+            if (ReferenceEquals(a, b))
+                continue;
+            if (++pairs > EqualityBudget)
+                return false;
+            switch (a)
+            {
+                case DeferredMemberValue x:
+                    if (b is not DeferredMemberValue y || !string.Equals(x.Member, y.Member, StringComparison.Ordinal))
+                        return false;
+                    pending.Push((x.Owner, y.Owner));
+                    break;
+                case FrozenMemberValue x:
+                    if (b is not FrozenMemberValue y || !ReferenceEquals(x.Object, y.Object) || !Equals(x.Place, y.Place))
+                        return false;
+                    pending.Push((x.Path, y.Path));
+                    pending.Push((x.Value, y.Value));
+                    break;
+                default:
+                    // A leaf: it holds no value read through a member, so its own equality does not come back here deeper.
+                    if (b is DeferredMemberValue or FrozenMemberValue || !a.Equals(b))
+                        return false;
+                    break;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The hash of a value read through members: of its first <see cref="HashDepth"/> nodes along the owner of each
+    /// member and the value of each frozen member. Equal values have equal first nodes, so equal hashes (Н1).
+    /// </summary>
+    internal static int PathHash(TracedValue value)
+    {
+        var hash = new HashCode();
+        for (var depth = 0; depth < HashDepth; depth++)
+        {
+            switch (value)
+            {
+                case DeferredMemberValue deferred:
+                    hash.Add(1);
+                    hash.Add(deferred.Member, StringComparer.Ordinal);
+                    value = deferred.Owner;
+                    continue;
+                case FrozenMemberValue frozen:
+                    hash.Add(2);
+                    hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(frozen.Object));
+                    hash.Add(frozen.Place);
+                    value = frozen.Value;
+                    continue;
+                default:
+                    hash.Add(value);
+                    return hash.ToHashCode();
+            }
+        }
+        return hash.ToHashCode();
+    }
+
+    /// <summary>
+    /// A frozen member: <paramref name="value"/> before the write at <paramref name="place"/> while
+    /// <paramref name="path"/> leads to <paramref name="tracked"/> — or, when that value is nested deeper than
+    /// <see cref="MaxNesting"/>, a value not computed at the write (ИНВ-5, Н1): a chain of calls each freezing the
+    /// value of the one before does not make a value of a depth the input sets.
+    /// </summary>
+    internal static TracedValue Frozen(DeferredMemberValue path, TrackedObject tracked, TracedValue value, SyntaxNode place) =>
+        NestedDeeper(value) || NestedDeeper(path)
+            ? new FailedValue(place, ValueFailureKind.NotStraight)
+            : new FrozenMemberValue(path, tracked, value, place);
+
+    /// <summary>Whether <paramref name="value"/> nests values read through members deeper than <see cref="MaxNesting"/>, or too many to measure.</summary>
+    private static bool NestedDeeper(TracedValue value)
+    {
+        var seen = new HashSet<TracedValue>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<(TracedValue Value, int Depth)>();
+        pending.Push((value, 0));
+        while (pending.TryPop(out var item))
+        {
+            if (item.Depth > MaxNesting || seen.Count >= NestingBudget)
+                return true;
+            if (!seen.Add(item.Value))
+                continue;
+            switch (item.Value)
+            {
+                case DeferredMemberValue deferred:
+                    pending.Push((deferred.Owner, item.Depth + 1));
+                    break;
+                case FrozenMemberValue frozen:
+                    pending.Push((frozen.Path, item.Depth + 1));
+                    pending.Push((frozen.Value, item.Depth + 1));
+                    break;
+            }
+        }
+        return false;
+    }
+
     /// <summary>The most steps the resolution of one value takes, its owners included (ИНВ-5, Л1).</summary>
     private const int ResolveBudget = 256;
 
@@ -314,7 +448,8 @@ internal static class ValueStore
 
                     case FrozenMemberValue frozen:
                     {
-                        if (path.Contains(frozen))
+                        // By identity: a frozen value is never changed, so a cycle through it passes a cell or an object (Н1).
+                        if (path.Exists(p => ReferenceEquals(p, frozen)))
                             return Broken(ref broken, place);
                         path.Add(frozen);
                         place = frozen.Place;

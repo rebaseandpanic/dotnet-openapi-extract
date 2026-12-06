@@ -1644,6 +1644,59 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void ChainOfCallsEachFreezingTheMemberTheCallBeforeWrote_IsWalkedInBoundedDepth_AndLeavesTheTitleUnknown()
+    {
+        // ИНВ-5: each call in the delegate passes the member the call before it wrote, so each value holds the one before
+        // — 40000 deep. The walk ends without a stack as deep as the input, and the title, whose value the tool does not
+        // resolve that deep, is not computed (US-5 «отказ»): the title of the assembly, with the warning of info at a
+        // write of the chain.
+        const int setters = 160;
+        const int runs = 250;
+        var calls = string.Join("\n", Enumerable.Range(0, runs).Select(_ => "    Chain.Run(node);"));
+        var program = ProgramHeader + """
+            var node = new Probe.OpenApiInfo { Name = "Initial" };
+            builder.Services.AddSwaggerGen(o =>
+            {
+
+            """ + calls + """
+
+                o.SwaggerDoc("v1", new Microsoft.OpenApi.OpenApiInfo { Title = node.Name, Version = "1" });
+            });
+            builder.Build().Run();
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public string Name { get; set; } = "";
+                }
+            }
+
+            static class Chain
+            {
+                public static void Run(Probe.OpenApiInfo o)
+                {
+
+            """ + string.Join("\n", Enumerable.Range(0, setters).Select(i => $"        W{i}(o, o.Name);")) + """
+
+                }
+
+            """ + string.Join("\n", Enumerable.Range(0, setters).Select(i => $"    public static void W{i}(Probe.OpenApiInfo o, string v) => o.Name = v;")) + """
+
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        var chain = int.Parse(ProgramLine(program, "static class Chain")["Program.cs:".Length..], System.Globalization.CultureInfo.InvariantCulture);
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation != null
+                && d.SourceLocation.StartsWith("Program.cs:", StringComparison.Ordinal)
+                && int.Parse(d.SourceLocation.Substring("Program.cs:".Length), System.Globalization.CultureInfo.InvariantCulture) > chain,
+            TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServicesAndOptions_MakesTheSettingsOfOtherOptionsUnknown()
     {
         // ИНВ-5, ПР-6 «последнее побеждает» (JSON): past the bound, a call that receives the collection may register any
