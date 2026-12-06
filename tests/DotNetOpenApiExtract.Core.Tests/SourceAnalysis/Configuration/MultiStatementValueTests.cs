@@ -1416,9 +1416,18 @@ public class MultiStatementValueTests
             c.SwaggerDoc("v1", info);
             """, "static class Tree\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info, Dictionary<string, object> root) {{ }}\n}}\n");
 
-        var (_, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+        // The info went to a call the tool does not read: none of its values from the source, but the ones the tool gives
+        // a document without them — the version and the title of the assembly — and the warning, which names the flag of
+        // the version, is at a call in the tree.
+        TraceBuild.Text(document, "/info/version").Should().Be("v1");
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics)).Subject;
+        warning.Subjects.Should().Contain("--version");
+        var tree = int.Parse(ProgramLine(program, "static class Tree")["Program.cs:".Length..], System.Globalization.CultureInfo.InvariantCulture);
+        warning.SourceLocation.Should().StartWith("Program.cs:");
+        int.Parse(warning.SourceLocation!["Program.cs:".Length..], System.Globalization.CultureInfo.InvariantCulture).Should().BeGreaterThan(tree);
     }
 
     [Fact]
