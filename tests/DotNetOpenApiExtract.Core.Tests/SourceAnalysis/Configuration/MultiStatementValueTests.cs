@@ -402,14 +402,12 @@ public class MultiStatementValueTests
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
     }
 
-    [Theory]
-    [InlineData("Docs.Set(info);")]
-    [InlineData("Docs.Set(info);\nDocs.Set(info);")]
-    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall(string before)
+    [Fact]
+    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall()
     {
         // ПР-7: the delegate runs after the configuration; its write before the call is the value the call sees, though
-        // the configuration wrote the same value before — once, or twice so that the delegate's call is a replay.
-        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\" };\n" + before + "\n" + """
+        // the configuration wrote the same value before.
+        var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\" };\nDocs.Set(info);\n" + """
             builder.Services.AddSwaggerGen(c =>
             {
                 Docs.Set(info);
@@ -418,6 +416,38 @@ public class MultiStatementValueTests
             info.Version = "FromHost";
             builder.Build().Run();
             static class Docs { public static void Set(OpenApiInfo info) => info.Version = "FromDelegate"; }
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("FromDelegate");
+    }
+
+    [Fact]
+    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_InACallItRepeats_IsItsWriteAtTheCall()
+    {
+        // ПР-7: the delegate runs after the configuration, at each of its two registrations; each time its write before
+        // the call is the value the call sees — also the second time, when its call of the method is the same call in the
+        // same state as the first time (a replay), and writes the value the license already has.
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "T", License = new OpenApiLicense { Name = "Initial" } };
+            Docs.Set(info.License);
+            Action<HostBuilderContext, IServiceCollection> configure = (context, services) =>
+                services.AddSwaggerGen(c =>
+                {
+                    Docs.Set(info.License!);
+                    Schemes.Define(c, info.License!.Name!);
+                });
+            builder.Host.ConfigureServices(configure);
+            builder.Host.ConfigureServices(configure);
+            info.License.Name = "FromHost";
+            builder.Build().Run();
+            static class Docs { public static void Set(OpenApiLicense license) => license.Name = "FromDelegate"; }
             static class Schemes
             {
                 public static void Define(SwaggerGenOptions c, string name) =>
