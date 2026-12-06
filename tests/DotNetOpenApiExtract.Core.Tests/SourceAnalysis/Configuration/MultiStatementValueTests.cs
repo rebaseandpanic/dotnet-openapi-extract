@@ -1547,8 +1547,9 @@ public class MultiStatementValueTests
     public void MethodCalledAgainInTheSameState_ThatHandsItsObjectThroughACapturedVariable_GivesNoObjectOfTheFirstCall()
     {
         // US-5, ПР-7: the second call creates its own contact "Fresh"; the first one, edited since, is not the one it gives.
-        // The tool does not prove which object the variable the delegate captures holds at the second call: the contact
-        // is not computed there (US-5 «отказ»), with the warning of info at that call.
+        // The contact name is "Fresh", or — where the tool does not prove which object the variable the delegate captures
+        // holds at the second call — not computed there (US-5 «отказ»), with the warning of info at that call; never
+        // "Edited".
         var program = ProgramHeader + """
             var info = new OpenApiInfo { Title = "T", Version = "1" };
             var host = builder.Host;
@@ -1573,11 +1574,15 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        // None of the values of the source: the one the tool gives a contact name it does not compute — the company of the
-        // assembly — and the warning, which names the flag of the contact name, at the second call.
-        TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
-        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"))
-            .Should().Contain(d => d.Subjects.Contains("--contact-name"), TraceBuild.Seen(diagnostics));
+        // Not computed: the one the tool gives a contact name it does not compute — the company of the assembly — and the
+        // warning, which names the flag of the contact name, at the second call.
+        var name = TraceBuild.Text(document, "/info/contact/name");
+        name.Should().BeOneOf(["Fresh", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
+        if (name == "ConditionalFormsApi")
+        {
+            diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"))
+                .Should().Contain(d => d.Subjects.Contains("--contact-name"), TraceBuild.Seen(diagnostics));
+        }
     }
 
     [Fact]
@@ -2622,6 +2627,36 @@ public class MultiStatementValueTests
         title.Should().BeOneOf(["Changed", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
         if (title == "ConditionalFormsApi")
             diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallOfABodyWhoseCallWasNotFollowed_AfterTheServicesAreHeldInAStaticMember_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: Wrap calls Remove past its bound before the host's collection is held in Shared, and again
+        // after: the second call of Remove may remove the registration — no document is chosen, the title of the assembly,
+        // with the warning of info — never the "Removed" the removal drops.
+        var calls = string.Join("\n", Enumerable.Range(0, 256).Select(i => $"Remove(\"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + calls + """
+
+            Wrap();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+            Shared.Services = builder.Services;
+            Wrap(); // MARK
+            builder.Build().Run();
+
+            static void Remove(string tag) => Shared.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            static void Wrap() => Remove("nested");
+
+            static class Shared
+            {
+                public static IServiceCollection Services { get; set; } = new ServiceCollection();
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.NotApplied().Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
 
     // =========================================================================

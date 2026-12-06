@@ -143,6 +143,23 @@ internal sealed class ConfigurationWalker
     private readonly HashSet<TrackedObject> _lostSet = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
+    /// How many values the walk has held where it does not follow them, and objects it has lost (Н6, Н10): both only grow,
+    /// so an equal count is the same of each. A body that reads or adds to them is replayed only at the count it was walked
+    /// at (П2).
+    /// </summary>
+    private long _hiddenVersion;
+
+    /// <summary>
+    /// Every body on the path reads the values held where the walk does not follow them, or the lost objects, or adds to
+    /// them (Н6, Н10): what it does depends on more than its key.
+    /// </summary>
+    private void TouchHidden()
+    {
+        foreach (var frame in _frames)
+            frame.Hidden = true;
+    }
+
+    /// <summary>
     /// The writes the walk could not place that delegates of registrations make (Н10): the delegate runs after the
     /// configuration, when an object lost later may be among those the write reaches. When the walk ends, every lost
     /// object a write of them may be is refused.
@@ -291,7 +308,10 @@ internal sealed class ConfigurationWalker
         var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
             && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains)
             // The cells of the frames around it the summary depends on are the cells a walk here would take (Л2).
-            && summary.Frames.All(_frames.Contains);
+            && summary.Frames.All(_frames.Contains)
+            // What it read of the values held where the walk does not follow them, and of the lost objects, is what a walk
+            // here would read (П2).
+            && (summary.HiddenAt is not { } at || at == _hiddenVersion);
         // A replay that hands out fresh objects makes as many as the summary hands: their count is part of the cost of
         // the body (Ж2), so the objects replays make are bounded as the walks are.
         var copies = replay && !summary!.HandedShown ? summary.Handed.Count : 0;
@@ -341,6 +361,7 @@ internal sealed class ConfigurationWalker
         var keyCells = HoldingsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State)))).Cells;
         var before = Snapshot();
         var createdBefore = _objects.Count;
+        var hiddenBefore = _hiddenVersion;
         _stack.Add(key.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -396,6 +417,7 @@ internal sealed class ConfigurationWalker
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
             WritePaths = [.. frame.WritePaths],
+            HiddenAt = frame.Hidden ? hiddenBefore : null,
         };
         // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
@@ -415,7 +437,10 @@ internal sealed class ConfigurationWalker
         // replay of it nor of a body that calls it (Н1).
         if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
             _partlyGathered.Add(summary.Body);
-        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c));
+        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c))
+            // A body whose walk changed what it read of the values held where the walk does not follow them and of the lost
+            // objects would read them otherwise at the next call (П2).
+            && !(frame.Hidden && _hiddenVersion != hiddenBefore);
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
@@ -430,7 +455,10 @@ internal sealed class ConfigurationWalker
             // A write through a path made in it is checked, when the walk ends, against the path and the object of this walk
             // (Н3): a replay with the same key writes the same object through the same path, which that check covers; a
             // replay of the shape writes other objects, which it does not.
-            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0 && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
+            // A body that read or added to the values held where the walk does not follow them, or the lost objects, holds them
+            // of the objects of its walk (Н10).
+            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0 && !frame.Hidden
+                && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
                 _shapes[shape] = summary with { Objects = reached };
         }
         return summary;
@@ -467,6 +495,9 @@ internal sealed class ConfigurationWalker
         // them is replayed for other objects, and each holds the cells of those paths.
         foreach (var frame in _frames)
             frame.WritePaths.UnionWith(summary.WritePaths);
+        // And so is what it read of the values held where the walk does not follow them, and of the lost objects (П2).
+        if (summary.HiddenAt != null)
+            TouchHidden();
 
         FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
         if (summary.Handed.Count > 0 && failed == null)
@@ -578,6 +609,8 @@ internal sealed class ConfigurationWalker
     private void NotFollowed(
         SyntaxNode call, ConfigurationLink callLink, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
     {
+        // What it does depends on the values held where the walk does not follow them, which grow (П2).
+        TouchHidden();
         // What the body may take: its arguments and captures, and what a member or an entry of an object they reach holds —
         // a walk of the body reads such a member as it is held (Н4).
         var given = bound.Concat(captured).ToList();
@@ -3056,8 +3089,14 @@ internal sealed class ConfigurationWalker
         var reached = ValueStore.Reached(values).ToList();
         foreach (var value in values.Concat(reached.SelectMany(o => ValuesOf(o.State))).Select(ValueStore.Deref))
         {
-            if ((IsConfigurationValue(value) || value is TransformedDocumentValue) && !_hidden.Contains(value))
+            if (!IsConfigurationValue(value) && value is not TransformedDocumentValue)
+                continue;
+            TouchHidden();
+            if (!_hidden.Contains(value))
+            {
                 _hidden.Add(value);
+                _hiddenVersion++;
+            }
         }
         // And every object the walk follows among them, or that one of them reaches, is lost (Н10).
         Lose(reached);
@@ -3068,8 +3107,12 @@ internal sealed class ConfigurationWalker
     {
         foreach (var tracked in objects)
         {
+            TouchHidden();
             if (_lostSet.Add(tracked))
+            {
                 _lost.Add(tracked);
+                _hiddenVersion++;
+            }
         }
     }
 
@@ -3093,6 +3136,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void EscapeLost(Func<TrackedObject, bool> may, SyntaxNode place)
     {
+        TouchHidden();
         // Code that runs only for other options, or after the configuration, writes nothing of the host's (ПР-5).
         if (_configurationEnded || InForeign)
             return;
@@ -3561,6 +3605,12 @@ internal sealed class ConfigurationWalker
         /// objects, and the cells on those paths are held by it like the cells of its views.
         /// </summary>
         public HashSet<TracedValue> WritePaths { get; } = [];
+
+        /// <summary>
+        /// Whether it, or a body it called, read or added to the values held where the walk does not follow them or the lost
+        /// objects (Н6, Н10, П2).
+        /// </summary>
+        public bool Hidden { get; set; }
     }
 
     /// <summary>
@@ -3593,6 +3643,12 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The paths of the writes made through a path in it, at every depth of its calls (Н3, Н9).</summary>
         public ImmutableArray<TracedValue> WritePaths { get; init; } = [];
+
+        /// <summary>
+        /// The count of the values held where the walk does not follow them and of the lost objects its walk read or added to
+        /// (<see cref="_hiddenVersion"/>), or <see langword="null"/> when it did neither (П2).
+        /// </summary>
+        public long? HiddenAt { get; init; }
     }
 
     /// <summary>
