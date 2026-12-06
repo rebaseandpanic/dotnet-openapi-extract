@@ -121,6 +121,12 @@ internal sealed class ConfigurationWalker
     /// <summary>The writes delegates made through a path, checked when the walk ends (Н3).</summary>
     private readonly List<PathEffect> _pathEffects = [];
 
+    /// <summary>The members a write through a path wrote (Н7).</summary>
+    private readonly HashSet<(TrackedObject Object, string Member)> _pathWritten = [];
+
+    /// <summary>The objects a delegate handed through a path to code the tool does not read (Н7).</summary>
+    private readonly HashSet<TrackedObject> _pathEscaped = new(ReferenceEqualityComparer.Instance);
+
     /// <summary>
     /// The values of the configuration held where the walk does not follow them (Н6): a body the walk does not read may
     /// read any of them.
@@ -1258,12 +1264,13 @@ internal sealed class ConfigurationWalker
         // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
         if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && ValueStore.Deref(receiver) is ReferenceValue)
             return new DeferredMemberValue(receiver, name);
-        if (ValueStore.Deref(receiver) is ReferenceValue { Object.State: var state })
+        if (ValueStore.Deref(receiver) is ReferenceValue { Object: var owner })
         {
+            var state = owner.State;
             if (state.Member(name) is { } member)
-                return member.Value;
+                return AfterPathWrite(owner, name, member.Value, member.Place);
             if (state.Failure != null)
-                return state.Failure;
+                return AfterPathWrite(owner, name, state.Failure, node);
         }
 
         if (OnMemberRead(node, name, receiver) is { } read)
@@ -2564,8 +2571,9 @@ internal sealed class ConfigurationWalker
         MemberAccessExpressionSyntax member when ValueOfPath(member.Expression) is var owner and (CapturedValue or DeferredMemberValue or FrozenMemberValue)
                                                  && ValueStore.Deref(owner) is ReferenceValue =>
             new DeferredMemberValue(owner, member.Name.Identifier.Text),
-        MemberAccessExpressionSyntax member when ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object.State: var state } =>
-            state.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown,
+        MemberAccessExpressionSyntax member when ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object: var owner } =>
+            AfterPathWrite(owner, member.Name.Identifier.Text,
+                owner.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)owner.State.Failure ?? TracedValue.Unknown, member),
         _ => TracedValue.Unknown,
     };
 
@@ -2903,47 +2911,92 @@ internal sealed class ConfigurationWalker
         _pathEffects.Add(new PathEffect(path, tracked, members, entries, place));
         foreach (var frame in _frames)
             frame.WritePaths.Add(path);
+        if (members.Count == 0 && !entries)
+            _pathEscaped.Add(tracked);
+        foreach (var (name, _) in members)
+            _pathWritten.Add((tracked, name));
     }
 
     /// <summary>
-    /// The writes delegates made through a path, against the path as the configuration leaves it (Н3, ПР-7): a path that
-    /// still leads to the object written keeps the write. A path that leads elsewhere led the write there: what it wrote
-    /// is not computed at the write in both objects, and an object it handed to code the tool does not read is that one,
-    /// with all it holds. A path that leads to nothing known — or one of several refused, where a refused write may have
-    /// changed the way of another — may have led it to any object the walk follows: every one of them is refused.
+    /// <paramref name="value"/> of the member <paramref name="name"/> of <paramref name="tracked"/>, found not through a path,
+    /// read in a delegate (Н7): when a write through a path wrote that member or handed the object away, the value is
+    /// frozen with its object, so a refusal of that write when the walk ends reaches the read and what is found through it.
+    /// </summary>
+    private TracedValue AfterPathWrite(TrackedObject tracked, string name, TracedValue value, SyntaxNode place) =>
+        _hostDelegates.Count > 0 && (_pathWritten.Contains((tracked, name)) || _pathEscaped.Contains(tracked))
+            ? ValueStore.Frozen(new DeferredMemberValue(new ReferenceValue(tracked), name), tracked, value, place)
+            : value;
+
+    /// <summary>
+    /// The writes delegates made through a path, against the path as the configuration leaves it (Н3, Н7, ПР-7): a path
+    /// that still leads to the object written keeps the write. A path that leads elsewhere led the write there: what it
+    /// wrote is not computed at the write in both objects, and an object it handed to code the tool does not read is that
+    /// one, with all it holds. A path that leads to nothing known — or one of several refused, where a refused write may
+    /// have changed the way of another — may have led it to any object the walk follows: every one of them is refused.
+    /// A refusal reaches what was read of the write (<see cref="TrackedObject.RefusalOf"/>), and the paths of the writes
+    /// kept are resolved again until none leads elsewhere: a write found through a refused one goes where nothing proves.
     /// </summary>
     private void CheckPathEffects()
     {
+        var pending = _pathEffects.ToList();
         // The ends as the configuration leaves them, before any refusal changes a state on the way.
+        var refused = Refused(pending);
+        var first = true;
+        while (refused.Count > 0)
+        {
+            foreach (var (effect, end) in refused)
+                RefusePathEffect(effect, first && end != null && refused.Count == 1 ? end : null);
+            var gone = refused.Select(r => r.Effect).ToHashSet(ReferenceEqualityComparer.Instance);
+            pending.RemoveAll(gone.Contains);
+            // A refusal changed states on the way of the writes kept: those that lead elsewhere now follow a refused write.
+            refused = [.. Refused(pending).Select(r => (r.Effect, (TrackedObject?)null))];
+            first = false;
+        }
+    }
+
+    /// <summary>The writes of <paramref name="effects"/> whose path does not lead to the object written, with the object it leads to.</summary>
+    private static List<(PathEffect Effect, TrackedObject? End)> Refused(List<PathEffect> effects)
+    {
         var refused = new List<(PathEffect Effect, TrackedObject? End)>();
-        foreach (var effect in _pathEffects)
+        foreach (var effect in effects)
         {
             var end = ValueStore.Deref(effect.Path) is ReferenceValue { Object: var tracked } ? tracked : null;
             if (!ReferenceEquals(end, effect.Object))
                 refused.Add((effect, end));
         }
-        foreach (var (effect, end) in refused)
+        return refused;
+    }
+
+    /// <summary>
+    /// The refusal of <paramref name="effect"/>: in its object and <paramref name="end"/>, or in every object the walk follows
+    /// when the end is not known.
+    /// </summary>
+    private void RefusePathEffect(PathEffect effect, TrackedObject? end)
+    {
+        if (effect.Members.Count == 0 && !effect.Entries)
         {
-            var known = end != null && refused.Count == 1;
-            if (effect.Members.Count == 0 && !effect.Entries)
+            var escaped = new FailedValue(effect.Place, ValueFailureKind.Escaped);
+            var handed = end != null ? ValueStore.Reached(new TracedValue[] { new ReferenceValue(end) }).Prepend(effect.Object).ToList() : _objects.ToList();
+            foreach (var tracked in handed)
             {
-                var escaped = new FailedValue(effect.Place, ValueFailureKind.Escaped);
-                var handed = known ? ValueStore.Reached(new TracedValue[] { new ReferenceValue(end!) }).Prepend(effect.Object).ToList() : _objects.ToList();
-                foreach (var tracked in handed)
-                    tracked.State = tracked.State.Escaped(escaped);
-                continue;
+                tracked.State = tracked.State.Escaped(escaped);
+                tracked.RefuseAll(escaped);
             }
-            var failure = new FailedValue(effect.Place, ValueFailureKind.NotStraight);
-            var written = known ? new List<TrackedObject> { effect.Object, end! } : _objects.ToList();
-            foreach (var tracked in written)
+            return;
+        }
+        var failure = new FailedValue(effect.Place, ValueFailureKind.NotStraight);
+        var written = end != null ? new List<TrackedObject> { effect.Object, end } : _objects.ToList();
+        foreach (var tracked in written)
+        {
+            var state = tracked.State;
+            foreach (var (name, expression) in effect.Members)
             {
-                var state = tracked.State;
-                foreach (var (name, expression) in effect.Members)
-                    state = state.With(name, failure, effect.Place, expression);
-                if (effect.Entries)
-                    state = state.WithEntriesFailed(failure);
-                tracked.State = state;
+                state = state.With(name, failure, effect.Place, expression);
+                tracked.Refuse(name, failure);
             }
+            if (effect.Entries)
+                state = state.WithEntriesFailed(failure);
+            tracked.State = state;
         }
     }
 

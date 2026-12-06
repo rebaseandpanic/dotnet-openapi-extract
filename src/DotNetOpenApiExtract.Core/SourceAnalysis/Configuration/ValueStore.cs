@@ -237,6 +237,21 @@ internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation
 
     /// <summary>The current state. A write replaces it; a state already read stays as it was.</summary>
     public ObjectState State { get; set; } = ObjectState.Empty;
+
+    /// <summary>The members a write through a path refused when the walk ended (Н7), with the refusal.</summary>
+    private Dictionary<string, FailedValue>? _refusedMembers;
+
+    /// <summary>The refusal of every member: the object went to code the tool does not read through a path that led elsewhere (Н7).</summary>
+    private FailedValue? _refused;
+
+    /// <summary>The write of <paramref name="member"/> a delegate made through a path is refused (Н7): a value read of it is not computed.</summary>
+    public void Refuse(string member, FailedValue failure) => (_refusedMembers ??= new(StringComparer.Ordinal)).TryAdd(member, failure);
+
+    /// <summary>Every member is refused (Н7): the object went where the walk does not follow it.</summary>
+    public void RefuseAll(FailedValue failure) => _refused ??= failure;
+
+    /// <summary>The refusal of <paramref name="member"/>, or <see langword="null"/>.</summary>
+    public FailedValue? RefusalOf(string member) => _refused ?? _refusedMembers?.GetValueOrDefault(member);
 }
 
 /// <summary>The rules of the values the walk follows (US-5), shared by the walk and the readers.</summary>
@@ -456,8 +471,9 @@ internal static class ValueStore
                         var owner = Resolve(frozen.Path.Owner, ref steps, ref broken, path, place);
                         if (broken)
                             return owner;
+                        // A value of a write through a path the end of the walk refused is not computed (Н7).
                         value = owner is ReferenceValue { Object: var tracked } && ReferenceEquals(tracked, frozen.Object)
-                            ? frozen.Value
+                            ? frozen.Object.RefusalOf(frozen.Path.Member) ?? frozen.Value
                             : new FailedValue(frozen.Place, ValueFailureKind.NotStraight);
                         continue;
                     }

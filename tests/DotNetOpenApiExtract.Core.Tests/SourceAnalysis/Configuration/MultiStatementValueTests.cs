@@ -2334,6 +2334,72 @@ public class MultiStatementValueTests
     }
 
 
+    [Fact]
+    public void ReadOfAMemberAfterAWriteThroughAVariableGivenAnotherObjectLater_IsNotTheValueOfThatWrite()
+    {
+        // ПР-7: the delegate runs after the configuration, when alias holds another object: Rename renames that one, and
+        // target.Title is still "Kept" when Define reads it. The tool does not follow which object Rename renames, and the
+        // name Define reads after it is not computed (US-5 «отказ»): no scheme, with the warning of its area — never
+        // "Changed".
+        var program = ProgramHeader + """
+            var target = new OpenApiInfo { Title = "Kept", Version = "1" };
+            var alias = target;
+            builder.Services.AddSwaggerGen(o =>
+            {
+                Rename(alias);
+                Define(o, target.Title!);
+            });
+            alias = new OpenApiInfo { Title = "Other" };
+            builder.Build().Run();
+
+            static void Rename(OpenApiInfo info) => info.Title = "Changed";
+            static void Define(SwaggerGenOptions c, string name) =>
+                c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+
+    [Fact]
+    public void WriteThroughAMemberAfterAWriteThroughAVariableGivenAnotherObjectLater_IsNotTheWriteOfTheShownObject()
+    {
+        // ПР-7: the delegate runs when alias holds another holder: alias.Value = shown sets that holder, and
+        // holder.Value is still its first object, which the second write renames; shown keeps "Kept". The second write
+        // goes where the refused first one leads, which the tool does not follow: the title is not computed (US-5
+        // «отказ») — the title of the assembly, with the warning of info — never "Changed".
+        var program = ProgramHeader + """
+            var holder = new Box.OpenApiInfo { Value = new OpenApiInfo { Title = "First", Version = "1" } };
+            var shown = new OpenApiInfo { Title = "Kept", Version = "1" };
+            var alias = holder;
+            builder.Services.AddSwaggerGen(o =>
+            {
+                alias.Value = shown;
+                holder.Value!.Title = "Changed";
+                o.SwaggerDoc("v1", shown);
+            });
+            alias = new Box.OpenApiInfo();
+            builder.Build().Run();
+
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+
     // =========================================================================
     // Harness
     // =========================================================================
