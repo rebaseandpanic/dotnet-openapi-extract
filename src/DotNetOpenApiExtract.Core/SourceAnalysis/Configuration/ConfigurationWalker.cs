@@ -237,8 +237,8 @@ internal sealed class ConfigurationWalker
         var reached = ValueStore.Reached(bound.Concat(captured)).ToImmutableArray();
         // The run of a registration of a document the options or the document it receives come from is part of its key
         // (И3): an action of the body takes the name of that run, and a summary read under another run would give it
-        // the name of that one.
-        var runs = RunsOf(bound.Concat(captured));
+        // the name of that one — also when a member or an entry of an object it reaches holds them (Л2).
+        var runs = RunsOf(bound.Concat(captured).Concat(reached.SelectMany(o => ValuesOf(o.State))));
         var key = new SummaryKey(body, bound, captured, _configurationEnded, [.. Fingerprint(reached), .. runs]) { Foreign = foreign };
         var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached, runs);
         // The summary of the same objects, or of objects in the same states that the body reads only through its

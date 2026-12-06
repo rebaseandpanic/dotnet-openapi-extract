@@ -630,6 +630,52 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void HelperRegisteringOpenApiDocumentsOfTwoNames_ThroughAHolderOfTheDocument_GivesEachTransformerItsOwnRun()
+    {
+        // US-3, US-5, table of consumers: as above, with the document handed to the method in a member of an object; the
+        // transformer of the second run still sets the info of v1, the document built.
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var services = builder.Services;
+            services.AddOpenApi("v1");
+            Docs.Register(services, "v2");
+            Docs.Register(services, "v1");
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Register(IServiceCollection services, string name) =>
+                    services.AddOpenApi(name, o => o.AddDocumentTransformer((document, context, ct) =>
+                    {
+                        ApplyInfo(new Holder.OpenApiInfo { Document = document });
+                        return Task.CompletedTask;
+                    }));
+
+                public static void ApplyInfo(Holder.OpenApiInfo holder)
+                {
+                    var doc = holder.Document;
+                    doc.Info = new Microsoft.OpenApi.OpenApiInfo { Title = "A" };
+                }
+            }
+
+            static class Holder
+            {
+                public sealed class OpenApiInfo
+                {
+                    public OpenApiDocument Document { get; set; } = null!;
+                }
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+    }
+
+    [Fact]
     public void LabelReachedOnlyByAConditionalGoto_IsConditional_AndItsActionIsNotApplied()
     {
         // ПР-3, ПР-9: the code after the label runs only when the goto is taken.
