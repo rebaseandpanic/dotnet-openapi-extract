@@ -314,16 +314,16 @@ internal static class ValueStore
                 return false;
             switch (a)
             {
-                case DeferredMemberValue x:
-                    if (b is not DeferredMemberValue y || !string.Equals(x.Member, y.Member, StringComparison.Ordinal))
+                case DeferredMemberValue deferred:
+                    if (b is not DeferredMemberValue otherDeferred || !string.Equals(deferred.Member, otherDeferred.Member, StringComparison.Ordinal))
                         return false;
-                    pending.Push((x.Owner, y.Owner));
+                    pending.Push((deferred.Owner, otherDeferred.Owner));
                     break;
-                case FrozenMemberValue x:
-                    if (b is not FrozenMemberValue y || !ReferenceEquals(x.Object, y.Object) || !Equals(x.Place, y.Place))
+                case FrozenMemberValue frozen:
+                    if (b is not FrozenMemberValue otherFrozen || !ReferenceEquals(frozen.Object, otherFrozen.Object) || !Equals(frozen.Place, otherFrozen.Place))
                         return false;
-                    pending.Push((x.Path, y.Path));
-                    pending.Push((x.Value, y.Value));
+                    pending.Push((frozen.Path, otherFrozen.Path));
+                    pending.Push((frozen.Value, otherFrozen.Value));
                     break;
                 default:
                     // A leaf: it holds no value read through a member, so its own equality does not come back here deeper.
