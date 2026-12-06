@@ -1612,14 +1612,14 @@ public class MultiStatementValueTests
     {
         // ИНВ-5: the read of the title goes through a member that holds the read itself; the walk ends, and the title,
         // whose way the tool does not resolve, is not computed (US-5 «отказ»): the title of the assembly, with the warning
-        // of info at the call that made the write which froze the read.
+        // of info at the read of the title.
         var program = ProgramHeader + """
             var node = new Probe.OpenApiInfo { Name = "Stable" };
             node.Next = node;
             builder.Services.AddSwaggerGen(o =>
             {
-                Keep(node, node.Next.Next); // MARK
-                o.SwaggerDoc("v1", new Microsoft.OpenApi.OpenApiInfo { Title = node.Next.Name, Version = "1" });
+                Keep(node, node.Next.Next);
+                o.SwaggerDoc("v1", new Microsoft.OpenApi.OpenApiInfo { Title = node.Next.Name, Version = "1" }); // MARK
             });
             builder.Build().Run();
 
