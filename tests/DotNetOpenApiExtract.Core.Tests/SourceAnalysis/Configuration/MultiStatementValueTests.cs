@@ -2215,6 +2215,125 @@ public class MultiStatementValueTests
             .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
     }
 
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServicesInAMemberOfAHolderOfAnyType_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: the calls that reach the bound come before the registration, so their removals on a
+        // collection the walk does not know touch nothing of it; past the bound, the call receives the host's collection
+        // in a member of a holder of the project and may remove the registration: no document is chosen — the title of
+        // the assembly — with the warning of info at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(new Holder {{ Services = other }}, \"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            var other = new ServiceCollection();
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+            Setup.Run(new Holder { Services = builder.Services }, "last"); // MARK
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(Holder box, string tag) => box.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            }
+            sealed class Holder
+            {
+                public IServiceCollection Services { get; set; } = null!;
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServicesInAKeyOfADictionary_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: the calls that reach the bound come before the registration; past the bound, the call
+        // receives the host's collection in a member of an object that is a key of the dictionary it receives, and may
+        // remove the registration: no document is chosen — the title of the assembly — with the warning of info at the
+        // call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i =>
+            $"Setup.Run(new Dictionary<Box.OpenApiInfo, string> {{ [new Box.OpenApiInfo {{ Services = other }}] = \"x\" }}, \"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            var other = new ServiceCollection();
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+            var box = new Box.OpenApiInfo { Services = builder.Services };
+            Setup.Run(new Dictionary<Box.OpenApiInfo, string> { [box] = "x" }, "last"); // MARK
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(Dictionary<Box.OpenApiInfo, string> map, string tag)
+                {
+                    foreach (var key in map.Keys)
+                        key.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+                }
+            }
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public IServiceCollection Services { get; set; } = null!;
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+
+    [Fact]
+    public void CallNotFollowedInADelegateThatReceivesAWrapperOfACapturedVariable_LeavesTheObjectOfTheVariableUnknown()
+    {
+        // ПР-7, ИНВ-5: past the bound, the call in the delegate receives a wrapper over the captured alias, which holds
+        // shown when the delegate runs: the call may rename shown, whose title is not computed (US-5 «отказ») — the title
+        // of the assembly, with a warning of info.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(new Box.OpenApiInfo {{ Value = new OpenApiInfo() }}, \"t{i}\");"));
+        var program = ProgramHeader + """
+            var other = new OpenApiInfo { Title = "Other", Version = "1" };
+            var shown = new OpenApiInfo { Title = "Kept", Version = "1" };
+            var alias = other;
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(o =>
+            {
+                Setup.Run(new Box.OpenApiInfo { Value = alias }, "last"); // MARK
+                o.SwaggerDoc("v1", shown);
+            });
+            alias = shown;
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(Box.OpenApiInfo box, string tag) => box.Value!.Title = "Changed";
+            }
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+            || (d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "info"), TraceBuild.Seen(diagnostics));
+    }
+
+
     // =========================================================================
     // Harness
     // =========================================================================

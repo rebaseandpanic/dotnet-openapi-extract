@@ -479,7 +479,10 @@ internal static class ValueStore
         return place == null ? TracedValue.Unknown : new FailedValue(place, ValueFailureKind.NotStraight);
     }
 
-    /// <summary>The objects <paramref name="values"/> reach through their members, each once, in a fixed order.</summary>
+    /// <summary>
+    /// The objects <paramref name="values"/> reach through their members and the keys and values of their entries, each
+    /// once, in a fixed order (Н6).
+    /// </summary>
     public static IEnumerable<TrackedObject> Reached(IEnumerable<TracedValue> values)
     {
         var seen = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
@@ -492,7 +495,10 @@ internal static class ValueStore
             foreach (var member in tracked.State.Members.Reverse())
                 pending.Push(member.Value);
             foreach (var entry in tracked.State.Entries.Reverse())
+            {
                 pending.Push(entry.Value);
+                pending.Push(entry.Key);
+            }
         }
     }
 }
