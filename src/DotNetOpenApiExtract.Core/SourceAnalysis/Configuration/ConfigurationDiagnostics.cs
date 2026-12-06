@@ -202,8 +202,9 @@ internal static class ConfigurationDiagnostics
 
             if (action.Field is { } field && action.Areas is [ConfigurationArea.Paths])
             {
-                // ApiExplorerOptions keep their unit: the field, at its assignment (at the read for an early read).
-                var place = decisive.Kind == LinkKind.Read ? decisive.Node : action.Node;
+                // ApiExplorerOptions keep their unit: the field, at its assignment — at the read for an early read, and at
+                // the call for a call past the walk's bound, whose registration, removal and read are one unit (Н5).
+                var place = decisive.Kind == LinkKind.Read || decisive.Failure == LinkReason.Repetition ? decisive.Node : action.Node;
                 yield return new Contribution(new UnitKey(place, Feature(ConfigurationArea.Paths), field), decisive, field, field, order);
                 yield break;
             }

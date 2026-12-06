@@ -2180,6 +2180,41 @@ public class MultiStatementValueTests
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "paths");
     }
 
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServices_AfterAnAssignmentOfApiExplorerOptions_GivesOneWarningOfTheFieldAtTheCall()
+    {
+        // ИНВ-5, ПР-9, SC-002: past the bound (reached on another collection), the call on the host's collection may set
+        // the field, remove its assignment and read it early — one outcome of one call: one api-version.setting-not-static
+        // for the field, at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(other, \"t{i}\");"));
+        var program = """
+            using Asp.Versioning.ApiExplorer;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            var other = new ServiceCollection();
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o => o.SubstituteApiVersionInUrl = true);
+
+            """ + calls + """
+
+            Setup.Run(builder.Services, "last"); // MARK
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+
+            static class Setup
+            {
+                public static void Run(IServiceCollection services, string tag) { }
+            }
+            """;
+
+        var diagnostics = BuildWithProgram(TestPaths.FixtureDll("ApiExplorerFormsApi"), program);
+
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic && d.Subjects.Contains("SubstituteApiVersionInUrl"))
+            .Should().ContainSingle(TraceBuild.Seen(diagnostics))
+            .Which.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================
