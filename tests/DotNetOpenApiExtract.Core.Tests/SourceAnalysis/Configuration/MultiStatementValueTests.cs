@@ -2396,13 +2396,14 @@ public class MultiStatementValueTests
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
 
-    [Fact]
-    public void WriteThroughAMemberPathDeeperThanTheWalkFreezes_LeavesTheTitleUnknown()
+    [Theory]
+    [InlineData(70)]
+    [InlineData(130)]
+    public void WriteThroughAMemberPathDeeperThanTheWalkFollows_LeavesTheTitleUnknown(int depth)
     {
-        // ПР-7, ИНВ-5: the delegate stores target at the end of a chain of 70 holders and renames what it stored, deeper
-        // than the tool follows the value: the title is not computed (US-5 «отказ») — the title of the assembly, with the
-        // warning of info — never the "Kept" the write replaced.
-        const int depth = 70;
+        // ПР-7, ИНВ-5: the delegate stores target at the end of a chain of holders and renames what it stored, deeper than
+        // the tool follows the value — 70 past the freeze, 130 past the resolution of the chain: the title is not computed
+        // (US-5 «отказ») — the title of the assembly, with the warning of info — never the "Kept" the write replaced.
         var chain = string.Concat(Enumerable.Repeat(".Next!", depth));
         var nested = string.Concat(Enumerable.Repeat("new Box.OpenApiInfo { Next = ", depth)) + "new Box.OpenApiInfo()" + new string('}', depth);
         var program = ProgramHeader + "var target = new OpenApiInfo { Title = \"Kept\", Version = \"1\" };\nvar root = " + nested + ";\n" + """
@@ -2579,6 +2580,43 @@ public class MultiStatementValueTests
         // "Changed", or not computed (US-5 «отказ») — the title of the assembly, with the warning of info — never the "Kept"
         // the write replaced.
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, ProgramHeader + body);
+
+        var title = TraceBuild.Text(document, "/info/title");
+        title.Should().BeOneOf(["Changed", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
+        if (title == "ConditionalFormsApi")
+            diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void RenameOfAnObjectAtTheEndOfAPathDeeperThanTheWalkResolves_IsNotLost()
+    {
+        // ПР-7, ИНВ-5: the delegate renames target, held at the end of a chain of 130 holders made with it, deeper than the
+        // walk resolves the chain: the title is "Changed", or not computed (US-5 «отказ») — the title of the assembly, with
+        // the warning of info — never the "Kept" the write replaced.
+        const int depth = 130;
+        var chain = string.Concat(Enumerable.Repeat(".Next!", depth));
+        var nested = string.Concat(Enumerable.Repeat("new Box.OpenApiInfo { Next = ", depth)) + "new Box.OpenApiInfo { Value = target }" + new string('}', depth);
+        var program = ProgramHeader + "var target = new OpenApiInfo { Title = \"Kept\", Version = \"1\" };\nvar root = " + nested + ";\n" + """
+            builder.Services.AddSwaggerGen(o =>
+            {
+                Rename(root CHAIN.Value!);
+                o.SwaggerDoc("v1", target);
+            });
+            builder.Build().Run();
+
+            static void Rename(OpenApiInfo info) => info.Title = "Changed";
+
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public OpenApiInfo? Next { get; set; }
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """.Replace("root CHAIN", "root" + chain);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
         var title = TraceBuild.Text(document, "/info/title");
         title.Should().BeOneOf(["Changed", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));

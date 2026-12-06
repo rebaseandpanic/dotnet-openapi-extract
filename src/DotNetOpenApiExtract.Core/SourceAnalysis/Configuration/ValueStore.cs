@@ -290,10 +290,16 @@ internal static class ValueStore
     /// <paramref name="value"/> through the captured variables it names, their last value, and the members read
     /// through them, in the state the object is in.
     /// </summary>
-    public static TracedValue Deref(TracedValue value)
+    public static TracedValue Deref(TracedValue value) => Deref(value, out _);
+
+    /// <summary>
+    /// <see cref="Deref(TracedValue)"/>, and whether the resolution stopped short of the value — at a cycle, or past its
+    /// steps (<paramref name="broken"/>): the value is then not computed, whatever the way leads to (Н10).
+    /// </summary>
+    public static TracedValue Deref(TracedValue value, out bool broken)
     {
         var steps = 0;
-        var broken = false;
+        broken = false;
         return Resolve(value, ref steps, ref broken, [], null);
     }
 

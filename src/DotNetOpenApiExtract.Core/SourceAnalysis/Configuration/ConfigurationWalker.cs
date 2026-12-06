@@ -1298,9 +1298,10 @@ internal sealed class ConfigurationWalker
 
         // A member of an object a delegate reads through a captured variable is read as the configuration leaves
         // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
-        if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && ValueStore.Deref(receiver) is ReferenceValue)
+        var resolved = DerefOrLose(receiver);
+        if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
             return new DeferredMemberValue(receiver, name);
-        if (ValueStore.Deref(receiver) is ReferenceValue { Object: var owner })
+        if (resolved is ReferenceValue { Object: var owner })
         {
             var state = owner.State;
             if (state.Member(name) is { } member)
@@ -2601,17 +2602,62 @@ internal sealed class ConfigurationWalker
     /// The value <paramref name="expression"/> names without evaluating anything: a variable, a member of an
     /// object the walk follows (through its members); anything else is not traced.
     /// </summary>
-    private TracedValue ValueOfPath(ExpressionSyntax expression) => ObjectView.Strip(expression) switch
+    private TracedValue ValueOfPath(ExpressionSyntax expression)
     {
-        IdentifierNameSyntax identifier => Lookup(identifier),
-        MemberAccessExpressionSyntax member when ValueOfPath(member.Expression) is var owner and (CapturedValue or DeferredMemberValue or FrozenMemberValue)
-                                                 && ValueStore.Deref(owner) is ReferenceValue =>
-            new DeferredMemberValue(owner, member.Name.Identifier.Text),
-        MemberAccessExpressionSyntax member when ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object: var owner } =>
-            AfterPathWrite(owner, member.Name.Identifier.Text,
-                owner.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)owner.State.Failure ?? TracedValue.Unknown, member),
-        _ => TracedValue.Unknown,
-    };
+        switch (ObjectView.Strip(expression))
+        {
+            case IdentifierNameSyntax identifier:
+                return Lookup(identifier);
+            case MemberAccessExpressionSyntax member:
+            {
+                var owner = ValueOfPath(member.Expression);
+                var resolved = DerefOrLose(owner);
+                if (owner is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
+                    return new DeferredMemberValue(owner, member.Name.Identifier.Text);
+                if (resolved is ReferenceValue { Object: var tracked })
+                {
+                    return AfterPathWrite(tracked, member.Name.Identifier.Text,
+                        tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown, member);
+                }
+                return TracedValue.Unknown;
+            }
+            default:
+                return TracedValue.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> resolved (<see cref="ValueStore.Deref(TracedValue)"/>). A resolution that stops short of
+    /// the value — a way deeper than the resolution follows, or a cycle — leaves the value not computed, and what it is
+    /// cannot be told from what the way reaches: every object the start of the way reaches is held where the walk does
+    /// not follow it (Н10).
+    /// </summary>
+    private TracedValue DerefOrLose(TracedValue value)
+    {
+        var resolved = ValueStore.Deref(value, out var broken);
+        if (broken)
+            Lose(ValueStore.Reached([StartOf(value)]));
+        return resolved;
+    }
+
+    /// <summary>The value a way of members read through starts at: the owner of the first member on it.</summary>
+    private static TracedValue StartOf(TracedValue value)
+    {
+        while (true)
+        {
+            switch (value)
+            {
+                case DeferredMemberValue deferred:
+                    value = deferred.Owner;
+                    continue;
+                case FrozenMemberValue frozen:
+                    value = frozen.Path.Owner;
+                    continue;
+                default:
+                    return value;
+            }
+        }
+    }
 
     /// <summary>
     /// The view of an argument or a written value an action receives: the value the walk computed when it is an
@@ -2890,7 +2936,7 @@ internal sealed class ConfigurationWalker
     {
         var target = (MemberAccessExpressionSyntax)assignment.Left;
         var path = ValueOfPath(target.Expression);
-        if (ValueStore.Deref(path) is not ReferenceValue { Object: var tracked })
+        if (DerefOrLose(path) is not ReferenceValue { Object: var tracked })
         {
             // A member of an object the walk does not follow, or of a type: held where the walk does not follow it (Н6), and
             // a write of any lost object of that type (Н10).
@@ -2913,7 +2959,7 @@ internal sealed class ConfigurationWalker
     private void WriteEntry(SyntaxNode place, ExpressionSyntax dictionary, ExpressionSyntax key, ExpressionSyntax written, TracedValue value)
     {
         var path = ValueOfPath(dictionary);
-        if (ValueStore.Deref(path) is ReferenceValue { Object: var tracked })
+        if (DerefOrLose(path) is ReferenceValue { Object: var tracked })
         {
             NotePathEffect(path, tracked, [], entries: true, place);
             var keyValue = Held(key, ValueOfPath(key));
@@ -2957,7 +3003,7 @@ internal sealed class ConfigurationWalker
 
         if (name is not ("Remove" or "Clear" or "TryAdd"))
             return;
-        if (ValueStore.Deref(receiver) is ReferenceValue { Object: var tracked })
+        if (DerefOrLose(receiver) is ReferenceValue { Object: var tracked })
         {
             NotePathEffect(receiver, tracked, [], entries: true, invocation);
             Write(tracked, tracked.State.WithEntriesFailed(new FailedValue(invocation, ValueFailureKind.NotStraight)));
@@ -2984,7 +3030,7 @@ internal sealed class ConfigurationWalker
         // An argument the walk does not resolve to an object, of a type that may hold one, may hold any lost object: that
         // code may change it there (Н10).
         if (invocation.ArgumentList.Arguments.Any(a => DelegateOf(a.Expression) == null && LocalFunctionOf(a.Expression) == null
-                && ValueStore.Deref(ValueOfPath(a.Expression)) is not ReferenceValue
+                && DerefOrLose(ValueOfPath(a.Expression)) is not ReferenceValue
                 && CouldHold(Model(a.SyntaxTree)?.GetTypeInfo(a.Expression).Type)))
             EscapeLost(_ => true, invocation);
         if (handed.Count == 0)
