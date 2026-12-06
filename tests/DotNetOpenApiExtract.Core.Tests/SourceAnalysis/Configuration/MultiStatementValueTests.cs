@@ -1349,6 +1349,111 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedThatReceivesTheServicesAndOptions_MakesTheSettingsOfOtherOptionsUnknown()
+    {
+        // ИНВ-5, ПР-6 «последнее побеждает» (JSON): past the bound, a call that receives the collection may register any
+        // options, not only the ones it receives; its JSON policy may come last, so the policy is unknown — the default —
+        // with the warning of json at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"        Json.Setup(services, h, \"t{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var body = """
+            builder.Host.ConfigureServices((context, services) =>
+                services.ConfigureHttpJsonOptions(h =>
+                {
+
+            """ + calls + """
+
+                }));
+            """;
+
+        var (document, diagnostics) = BuildModernApi(body, """
+            static class Json
+            {
+                public static void Setup(IServiceCollection services, Microsoft.AspNetCore.Http.Json.JsonOptions h, string tag) =>
+                    services.AddControllers().AddJsonOptions(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            }
+            """);
+
+        var name = PropertyName(document, "OrderSummaryHttp");
+        name.Should().NotContain("_");
+        char.IsLower(name[0]).Should().BeTrue(name);
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(JsonHeader + body, "// MARK"))
+            .Should().Contain(d => d.Feature == "json" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServices_MakesAPostConfigureBeforeItUnknown()
+    {
+        // ИНВ-5, ПР-6: PostConfigure runs after every Configure, and the call past the bound may register a PostConfigure
+        // of its own, which runs after the one before it — the policy is unknown (the default), with the warning of json.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(builder.Services, \"t{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var body = """
+            builder.Services.AddControllers();
+            builder.Services.PostConfigure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+
+            """ + calls;
+
+        var (document, diagnostics) = BuildModernApi(body, """
+            static class Setup { public static void Run(IServiceCollection services, string tag) => services.AddControllers(); }
+            """);
+
+        var name = PropertyName(document, "OrderSummaryHttp");
+        name.Should().NotContain("_");
+        char.IsLower(name[0]).Should().BeTrue(name);
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(JsonHeader + body, "// MARK"))
+            .Should().Contain(d => d.Feature == "json" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServices_MakesTheNameOfADefinitionBeforeItUnknown()
+    {
+        // ИНВ-5, ПР-6: the registrations of AddJwtBearer come before the definitions, and the call past the bound may
+        // register one of any name: the scheme of a definition before it is not written, with the warning of security.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(builder.Services, \"t{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var program = ProgramHeader + "builder.Services.AddSwaggerGen(c =>\n{\n    c.SwaggerDoc(\"v1\", new OpenApiInfo { Title = \"T\", Version = \"1\" });\n    "
+            + KeyScheme + "\n});\n" + calls + "\nbuilder.Build().Run();\n"
+            + "static class Setup { public static void Run(IServiceCollection services, string tag) => services.AddRouting(); }\n";
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().NotContain("K");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "security" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallNotFollowedThatReceivesTheDocumentOfATransformer_MakesItsInfoUnknown()
+    {
+        // ИНВ-5, ПР-6: past the bound, a call of a method that receives the document of a built-in transformer may set its
+        // info: the title is none of the values the calls write, and the warning of info is at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"    Docs.Apply(document, \"Late{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddOpenApi(o => o.AddDocumentTransformer((document, context, ct) =>
+            {
+
+            """ + calls + """
+
+                return Task.CompletedTask;
+            }));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Apply(OpenApiDocument document, string title) => document.Info = new OpenApiInfo { Title = title, Version = "1" };
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().NotStartWith("Late");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
     {
         // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function

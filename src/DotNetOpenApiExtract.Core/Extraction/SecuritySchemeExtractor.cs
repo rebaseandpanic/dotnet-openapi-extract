@@ -312,8 +312,17 @@ public static class SecuritySchemeExtractor
             var compilation = context.CompilationResult?.Compilation;
 
             var jwt = new List<(ActionRuns, string, bool)>();
-            foreach (var traced in calls.Where(a => a.Action.Name == "AddJwtBearer"))
+            // A registration whose writes are not seen that may add a scheme of any name stands among them (ПР-6): every
+            // name not decided before it is unknown.
+            foreach (var traced in reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax, Name: "AddJwtBearer" }
+                                                      || a is { Action.MayRegisterAuthentication: true, Verdict.Kind: VerdictKind.NotApplied }))
             {
+                if (traced.Action.MayRegisterAuthentication)
+                {
+                    jwt.Add((traced, "Bearer", true));
+                    continue;
+                }
+
                 // The overloads: AddJwtBearer(), AddJwtBearer(configure) — the name "Bearer" — and
                 // AddJwtBearer(authenticationScheme, [displayName,] configure): a call with one argument passes the
                 // delegate (a lambda, a method group, a variable), one with more passes the name first (or by name).

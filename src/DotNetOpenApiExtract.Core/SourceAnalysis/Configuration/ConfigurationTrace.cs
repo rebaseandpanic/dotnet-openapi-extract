@@ -229,6 +229,12 @@ internal sealed record ConfigurationAction(
 {
     /// <summary>The phase of the registration the action belongs to.</summary>
     public OptionsPhase Phase => Options?.Phase ?? OptionsPhase.Configure;
+
+    /// <summary>
+    /// Whether the action is a registration whose writes are not seen that may add an authentication scheme of any name
+    /// (<c>AddJwtBearer</c>): a call the walk does not read that receives the collection of the host.
+    /// </summary>
+    public bool MayRegisterAuthentication => Kind == ActionKind.Registration && Options == null && Areas.Contains(ConfigurationArea.Security);
 }
 
 /// <summary>An event of the configuration that affects the actions of an options type wherever they are.</summary>

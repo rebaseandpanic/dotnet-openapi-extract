@@ -435,19 +435,23 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// A call of a body the walk no longer reads (ИНВ-5, Ж1): what the body could do is not known, and nothing of another
-    /// call stands for it. A call that receives configuration is a registration whose writes are not seen, not applied
-    /// for <see cref="LinkReason.Repetition"/> at the call — as a call into code outside the compilation: it may declare
-    /// a document and set any field (ПР-6, ПР-9). Every object its arguments and captures reach goes to code the tool
-    /// does not read at the call; a captured variable it writes is not known.
+    /// call stands for it. What it does stands at the call as everything it could do, not applied for
+    /// <see cref="LinkReason.Repetition"/> (ПР-6, ПР-9, И1): given a collection or a builder of the host, a registration
+    /// of every options type a consumer reads, in each phase, and of an authentication scheme of any name; given options,
+    /// a registration of them; given the document of a transformer, a transformer of its info. Every object its arguments
+    /// and captures reach goes to code the tool does not read at the call; a captured variable it writes is not known.
     /// </summary>
     private static readonly OptionsKind[] NotFollowedKinds =
         [OptionsKind.SwaggerGen, OptionsKind.OpenApi, OptionsKind.MvcJson, OptionsKind.HttpJson, OptionsKind.ApiExplorer];
+
+    private static readonly OptionsPhase[] NotFollowedPhases = [OptionsPhase.Configure, OptionsPhase.PostConfigure];
 
     private void NotFollowed(
         SyntaxNode call, ConfigurationLink callLink, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
     {
         var values = bound.Concat(captured).Select(ValueStore.Deref).ToList();
-        if (values.Any(IsConfigurationValue))
+        var documents = values.OfType<TransformedDocumentValue>().Select(d => d.Ref).Distinct().ToList();
+        if (values.Any(IsConfigurationValue) || documents.Count > 0)
         {
             var name = call switch
             {
@@ -455,17 +459,27 @@ internal sealed class ConfigurationWalker
                 InvocationExpressionSyntax { Expression: SimpleNameSyntax simple } => simple.Identifier.Text,
                 _ => call.ToString(),
             };
-            // The options it receives, or — given a collection or a builder of the host — every options type a consumer
-            // reads: the body may register any of them.
-            var received = values.Select(OptionsOf).OfType<OptionsRef>().Distinct().ToList();
-            var options = received.Count > 0
-                ? received
-                : [.. NotFollowedKinds.Select(kind => new OptionsRef(kind, call, OptionsPhase.Configure))];
+            var link = new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition, Subjects: [name]);
             var saved = _links;
             _links = _links.Add(callLink);
-            // As a delegate that is not read: per area, and for ApiExplorerOptions per field, the unit of its warnings (ПР-9).
-            foreach (var registered in options)
-                UnreadRegistration(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition, Subjects: [name]), call, name, registered);
+            // A collection or a builder of the host: the body may register any options type a consumer reads, in either
+            // phase — a PostConfigure of it runs after every Configure (ПР-6) — and an authentication scheme of any name,
+            // which the security consumer takes before the definitions.
+            if (values.Any(v => v is ReceiverValue { Origin.Kind: not OriginKind.Foreign }))
+            {
+                foreach (var kind in NotFollowedKinds)
+                {
+                    foreach (var phase in NotFollowedPhases)
+                        UnreadRegistration(link, call, name, new OptionsRef(kind, call, phase));
+                }
+                RecordWith(link, call, name, ActionKind.Registration, [ConfigurationArea.Security], field: null, options: null, []);
+            }
+            // The options it receives: in their own registration, whatever else it may register.
+            foreach (var registered in values.Select(OptionsOf).OfType<OptionsRef>().Distinct())
+                UnreadRegistration(link, call, name, registered);
+            // The document of a transformer it receives: it may set the info of that document.
+            foreach (var document in documents)
+                RecordWith(link, call, DocumentTransformer, ActionKind.Transformer, [ConfigurationArea.Info], field: null, document, []);
             _links = saved;
         }
 
