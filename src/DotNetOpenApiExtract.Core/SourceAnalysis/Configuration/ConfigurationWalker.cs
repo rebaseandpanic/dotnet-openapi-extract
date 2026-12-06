@@ -437,6 +437,10 @@ internal sealed class ConfigurationWalker
                 case DeferredMemberValue deferred:
                     value = deferred.Owner;
                     break;
+                case FrozenMemberValue frozen:
+                    yield return frozen.Value;
+                    value = frozen.Path.Owner;
+                    break;
                 default:
                     yield break;
             }
@@ -2608,17 +2612,22 @@ internal sealed class ConfigurationWalker
             {
                 if (_hostDelegates.Count > 0)
                 {
-                    if (cell.Value is DeferredMemberValue)
-                        cell.Value = MemberValue(before, name);
+                    // Frozen for this object only: the path it was read through may lead elsewhere when the delegate runs (И4).
+                    if (cell.Value is DeferredMemberValue path)
+                        cell.Value = new FrozenMemberValue(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
                 }
                 else if (cell.Value is not DeferredMemberValue)
-                    cell.Value = MemberValue(after, name);
+                    SetFrozen(cell, MemberValue(after, name));
             }
         }
     }
 
     private static TracedValue MemberValue(ObjectState state, string name) =>
         state.Member(name)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown;
+
+    /// <summary>Gives a frozen cell of a member <paramref name="value"/>, keeping the path and the object it holds for (И4).</summary>
+    private static void SetFrozen(VariableCell cell, TracedValue value) =>
+        cell.Value = cell.Value is FrozenMemberValue frozen ? frozen with { Value = value } : value;
 
     /// <summary>The value of every cell of a member taken at a call, before code that may not run.</summary>
     private List<(VariableCell Cell, TracedValue Value)> PinnedSnapshot() =>
@@ -2642,9 +2651,9 @@ internal sealed class ConfigurationWalker
         {
             foreach (var cell in cells.Where(changed.Contains))
             {
-                cell.Value = MemberValue(tracked.State, name) is FailedValue failure
+                SetFrozen(cell, MemberValue(tracked.State, name) is FailedValue failure
                     ? failure
-                    : new FailedValue(tracked.State.Member(name)?.Place ?? node, ValueFailureKind.ConditionalWrite);
+                    : new FailedValue(tracked.State.Member(name)?.Place ?? node, ValueFailureKind.ConditionalWrite));
             }
         }
     }

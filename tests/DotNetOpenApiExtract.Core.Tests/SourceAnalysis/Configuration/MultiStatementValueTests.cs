@@ -371,6 +371,37 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["Old", "New"]);
     }
 
+    [Fact]
+    public void MemberReadThroughAVariableGivenAnotherObjectLater_IsNotTheValueOfTheObjectTheDelegateWrites()
+    {
+        // ПР-7: the delegate runs after the configuration, when b holds the new object: the call reads "New", never the
+        // "Old" of the object the delegate writes after it. The tool does not prove which object the delegate's write and
+        // the read share (US-5 «отказ»): the name is not computed, and the definition is left out with its warning.
+        var program = ProgramHeader + """
+            var a = new OpenApiInfo { Title = "T", Version = "Old" };
+            var b = a;
+            Docs.Set(a);
+            builder.Services.AddSwaggerGen(c =>
+            {
+                Schemes.Define(c, b.Version!);
+                Docs.Set(a);
+            });
+            b = new OpenApiInfo { Title = "T", Version = "New" };
+            builder.Build().Run();
+            static class Docs { public static void Set(OpenApiInfo info) => info.Version = "Old"; }
+            static class Schemes
+            {
+                public static void Define(SwaggerGenOptions c, string name) =>
+                    c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
+    }
+
     [Theory]
     [InlineData("Docs.Set(info);")]
     [InlineData("Docs.Set(info);\nDocs.Set(info);")]

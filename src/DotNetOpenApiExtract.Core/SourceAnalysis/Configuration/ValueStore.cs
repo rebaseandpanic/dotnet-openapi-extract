@@ -52,6 +52,19 @@ internal sealed record CapturedValue(VariableCell Cell) : TracedValue
 /// <param name="Member">The member.</param>
 internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : TracedValue;
 
+/// <summary>
+/// A member read through a captured variable, taken at a call in a delegate and frozen by a write the delegate makes after
+/// the call: <paramref name="Value"/>, the member before that write, as the configuration leaves it. It holds only while
+/// <paramref name="Path"/> leads to <paramref name="Object"/>, the object the write was made in: the delegate runs after
+/// the configuration (ПР-7), and a variable on the path may hold another object by then — then the value is not computed
+/// at <paramref name="Place"/>, the write that froze it.
+/// </summary>
+/// <param name="Path">The read the call took.</param>
+/// <param name="Object">The object the path led to at the write.</param>
+/// <param name="Value">The member before the write, as the configuration leaves it.</param>
+/// <param name="Place">The write that froze it.</param>
+internal sealed record FrozenMemberValue(DeferredMemberValue Path, TrackedObject Object, TracedValue Value, SyntaxNode Place) : TracedValue;
+
 /// <summary>A local variable a delegate captures: its value follows every write until the configuration ends.</summary>
 internal sealed class VariableCell(TracedValue value)
 {
@@ -261,6 +274,11 @@ internal static class ValueStore
                     value = Deref(deferred.Owner) is ReferenceValue { Object.State: var state }
                         ? state.Member(deferred.Member)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown
                         : TracedValue.Unknown;
+                    continue;
+                case FrozenMemberValue frozen:
+                    value = Deref(frozen.Path.Owner) is ReferenceValue { Object: var tracked } && ReferenceEquals(tracked, frozen.Object)
+                        ? frozen.Value
+                        : new FailedValue(frozen.Place, ValueFailureKind.NotStraight);
                     continue;
                 default:
                     return value;
