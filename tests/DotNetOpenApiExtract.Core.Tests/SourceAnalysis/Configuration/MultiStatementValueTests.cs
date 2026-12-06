@@ -1544,12 +1544,11 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void MethodCalledAgainInTheSameState_ThatHandsItsObjectThroughACapturedVariable_GivesNoObjectOfTheFirstCall()
+    public void MethodCalledAgainInTheSameState_ThatHandsItsObjectThroughACapturedVariable_GivesTheObjectOfTheLastDelegate()
     {
-        // US-5, ПР-7: the second call creates its own contact "Fresh"; the first one, edited since, is not the one it gives.
-        // The contact name is "Fresh", or — where the tool does not prove which object the variable the delegate captures
-        // holds at the second call — not computed there (US-5 «отказ»), with the warning of info at that call; never
-        // "Edited".
+        // US-5, ПР-7: the second call creates its own contact "Fresh" and registers a delegate that gives it to info; the
+        // delegates run after the configuration, in order, and the last one gives "Fresh" — never the first contact, edited
+        // since to "Edited".
         var program = ProgramHeader + """
             var info = new OpenApiInfo { Title = "T", Version = "1" };
             var host = builder.Host;
@@ -1574,15 +1573,8 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        // Not computed: the one the tool gives a contact name it does not compute — the company of the assembly — and the
-        // warning, which names the flag of the contact name, at the second call.
-        var name = TraceBuild.Text(document, "/info/contact/name");
-        name.Should().BeOneOf(["Fresh", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
-        if (name == "ConditionalFormsApi")
-        {
-            diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"))
-                .Should().Contain(d => d.Subjects.Contains("--contact-name"), TraceBuild.Seen(diagnostics));
-        }
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh", TraceBuild.Seen(diagnostics));
+        diagnostics.Where(d => d.SourceLocation == ProgramLine(program, "// MARK")).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
