@@ -402,6 +402,49 @@ public class MultiStatementValueTests
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
     }
 
+    private const string WriteBeforeTheReadThroughAnAlias = """
+        var a = new OpenApiInfo { Title = "T", Version = "Old" };
+        var b = a;
+        builder.Services.AddSwaggerGen(c =>
+        {
+            Docs.Set(a);
+            Schemes.Define(c, b.Version!);
+        });
+        AFTER
+        builder.Build().Run();
+        static class Docs { public static void Set(OpenApiInfo info) => info.Version = "Written"; }
+        static class Schemes
+        {
+            public static void Define(SwaggerGenOptions c, string name) =>
+                c.AddSecurityDefinition(name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+        }
+        """;
+
+    [Fact]
+    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableGivenAnotherObjectLater_IsNotComputed()
+    {
+        // ПР-7: the delegate runs after the configuration, when b holds the new object: the call reads "New", not the
+        // "Written" the delegate gave the object a holds. The tool does not prove which object the read reaches then
+        // (US-5 «отказ»): the name is not computed, and the definition is left out with its warning.
+        var program = ProgramHeader + WriteBeforeTheReadThroughAnAlias.Replace("AFTER", "b = new OpenApiInfo { Title = \"T\", Version = \"New\" };");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableStillOnTheObject_IsItsWrite()
+    {
+        // ПР-7: b still holds the object the delegate wrote before the call: the call reads "Written".
+        var program = ProgramHeader + WriteBeforeTheReadThroughAnAlias.Replace("AFTER", "");
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal("Written");
+    }
+
     [Fact]
     public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall()
     {

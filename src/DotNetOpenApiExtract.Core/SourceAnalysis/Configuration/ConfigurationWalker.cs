@@ -394,7 +394,7 @@ internal sealed class ConfigurationWalker
         {
             ReferenceValue { Object: var o } when failed != null && summary.Handed.Contains(o) => failed,
             ReferenceValue { Object: var o } when objects.TryGetValue(o, out var mapped) => new ReferenceValue(mapped),
-            CapturedValue or DeferredMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
+            CapturedValue or DeferredMemberValue or FrozenMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
             _ => value,
         };
 
@@ -1150,7 +1150,7 @@ internal sealed class ConfigurationWalker
 
         // A member of an object a delegate reads through a captured variable is read as the configuration leaves
         // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
-        if (receiver is CapturedValue or DeferredMemberValue && ValueStore.Deref(receiver) is ReferenceValue)
+        if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && ValueStore.Deref(receiver) is ReferenceValue)
             return new DeferredMemberValue(receiver, name);
         if (ValueStore.Deref(receiver) is ReferenceValue { Object.State: var state })
         {
@@ -2426,7 +2426,13 @@ internal sealed class ConfigurationWalker
         if (ValueStore.Deref(member.Owner) is not ReferenceValue { Object: var tracked })
             return member;
         if (host.Members.Contains((tracked, member.Member)))
-            return tracked.State.Member(member.Member)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
+        {
+            // The value the delegate's write left in this object — the value when the delegate runs only while the read
+            // still leads to this object then (Л2, ПР-7).
+            var written = tracked.State.Member(member.Member);
+            var value = written?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
+            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? new FrozenMemberValue(member, tracked, value, place) : value;
+        }
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
         // A cell this delegate took of the same read — the same captured root, the same members — that still reads it as
@@ -2447,7 +2453,7 @@ internal sealed class ConfigurationWalker
     private TracedValue ValueOfPath(ExpressionSyntax expression) => ObjectView.Strip(expression) switch
     {
         IdentifierNameSyntax identifier => Lookup(identifier),
-        MemberAccessExpressionSyntax member when ValueOfPath(member.Expression) is var owner and (CapturedValue or DeferredMemberValue)
+        MemberAccessExpressionSyntax member when ValueOfPath(member.Expression) is var owner and (CapturedValue or DeferredMemberValue or FrozenMemberValue)
                                                  && ValueStore.Deref(owner) is ReferenceValue =>
             new DeferredMemberValue(owner, member.Name.Identifier.Text),
         MemberAccessExpressionSyntax member when ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object.State: var state } =>
@@ -2474,7 +2480,7 @@ internal sealed class ConfigurationWalker
         var value = ValueOfPath(stripped);
         var computed = value switch
         {
-            ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
+            ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue => true,
             // A local holding an expression, a parameter bound to the value of its argument at the call (ПР-7), or a
             // member of an object the walk follows.
             ExpressionValue => stripped is MemberAccessExpressionSyntax || Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol or IParameterSymbol,
@@ -2498,7 +2504,7 @@ internal sealed class ConfigurationWalker
             return value switch
             {
                 ReferenceValue { Object: var nested } when stripped is BaseObjectCreationExpressionSyntax => HoldsComputed(nested.State, seen),
-                ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
+                ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue => true,
                 ExpressionValue => stripped is MemberAccessExpressionSyntax { Expression: var owner } && ValueStore.Deref(ValueOfPath(owner)) is ReferenceValue
                                    || stripped is IdentifierNameSyntax && Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
                 _ => false,

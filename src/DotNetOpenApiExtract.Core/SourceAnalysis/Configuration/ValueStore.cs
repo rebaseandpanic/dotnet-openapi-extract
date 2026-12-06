@@ -255,7 +255,7 @@ internal static class ValueStore
     public static bool IsTrackedType(ITypeSymbol? type) => type is INamedTypeSymbol { TypeKind: not TypeKind.Error } named && TrackedTypes.Contains(named.Name);
 
     /// <summary>Whether <paramref name="value"/> is one the store computes (an expression, an object, a failure, a captured variable).</summary>
-    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue;
+    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue;
 
     /// <summary>
     /// <paramref name="value"/> through the captured variables it names, their last value, and the members read
