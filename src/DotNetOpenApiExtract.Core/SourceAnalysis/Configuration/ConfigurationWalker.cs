@@ -533,7 +533,8 @@ internal sealed class ConfigurationWalker
                 foreach (var kind in NotFollowedKinds)
                 {
                     foreach (var phase in NotFollowedPhases)
-                        UnreadRegistration(link, call, name, new OptionsRef(kind, call, phase));
+                        // Of any name: the document it may declare is none the arguments of the call name (Л3).
+                        UnreadRegistration(link, call, name, new OptionsRef(kind, call, phase, AllNames: true));
                 }
                 RecordWith(link, call, name, ActionKind.Registration, [ConfigurationArea.Security], field: null, options: null, []);
             }

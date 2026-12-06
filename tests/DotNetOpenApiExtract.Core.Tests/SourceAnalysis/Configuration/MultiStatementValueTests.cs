@@ -1748,6 +1748,69 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedAfterTheFirstDeclaration_MayRegisterAnyDocument_AndMakesALaterFieldUnknown()
+    {
+        // ИНВ-5, ПР-6: past the bound (reached on another collection), the call on the host's collection may register a
+        // transformer of v1 — whatever its arguments say — before the later one: the title is the one the tool gives a
+        // document without it, with the warning of info at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(other, \"t{i}\");"));
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var services = builder.Services;
+            var other = new ServiceCollection();
+
+            """ + calls + """
+
+            services.AddOpenApi("v1");
+            Setup.Run(services, "last"); // MARK
+            services.AddOpenApi("v1", o => o.AddDocumentTransformer((document, context, ct) =>
+            {
+                document.Info = new OpenApiInfo { Title = "Later" };
+                return Task.CompletedTask;
+            }));
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void Run(IServiceCollection services, string tag) =>
+                    services.AddOpenApi("v1", o => o.AddDocumentTransformer((document, context, ct) =>
+                    {
+                        document.Info = new OpenApiInfo { Title = "Hidden" };
+                        return Task.CompletedTask;
+                    }));
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("InfoTransformerApi");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void MethodGroupNotFollowedBeforeTheFirstDeclaration_MakesTheDocumentUnknown()
+    {
+        // ИНВ-5, ПР-6: past the bound, a method group registered for SwaggerGenOptions is not read; it may declare another
+        // document before the known one, so the document is not chosen — the title of the assembly — with its warning.
+        var registrations = string.Join("\n", Enumerable.Range(0, 300).Select(_ => "builder.Services.AddSwaggerGen(Setup.Configure);"));
+        var program = ProgramHeader + registrations + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Known", Version = "1" }));
+            builder.Build().Run();
+            static class Setup { public static void Configure(SwaggerGenOptions c) { } }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.NotApplied().Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
     {
         // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function

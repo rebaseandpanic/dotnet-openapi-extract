@@ -303,9 +303,11 @@ public static class DocumentTagsExtractor
     private static BuiltDocumentInfo BuiltDocument(SourceAnalysisContext context, CSharpCompilation? compilation)
     {
         var actions = context.Trace.ConsumedActions
-            .Where(a => a.Verdict.Kind != VerdictKind.Foreign && a.Action.Node is InvocationExpressionSyntax or AssignmentExpressionSyntax
-                        && (a.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" } || a.Action.Kind == ActionKind.Transformer
-                            // An unapplied registration whose writes are not seen may declare a document and set any field.
+            .Where(a => a.Verdict.Kind != VerdictKind.Foreign
+                        && (a.Action.Node is InvocationExpressionSyntax or AssignmentExpressionSyntax
+                            && (a.Action is { Kind: ActionKind.Call, Name: "SwaggerDoc" or "AddOpenApi" } || a.Action.Kind == ActionKind.Transformer)
+                            // An unapplied registration whose writes are not seen may declare a document and set any field,
+                            // wherever it stands: a call, a method group (Л3).
                             || a is { Action: { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen or OptionsKind.OpenApi }, Verdict.Kind: VerdictKind.NotApplied }))
             .ToList();
         // The registrations of AddOpenApi, each run with the views of its own arguments: a transformer takes the name
@@ -332,7 +334,8 @@ public static class DocumentTagsExtractor
         // whose writes are not seen: it may be any document.
         string? KeyOf(ActionRuns traced)
         {
-            if (traced.Action is { Kind: ActionKind.Registration, Options.Kind: OptionsKind.SwaggerGen })
+            // A registration of any name — a call the walk does not read — may be any document too (Л3).
+            if (traced.Action is { Kind: ActionKind.Registration, Options: { Kind: OptionsKind.SwaggerGen } or { AllNames: true } })
                 return null;
             var declaration = traced.Action.Kind is ActionKind.Transformer or ActionKind.Registration
                 ? traced.Action.Options?.Registration as InvocationExpressionSyntax
