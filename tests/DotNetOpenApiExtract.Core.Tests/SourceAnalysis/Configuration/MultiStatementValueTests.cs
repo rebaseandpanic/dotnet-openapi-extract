@@ -492,6 +492,40 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void HelperRegisteringOpenApiDocumentsOfTwoNames_GivesTheTransformerOfEachTheNameOfItsOwnRun()
+    {
+        // US-3, US-5, table of consumers: the document built is v1, the first declared; the second run of the helper
+        // registers v1 again with a transformer that sets the info in a method — its title is v1's, not v2's.
+        var program = """
+            using Microsoft.AspNetCore.OpenApi;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var services = builder.Services;
+            services.AddOpenApi("v1");
+            Docs.Register(services, "v2");
+            Docs.Register(services, "v1");
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Register(IServiceCollection services, string name) =>
+                    services.AddOpenApi(name, o => o.AddDocumentTransformer((document, context, ct) =>
+                    {
+                        ApplyInfo(document);
+                        return Task.CompletedTask;
+                    }));
+
+                public static void ApplyInfo(OpenApiDocument document) => document.Info = new OpenApiInfo { Title = "A" };
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("A");
+    }
+
+    [Fact]
     public void LabelReachedOnlyByAConditionalGoto_IsConditional_AndItsActionIsNotApplied()
     {
         // ПР-3, ПР-9: the code after the label runs only when the goto is taken.

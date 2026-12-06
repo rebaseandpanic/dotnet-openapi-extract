@@ -223,8 +223,12 @@ internal sealed class ConfigurationWalker
         // says so: the same body called on the host's path is another summary.
         var foreign = InForeign || callLink is { Failure: not null, Foreign: true };
         var reached = ValueStore.Reached(bound.Concat(captured)).ToImmutableArray();
-        var key = new SummaryKey(body, bound, captured, _configurationEnded, Fingerprint(reached)) { Foreign = foreign };
-        var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached);
+        // The run of a registration of a document the options or the document it receives come from is part of its key
+        // (И3): an action of the body takes the name of that run, and a summary read under another run would give it
+        // the name of that one.
+        var runs = RunsOf(bound.Concat(captured));
+        var key = new SummaryKey(body, bound, captured, _configurationEnded, [.. Fingerprint(reached), .. runs]) { Foreign = foreign };
+        var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached, runs);
         // The summary of the same objects, or of objects in the same states that the body reads only through its
         // arguments and captures (И1): a replay maps the objects of that summary onto these.
         // A summary holds where the bodies it entered are not on the path, and the bodies its walk found on the path —
@@ -2782,6 +2786,26 @@ internal sealed class ConfigurationWalker
         }
     }
 
+    /// <summary>
+    /// The runs of registrations of documents of <c>AddOpenApi</c> the options and the documents of transformers among
+    /// <paramref name="values"/> come from, in order (И3).
+    /// </summary>
+    private static ImmutableArray<object> RunsOf(IEnumerable<TracedValue> values) =>
+        [.. values.Select(ValueStore.Deref)
+            .Select(v => v is TransformedDocumentValue document ? document.Ref : OptionsOf(v))
+            .Where(o => o is { Kind: OptionsKind.OpenApi, RegistrationView: not null })
+            .Select(o => (object)new RegistrationRun(o!.RegistrationView!))];
+
+    /// <summary>A run of a registration, by the views of its arguments the walk made at it: one object per run.</summary>
+    private sealed class RegistrationRun(IReadOnlyList<ObjectView> views)
+    {
+        private readonly IReadOnlyList<ObjectView> _views = views;
+
+        public override bool Equals(object? obj) => obj is RegistrationRun other && ReferenceEquals(other._views, _views);
+
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_views);
+    }
+
     /// <summary>The fingerprint of the state values can read: each object they reach, with the state it has.</summary>
     private static ImmutableArray<object> Fingerprint(ImmutableArray<TrackedObject> reached) =>
         [.. reached.SelectMany(o => new object[] { o, o.State })];
@@ -2924,7 +2948,8 @@ internal sealed class ConfigurationWalker
     /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
     /// from the body that declares it (a local function), whether the configuration has ended, and the
     /// fingerprint of the state it can read — every object those values reach, by identity, with the state it has,
-    /// compared by value: a body that writes the same values again finds its summary (US-5, ИНВ-5).
+    /// compared by value: a body that writes the same values again finds its summary (US-5, ИНВ-5) — and the runs of the
+    /// registrations of documents its options come from (И3).
     /// </summary>
     private sealed record SummaryKey(
         SyntaxNode Body, ImmutableArray<TracedValue> Arguments, ImmutableArray<TracedValue> Captured, bool ConfigurationEnded, ImmutableArray<object> State)
@@ -2984,7 +3009,8 @@ internal sealed class ConfigurationWalker
         }
 
         public static ShapeKey Of(
-            SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, bool ended, bool foreign, ImmutableArray<TrackedObject> reached)
+            SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, bool ended, bool foreign, ImmutableArray<TrackedObject> reached,
+            ImmutableArray<object> runs)
         {
             var position = new Dictionary<TrackedObject, TrackedObject>(ReferenceEqualityComparer.Instance);
             lock (Positions)
@@ -3012,6 +3038,8 @@ internal sealed class ConfigurationWalker
                 parts.Add(tracked.Creation ?? (object)tracked);
                 parts.Add(tracked.State.Map(Map));
             }
+            foreach (var run in runs)
+                parts.Add(run);
             return new ShapeKey(body, ended, foreign, parts.ToImmutable());
         }
 
