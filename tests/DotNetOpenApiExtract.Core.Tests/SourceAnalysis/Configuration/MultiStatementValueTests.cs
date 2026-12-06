@@ -1650,13 +1650,14 @@ public class MultiStatementValueTests
         // after its registration, "One" for the license of b — though both licenses come from the same creation in the
         // same state at their calls.
         var program = ProgramHeader + """
+            var services = builder.Services;
             var a = new OpenApiInfo { Title = "A" };
             var b = new OpenApiInfo { Title = "B" };
             Setup.Make(a);
             Setup.Make(b);
-            Setup.Publish(builder.Services, a.License!);
+            Setup.Publish(services, a.License!);
             a.License!.Name = "Two";
-            Setup.Publish(builder.Services, b.License!);
+            Setup.Publish(services, b.License!);
             builder.Build().Run();
             static class Setup
             {
