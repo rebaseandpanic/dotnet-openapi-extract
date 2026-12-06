@@ -2659,6 +2659,52 @@ public class MultiStatementValueTests
         diagnostics.NotApplied().Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void HelperCreatingTheObjectItWritesThroughACapturedVariable_CalledAgainInTheSameState_LeavesItsTitle()
+    {
+        // ПР-7: the delegate runs when alias holds other: each Make renames other.Value, and the last object Make gives
+        // holder keeps "Kept". The title is "Kept", or not computed with the warning of info (US-5 «отказ») — never
+        // "Changed".
+        var program = ProgramHeader + """
+            var holder = new Box.OpenApiInfo();
+            var other = new Box.OpenApiInfo { Value = new OpenApiInfo { Title = "Other", Version = "1" } };
+            var alias = holder;
+
+            void Reset() => holder.Value = null;
+            void Make()
+            {
+                holder.Value = new OpenApiInfo { Title = "Kept", Version = "1" };
+                alias.Value!.Title = "Changed";
+            }
+
+            builder.Services.AddSwaggerGen(o =>
+            {
+                Reset();
+                Make();
+                Reset();
+                Make();
+                o.SwaggerDoc("v1", holder.Value!);
+            });
+            alias = other;
+            builder.Build().Run();
+
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        var title = TraceBuild.Text(document, "/info/title");
+        title.Should().BeOneOf(["Kept", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
+        if (title == "ConditionalFormsApi")
+            diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

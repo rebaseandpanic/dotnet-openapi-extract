@@ -440,7 +440,10 @@ internal sealed class ConfigurationWalker
         var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c))
             // A body whose walk changed what it read of the values held where the walk does not follow them and of the lost
             // objects would read them otherwise at the next call (П2).
-            && !(frame.Hidden && _hiddenVersion != hiddenBefore);
+            && !(frame.Hidden && _hiddenVersion != hiddenBefore)
+            // A replay hands a fresh copy of an object it creates, while a write through a path in it stays a write of the
+            // object of the first walk, which the check at the end of the walk refuses: the copy would keep the write (П3).
+            && !(handed.Count > 0 && frame.WritePaths.Count > 0);
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
