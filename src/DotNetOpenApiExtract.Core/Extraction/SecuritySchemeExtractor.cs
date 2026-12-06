@@ -315,9 +315,9 @@ public static class SecuritySchemeExtractor
             // A registration whose writes are not seen that may add a scheme of any name stands among them (ПР-6): every
             // name not decided before it is unknown.
             foreach (var traced in reached.Where(a => a.Action is { Kind: ActionKind.Call, Node: InvocationExpressionSyntax, Name: "AddJwtBearer" }
-                                                      || a is { Action.MayRegisterAuthentication: true, Verdict.Kind: VerdictKind.NotApplied }))
+                                                      || a is { Action.Kind: ActionKind.SchemeRegistration, Verdict.Kind: VerdictKind.NotApplied }))
             {
-                if (traced.Action.MayRegisterAuthentication)
+                if (traced.Action.Kind == ActionKind.SchemeRegistration)
                 {
                     jwt.Add((traced, "Bearer", true));
                     continue;

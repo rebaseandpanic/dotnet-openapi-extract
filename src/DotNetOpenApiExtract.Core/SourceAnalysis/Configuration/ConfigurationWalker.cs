@@ -536,7 +536,7 @@ internal sealed class ConfigurationWalker
                         // Of any name: the document it may declare is none the arguments of the call name (Л3).
                         UnreadRegistration(link, call, name, new OptionsRef(kind, call, phase, AllNames: true));
                 }
-                RecordWith(link, call, name, ActionKind.Registration, [ConfigurationArea.Security], field: null, options: null, []);
+                RecordWith(link, call, name, ActionKind.SchemeRegistration, [ConfigurationArea.Security], field: null, options: null, []);
                 // It may also remove the registrations made so far (ПР-5) and read the options before the configuration
                 // ends (ПР-7): a removal of each type and a service provider built at the call, neither proved (Л3).
                 foreach (var kind in NotFollowedKinds)

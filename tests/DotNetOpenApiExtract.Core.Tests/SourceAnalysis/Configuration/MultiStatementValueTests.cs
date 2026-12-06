@@ -1867,6 +1867,23 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void OptionsClassOfSwaggerGenThatDoesNotBind_LeavesALaterJwtSchemeWritten()
+    {
+        // ПР-6: an options class of SwaggerGenOptions configures those options and registers no authentication scheme; an
+        // AddJwtBearer after it is the scheme Jwt, whatever the class does with the definitions.
+        var program = "using Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, MissingSwaggerSetup>();
+            builder.Services.AddAuthentication().AddJwtBearer("Jwt", o => { });
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1" }));
+            builder.Build().Run();
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Contain("Jwt");
+    }
+
+    [Fact]
     public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
     {
         // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function
