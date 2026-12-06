@@ -489,7 +489,11 @@ internal sealed class ConfigurationWalker
     /// <summary>The summaries that hold for any objects in the states of their key (И1).</summary>
     private readonly Dictionary<ShapeKey, Summary> _shapes = [];
 
-    /// <summary>Whether a view of an action of <paramref name="body"/>, at any depth of its calls, reaches one of <paramref name="objects"/>.</summary>
+    /// <summary>
+    /// Whether a view of an action of <paramref name="body"/>, at any depth of its calls, reaches one of
+    /// <paramref name="objects"/> — through its members, or through a cell or a member read through one on its way: a
+    /// replay shares that way with the first walk (Н2). A view that holds more than can be gathered may reach any.
+    /// </summary>
     private static bool Shows(TracedBody body, IReadOnlySet<TrackedObject> objects, HashSet<TracedBody> seen)
     {
         if (!seen.Add(body))
@@ -498,8 +502,8 @@ internal sealed class ConfigurationWalker
         {
             switch (entry)
             {
-                case ActionEntry { Action.View: var views }
-                    when ValueStore.Reached(views.Select(v => v.Stored).OfType<TracedValue>()).Any(objects.Contains):
+                case ActionEntry { Action: var action }
+                    when HoldingsOf(ViewValues(action)) is var holdings && (!holdings.Complete || holdings.Objects.Any(objects.Contains)):
                     return true;
                 case CallEntry { Body: var nested } when Shows(nested, objects, seen):
                     return true;

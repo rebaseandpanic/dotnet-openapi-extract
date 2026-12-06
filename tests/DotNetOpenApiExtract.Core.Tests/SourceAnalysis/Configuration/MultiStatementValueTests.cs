@@ -1587,6 +1587,36 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void HelperRegisteringADelegateOverAMemberOfItsObject_CalledWithAnotherObjectOfTheSameShape_GivesEachItsOwnLastValue()
+    {
+        // ПР-7: each delegate reads the name of its own license in its last value — "Two" for the license of a, changed
+        // after its registration, "One" for the license of b — though both licenses come from the same creation in the
+        // same state at their calls.
+        var program = ProgramHeader + """
+            var a = new OpenApiInfo { Title = "A" };
+            var b = new OpenApiInfo { Title = "B" };
+            Setup.Make(a);
+            Setup.Make(b);
+            Setup.Publish(builder.Services, a.License!);
+            a.License!.Name = "Two";
+            Setup.Publish(builder.Services, b.License!);
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Make(OpenApiInfo info) => info.License = new OpenApiLicense { Name = "One" };
+
+                public static void Publish(IServiceCollection services, OpenApiLicense lic) =>
+                    services.AddSwaggerGen(c => c.AddSecurityDefinition(lic.Name!,
+                        new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" }));
+            }
+            """;
+
+        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().BeEquivalentTo(["Two", "One"]);
+    }
+
+    [Fact]
     public void TreeOfObjectsEachLevelCreatesTwiceOver_IsBuiltInBoundedMemory_AndLeavesTheObjectUnknown()
     {
         // ИНВ-5: each level creates two dictionaries and fills each with the level below, so the tree doubles at every
