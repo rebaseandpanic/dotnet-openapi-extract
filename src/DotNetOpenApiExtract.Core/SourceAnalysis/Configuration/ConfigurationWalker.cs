@@ -541,7 +541,10 @@ internal sealed class ConfigurationWalker
     private void NotFollowed(
         SyntaxNode call, ConfigurationLink callLink, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
     {
-        var values = bound.Concat(captured).Select(ValueStore.Deref).ToList();
+        // What the body may take: its arguments and captures, and what a member or an entry of an object they reach holds —
+        // a walk of the body reads such a member as it is held (Н4).
+        var given = bound.Concat(captured).ToList();
+        var values = given.Concat(ValueStore.Reached(given).SelectMany(o => ValuesOf(o.State))).Select(ValueStore.Deref).ToList();
         var documents = values.OfType<TransformedDocumentValue>().Select(d => d.Ref).Distinct().ToList();
         if (values.Any(IsConfigurationValue) || documents.Count > 0)
         {

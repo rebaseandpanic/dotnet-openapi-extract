@@ -2014,6 +2014,42 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedThatReceivesTheServicesInAMemberOfItsArgument_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: past the bound (reached on another collection), the call receives the host's collection in a
+        // member of its argument, which the body reads; it may remove the registrations of SwaggerGenOptions made so far:
+        // the declaration before it is not proved, no document is chosen — the title of the assembly — with the warning of
+        // info at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(new Box.OpenApiInfo {{ Services = other }}, \"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            var other = new ServiceCollection();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+
+            """ + calls + """
+
+            Setup.Run(new Box.OpenApiInfo { Services = builder.Services }, "last"); // MARK
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(Box.OpenApiInfo box, string tag) => box.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            }
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public IServiceCollection Services { get; set; } = null!;
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServices_MayReadTheOptionsBeforeALaterRegistration()
     {
         // ИНВ-5, ПР-7: past the bound (reached on another collection), the call on the host's collection may build a
