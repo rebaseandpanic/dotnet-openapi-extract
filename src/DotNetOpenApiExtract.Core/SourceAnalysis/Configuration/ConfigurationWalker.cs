@@ -389,16 +389,17 @@ internal sealed class ConfigurationWalker
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
         // path again.
-        // A write through a path made in it is checked against the path when the walk ends (Н3): a replay would make it
-        // without the path.
-        if (replayable && !CapturesOf(key.Body).Writes && !frame.WroteThroughPath)
+        if (replayable && !CapturesOf(key.Body).Writes)
         {
             _summaries[key] = summary with { Objects = reached };
             // The summary holds for other objects in the same states when the body changes only objects its arguments
             // and captures reach, and no action of it shows one of them: the views of its actions are shared by
             // every replay, and an object they show is the object of the first walk.
             var given = reached.ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-            if (effects.All(e => given.Contains(e.Object)) && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
+            // A write through a path made in it is checked, when the walk ends, against the path and the object of this walk
+            // (Н3): a replay with the same key writes the same object through the same path, which that check covers; a
+            // replay of the shape writes other objects, which it does not.
+            if (effects.All(e => given.Contains(e.Object)) && !frame.WroteThroughPath && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
                 _shapes[shape] = summary with { Objects = reached };
         }
         return summary;
@@ -2839,8 +2840,9 @@ internal sealed class ConfigurationWalker
     /// <summary>
     /// A write a delegate of a registration makes to <paramref name="tracked"/>, found through <paramref name="path"/>
     /// (Н3, ПР-7): the delegate runs after the configuration, and the path may lead elsewhere by then. The write is made
-    /// here and checked against the path when the walk ends (<see cref="CheckPathEffects"/>); no body on the path now is
-    /// replayed, since a replay would make it without the path.
+    /// here and checked against the path when the walk ends (<see cref="CheckPathEffects"/>). A replay with the same key
+    /// makes it again to the same object through the same path, which that check covers; no body on the path now is
+    /// replayed for other objects, which it does not cover.
     /// </summary>
     private void NotePathEffect(TracedValue path, TrackedObject tracked, IReadOnlyList<(string Name, ExpressionSyntax Written)> members, bool entries, SyntaxNode place)
     {
@@ -3155,7 +3157,7 @@ internal sealed class ConfigurationWalker
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
         public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
 
-        /// <summary>Whether a write through a path was made while it was on the path (Н3): its summary is not replayed.</summary>
+        /// <summary>Whether a write through a path was made while it was on the path (Н3): its summary is not replayed for other objects.</summary>
         public bool WroteThroughPath { get; set; }
     }
 
