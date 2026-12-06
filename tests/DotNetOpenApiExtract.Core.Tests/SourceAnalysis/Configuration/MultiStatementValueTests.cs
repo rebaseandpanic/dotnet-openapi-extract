@@ -2248,7 +2248,6 @@ public class MultiStatementValueTests
             .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
 
-
     [Fact]
     public void CallNotFollowedThatReceivesTheServicesInAKeyOfADictionary_MayRemoveTheRegistrationsBeforeIt()
     {
@@ -2291,7 +2290,6 @@ public class MultiStatementValueTests
             .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
 
-
     [Fact]
     public void CallNotFollowedInADelegateThatReceivesAWrapperOfACapturedVariable_LeavesTheObjectOfTheVariableUnknown()
     {
@@ -2333,7 +2331,6 @@ public class MultiStatementValueTests
             || (d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "info"), TraceBuild.Seen(diagnostics));
     }
 
-
     [Fact]
     public void ReadOfAMemberAfterAWriteThroughAVariableGivenAnotherObjectLater_IsNotTheValueOfThatWrite()
     {
@@ -2362,7 +2359,6 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().BeEmpty(TraceBuild.Seen(diagnostics));
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic, TraceBuild.Seen(diagnostics));
     }
-
 
     [Fact]
     public void WriteThroughAMemberAfterAWriteThroughAVariableGivenAnotherObjectLater_IsNotTheWriteOfTheShownObject()
@@ -2398,7 +2394,6 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
-
 
     [Fact]
     public void WriteThroughAMemberPathDeeperThanTheWalkFreezes_LeavesTheTitleUnknown()
