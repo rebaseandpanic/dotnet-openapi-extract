@@ -378,6 +378,7 @@ internal sealed class ConfigurationWalker
             HandedStates = [.. handed.Select(o => (o, o.State))],
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
+            WritePaths = [.. frame.WritePaths],
         };
         // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
@@ -444,6 +445,11 @@ internal sealed class ConfigurationWalker
             if (!ReferenceEquals(summary.Objects[i], reached[i]))
                 objects[summary.Objects[i]] = reached[i];
         }
+
+        // A write through a path the body made is made again on every frame on the path, as the write itself is (Н9): none of
+        // them is replayed for other objects, and each holds the cells of those paths.
+        foreach (var frame in _frames)
+            frame.WritePaths.AddRange(summary.WritePaths);
 
         FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
         if (summary.Handed.Count > 0 && failed == null)
@@ -3365,6 +3371,9 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The frames around it whose cells of captured variables it depends on (Л2).</summary>
         public ImmutableArray<Frame> Frames { get; init; } = [];
+
+        /// <summary>The paths of the writes made through a path in it, at every depth of its calls (Н3, Н9).</summary>
+        public ImmutableArray<TracedValue> WritePaths { get; init; } = [];
     }
 
     /// <summary>

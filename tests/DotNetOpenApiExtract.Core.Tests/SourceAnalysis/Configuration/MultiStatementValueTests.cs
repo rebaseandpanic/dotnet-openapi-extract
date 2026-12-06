@@ -2431,6 +2431,60 @@ public class MultiStatementValueTests
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void HelperWrappingAWriteThroughACapturedVariable_ReplayedOnAnObjectOfTheSameShape_LeavesItsTitle()
+    {
+        // ПР-7: both delegates run when alias holds a again: Touch renames a in both, and b keeps "Kept". The title is
+        // "Kept", or not computed with the warning of info (US-5 «отказ») — never "Changed".
+        var program = ProgramHeader + """
+            var services = builder.Services;
+            var ha = new Box.OpenApiInfo();
+            var hb = new Box.OpenApiInfo();
+            Setup.Make(ha);
+            Setup.Make(hb);
+            var a = ha.Value!;
+            var b = hb.Value!;
+            Setup.Reset(a);
+            Setup.Reset(b);
+            var alias = a;
+            void Touch() => alias.Title = "Changed";
+            void Wrap() => Touch();
+            services.AddSwaggerGen(_ =>
+            {
+                Touch();
+                Setup.Reset(a);
+                Wrap();
+            });
+            alias = b;
+            services.AddSwaggerGen(o =>
+            {
+                Wrap();
+                o.SwaggerDoc("v1", b);
+            });
+            alias = a;
+            builder.Build().Run();
+
+            static class Setup
+            {
+                public static void Make(Box.OpenApiInfo holder) => holder.Value = new OpenApiInfo { Version = "1" };
+                public static void Reset(OpenApiInfo info) => info.Title = "Kept";
+            }
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        var title = TraceBuild.Text(document, "/info/title");
+        title.Should().BeOneOf(["Kept", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
+        if (title == "ConditionalFormsApi")
+            diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
 
     // =========================================================================
     // Harness
