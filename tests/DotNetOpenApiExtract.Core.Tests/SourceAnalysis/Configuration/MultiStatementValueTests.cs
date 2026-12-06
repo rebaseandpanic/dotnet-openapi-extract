@@ -1349,6 +1349,29 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
+    {
+        // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function
+        // writes — and the fields the refusal does not touch stay computed: the title it only reads.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Note(\"w{i}\");"));
+        var program = ProgramHeader + """
+            var title = "Kept";
+            var last = "";
+            void Note(string v) { last = v + title; }
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = title, Version = "1" }));
+            builder.Build().Run();
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Kept");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheApiExplorerOptions_GivesTheWarningOfEachFieldAtTheCall()
     {
         // ИНВ-5, ПР-9: past the bound, a call of a method that receives ApiExplorerOptions is not read; it may set either

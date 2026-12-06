@@ -475,7 +475,8 @@ internal sealed class ConfigurationWalker
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
         if (!captures.Writes || _configurationEnded || InForeign)
             return;
-        foreach (var symbol in captures.Symbols)
+        // Only a variable it writes: one it reads keeps its value.
+        foreach (var symbol in captures.Written)
         {
             for (var i = _frames.Count - 1; i >= 0; i--)
             {
