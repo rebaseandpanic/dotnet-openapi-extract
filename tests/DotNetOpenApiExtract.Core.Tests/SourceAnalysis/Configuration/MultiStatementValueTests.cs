@@ -1811,6 +1811,62 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedThatReceivesTheServices_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: past the bound (reached on another collection), the call on the host's collection may remove
+        // the registrations of SwaggerGenOptions made so far: the declaration before it is not proved, no document is
+        // chosen — the title of the assembly — with the warning of info at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(other, \"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            var other = new ServiceCollection();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+
+            """ + calls + """
+
+            Setup.Run(builder.Services, "last"); // MARK
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(IServiceCollection services, string tag) => services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServices_MayReadTheOptionsBeforeALaterRegistration()
+    {
+        // ИНВ-5, ПР-7: past the bound (reached on another collection), the call on the host's collection may build a
+        // service provider and read the JSON options before the configuration ends: the moment they are observed is
+        // unknown, so the policy a later PostConfigure sets is unknown — the default — with the warning of json at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(other, \"t{i}\");"));
+        var body = """
+            var other = new ServiceCollection();
+            builder.Services.AddControllers();
+
+            """ + calls + """
+
+            Setup.Run(builder.Services, "last"); // MARK
+            builder.Services.PostConfigure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+            """;
+
+        var (document, diagnostics) = BuildModernApi(body, """
+            static class Setup { public static void Run(IServiceCollection services, string tag) => services.AddRouting(); }
+            """);
+
+        var name = PropertyName(document, "OrderSummaryHttp");
+        name.Should().NotContain("_");
+        char.IsLower(name[0]).Should().BeTrue(name);
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(JsonHeader + body, "// MARK"))
+            .Should().Contain(d => d.Feature == "json" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
     {
         // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function

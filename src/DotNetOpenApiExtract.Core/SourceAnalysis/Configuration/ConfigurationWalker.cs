@@ -537,6 +537,18 @@ internal sealed class ConfigurationWalker
                         UnreadRegistration(link, call, name, new OptionsRef(kind, call, phase, AllNames: true));
                 }
                 RecordWith(link, call, name, ActionKind.Registration, [ConfigurationArea.Security], field: null, options: null, []);
+                // It may also remove the registrations made so far (ПР-5) and read the options before the configuration
+                // ends (ПР-7): a removal of each type and a service provider built at the call, neither proved (Л3).
+                foreach (var kind in NotFollowedKinds)
+                {
+                    _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Removal, kind,
+                        new ConfigurationLink(LinkKind.Removal, call, LinkReason.Repetition, Subjects: [name])), _links));
+                }
+                if (!_configurationEnded)
+                {
+                    _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, null,
+                        new ConfigurationLink(LinkKind.Read, call, LinkReason.Repetition, Subjects: [name])), _links));
+                }
             }
             // The options it receives: in their own registration, whatever else it may register.
             foreach (var registered in values.Select(OptionsOf).OfType<OptionsRef>().Distinct())

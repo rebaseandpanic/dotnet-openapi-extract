@@ -203,7 +203,7 @@ internal static class ConfigurationDiagnostics
             if (action.Field is { } field && action.Areas is [ConfigurationArea.Paths])
             {
                 // ApiExplorerOptions keep their unit: the field, at its assignment (at the read for an early read).
-                var place = decisive.Failure == LinkReason.EarlyRead ? decisive.Node : action.Node;
+                var place = decisive.Kind == LinkKind.Read ? decisive.Node : action.Node;
                 yield return new Contribution(new UnitKey(place, Feature(ConfigurationArea.Paths), field), decisive, field, field, order);
                 yield break;
             }
