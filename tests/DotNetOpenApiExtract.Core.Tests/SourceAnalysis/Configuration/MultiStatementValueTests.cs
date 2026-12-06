@@ -1719,7 +1719,7 @@ public class MultiStatementValueTests
     public void CallNotFollowedThatReceivesTheDocumentOfATransformer_MakesItsInfoUnknown()
     {
         // ИНВ-5, ПР-6: past the bound, a call of a method that receives the document of a built-in transformer may set its
-        // info: the title is none of the values the calls write, and the warning of info is at the call.
+        // info: the title is none of the values the calls write but the fallback, and the warning of info is at the call.
         var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"    Docs.Apply(document, \"Late{i}\");{(i == 299 ? " // MARK" : "")}"));
         var program = """
             using Microsoft.AspNetCore.OpenApi;
@@ -1743,7 +1743,8 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(TestPaths.FixtureDll("InfoTransformerApi"), program);
 
-        TraceBuild.Text(document, "/info/title").Should().NotStartWith("Late");
+        // The title the tool gives a document without one: the name of the assembly.
+        TraceBuild.Text(document, "/info/title").Should().Be("InfoTransformerApi");
         diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
             .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
