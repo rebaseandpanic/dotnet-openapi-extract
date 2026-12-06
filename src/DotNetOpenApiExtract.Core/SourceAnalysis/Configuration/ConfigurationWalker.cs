@@ -2546,7 +2546,7 @@ internal sealed class ConfigurationWalker
             // still leads to this object then (Л2, ПР-7).
             var written = tracked.State.Member(member.Member);
             var value = written?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
-            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? ValueStore.Frozen(member, tracked, value, place) : value;
+            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? Freeze(member, tracked, value, place) : value;
         }
         if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
             _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
@@ -2688,6 +2688,22 @@ internal sealed class ConfigurationWalker
         if (_configurationEnded || InForeign)
             return;
         var names = WrittenNames(tracked.State, state, tracked, written);
+        _writing++;
+        try
+        {
+            WriteNow(tracked, state, names);
+        }
+        finally
+        {
+            _writing--;
+        }
+        HandTooDeep();
+    }
+
+    /// <summary>The write of <paramref name="state"/> into <paramref name="tracked"/>, of the members <paramref name="names"/> — all it changes when none are given.</summary>
+    private void WriteNow(TrackedObject tracked, ObjectState state, List<string>? names)
+    {
+        names ??= WrittenNames(tracked.State, state, tracked, null);
         // The writes a body makes, kept by its summary: a replay makes them again, value equal or not (ПР-7).
         foreach (var name in names)
             _frame.MemberWrites.Add((tracked, name));
@@ -2736,7 +2752,7 @@ internal sealed class ConfigurationWalker
                 {
                     // Frozen for this object only: the path it was read through may lead elsewhere when the delegate runs (И4).
                     if (cell.Value is DeferredMemberValue path)
-                        cell.Value = ValueStore.Frozen(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
+                        cell.Value = Freeze(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
                 }
                 else if (cell.Value is not DeferredMemberValue)
                     SetFrozen(cell, MemberValue(after, name));
@@ -2748,8 +2764,61 @@ internal sealed class ConfigurationWalker
         state.Member(name)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown;
 
     /// <summary>Gives a frozen cell of a member <paramref name="value"/>, keeping the path and the object it holds for (И4).</summary>
-    private static void SetFrozen(VariableCell cell, TracedValue value) =>
-        cell.Value = cell.Value is FrozenMemberValue frozen ? ValueStore.Frozen(frozen.Path, frozen.Object, value, frozen.Place) : value;
+    private void SetFrozen(VariableCell cell, TracedValue value) =>
+        cell.Value = cell.Value is FrozenMemberValue frozen ? Freeze(frozen.Path, frozen.Object, value, frozen.Place) : value;
+
+    /// <summary>
+    /// A frozen member (<see cref="ValueStore.Frozen"/>). One nested deeper than the walk follows is a value not computed
+    /// (Н1), and what that value would give is not followed past it (Н8): every object it reaches goes to code the tool
+    /// does not read at the write, and its path is a way there (Н3) — a write through it is not lost unseen.
+    /// </summary>
+    private TracedValue Freeze(DeferredMemberValue path, TrackedObject tracked, TracedValue value, SyntaxNode place)
+    {
+        var frozen = ValueStore.Frozen(path, tracked, value, place);
+        if (frozen is FailedValue failure)
+        {
+            _tooDeep.Enqueue((value, failure));
+            NoteEscapeThroughPath(path, place);
+            HandTooDeep();
+        }
+        return frozen;
+    }
+
+    /// <summary>
+    /// The values too deep to freeze, not handed yet (Н8): handed once no write is under way, so a write does not replace the
+    /// state its hand-over gave an object.
+    /// </summary>
+    private readonly Queue<(TracedValue Value, FailedValue Failure)> _tooDeep = new();
+
+    /// <summary>The writes under way: a hand-over of a value too deep to freeze waits for them (Н8).</summary>
+    private int _writing;
+
+    /// <summary>
+    /// Hands every object a value too deep to freeze reaches to code the tool does not read (Н8). A queue, not a recursion:
+    /// a hand-over that meets another value too deep queues it, and one pass hands each object once — it ends.
+    /// </summary>
+    private void HandTooDeep()
+    {
+        if (_writing > 0 || _tooDeep.Count == 0)
+            return;
+        _writing++;
+        try
+        {
+            var handed = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+            while (_tooDeep.TryDequeue(out var item))
+            {
+                // Code that runs only for other options, or after the configuration, writes nothing of the host's (ПР-5).
+                if (_configurationEnded || InForeign)
+                    continue;
+                foreach (var tracked in ValueStore.Reached([item.Value]).Where(handed.Add).ToList())
+                    WriteNow(tracked, tracked.State.Escaped(item.Failure), null);
+            }
+        }
+        finally
+        {
+            _writing--;
+        }
+    }
 
     /// <summary>The value of every cell of a member taken at a call, before code that may not run.</summary>
     private List<(VariableCell Cell, TracedValue Value)> PinnedSnapshot() =>
@@ -2924,7 +2993,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private TracedValue AfterPathWrite(TrackedObject tracked, string name, TracedValue value, SyntaxNode place) =>
         _hostDelegates.Count > 0 && (_pathWritten.Contains((tracked, name)) || _pathEscaped.Contains(tracked))
-            ? ValueStore.Frozen(new DeferredMemberValue(new ReferenceValue(tracked), name), tracked, value, place)
+            ? Freeze(new DeferredMemberValue(new ReferenceValue(tracked), name), tracked, value, place)
             : value;
 
     /// <summary>

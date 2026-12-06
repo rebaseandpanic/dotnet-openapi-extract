@@ -2400,6 +2400,43 @@ public class MultiStatementValueTests
     }
 
 
+    [Fact]
+    public void WriteThroughAMemberPathDeeperThanTheWalkFreezes_LeavesTheTitleUnknown()
+    {
+        // ПР-7, ИНВ-5: the delegate stores target at the end of a chain of 70 holders and renames what it stored, deeper
+        // than the tool follows the value: the title is not computed (US-5 «отказ») — the title of the assembly, with the
+        // warning of info — never the "Kept" the write replaced.
+        const int depth = 70;
+        var chain = string.Concat(Enumerable.Repeat(".Next!", depth));
+        var nested = string.Concat(Enumerable.Repeat("new Box.OpenApiInfo { Next = ", depth)) + "new Box.OpenApiInfo()" + new string('}', depth);
+        var program = ProgramHeader + "var target = new OpenApiInfo { Title = \"Kept\", Version = \"1\" };\nvar root = " + nested + ";\n" + """
+            builder.Services.AddSwaggerGen(o =>
+            {
+                root CHAIN.Value = target;
+                Rename(root CHAIN.Value!);
+                o.SwaggerDoc("v1", target);
+            });
+            builder.Build().Run();
+
+            static void Rename(OpenApiInfo info) => info.Title = "Changed";
+
+            static class Box
+            {
+                public sealed class OpenApiInfo
+                {
+                    public OpenApiInfo? Next { get; set; }
+                    public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+                }
+            }
+            """.Replace("root CHAIN", "root" + chain);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+
     // =========================================================================
     // Harness
     // =========================================================================
