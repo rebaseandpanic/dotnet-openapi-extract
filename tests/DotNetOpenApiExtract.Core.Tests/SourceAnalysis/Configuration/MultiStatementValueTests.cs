@@ -1348,6 +1348,38 @@ public class MultiStatementValueTests
             .And.OnlyContain(d => d.Subjects[0] == "repetition");
     }
 
+    [Fact]
+    public void CallNotFollowedThatReceivesTheApiExplorerOptions_GivesTheWarningOfEachFieldAtTheCall()
+    {
+        // ИНВ-5, ПР-9: past the bound, a call of a method that receives ApiExplorerOptions is not read; it may set either
+        // field, and the unit of the warnings of these options is the field: one api-version.setting-not-static each.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"    Set(o, \"V{i}\");{(i == 299 ? " // MARK" : "")}"));
+        var program = """
+            using Asp.Versioning.ApiExplorer;
+
+            var builder = WebApplication.CreateBuilder(args);
+            builder.Services.AddControllers();
+            builder.Services.AddApiVersioning().AddMvc().AddApiExplorer(o =>
+            {
+
+            """ + calls + """
+
+            });
+            var app = builder.Build();
+            app.MapControllers();
+            app.Run();
+
+            static void Set(ApiExplorerOptions o, string format) => o.SubstitutionFormat = format;
+            """;
+
+        var diagnostics = BuildWithProgram(TestPaths.FixtureDll("ApiExplorerFormsApi"), program);
+
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.ApiVersionSettingNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Select(d => d.Subjects.Single())
+            .Should().BeEquivalentTo(["SubstituteApiVersionInUrl", "SubstitutionFormat"], TraceBuild.Seen(diagnostics));
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "paths");
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

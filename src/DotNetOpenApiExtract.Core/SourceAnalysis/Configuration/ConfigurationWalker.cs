@@ -463,9 +463,9 @@ internal sealed class ConfigurationWalker
                 : [.. NotFollowedKinds.Select(kind => new OptionsRef(kind, call, OptionsPhase.Configure))];
             var saved = _links;
             _links = _links.Add(callLink);
+            // As a delegate that is not read: per area, and for ApiExplorerOptions per field, the unit of its warnings (ПР-9).
             foreach (var registered in options)
-                RecordWith(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition, Subjects: [name]), call, name, ActionKind.Registration,
-                    ConfigurationSurface.AreasOf(registered.Kind), field: null, registered, []);
+                UnreadRegistration(new ConfigurationLink(LinkKind.Call, call, LinkReason.Repetition, Subjects: [name]), call, name, registered);
             _links = saved;
         }
 
@@ -1927,15 +1927,24 @@ internal sealed class ConfigurationWalker
             return;
         }
 
+        UnreadRegistration(link, registration, name, options);
+    }
+
+    /// <summary>
+    /// A registration of <paramref name="options"/> whose writes are not seen, not applied for <paramref name="link"/> at
+    /// <paramref name="node"/>: one action per area its options can set — for <c>ApiExplorerOptions</c>, per field.
+    /// </summary>
+    private void UnreadRegistration(ConfigurationLink link, SyntaxNode node, string name, OptionsRef options)
+    {
         if (options.Kind == OptionsKind.ApiExplorer)
         {
             foreach (var field in ApiExplorerFields)
-                RecordWith(link, registration, name, ActionKind.Registration, [ConfigurationArea.Paths], field, options, []);
+                RecordWith(link, node, name, ActionKind.Registration, [ConfigurationArea.Paths], field, options, []);
             return;
         }
 
         foreach (var area in ConfigurationSurface.AreasOf(options.Kind))
-            RecordWith(link, registration, name, ActionKind.Registration, [area], field: null, options, []);
+            RecordWith(link, node, name, ActionKind.Registration, [area], field: null, options, []);
     }
 
     /// <summary>The fields of <c>ApiExplorerOptions</c> the tool reads, each a unit of its own warning.</summary>
