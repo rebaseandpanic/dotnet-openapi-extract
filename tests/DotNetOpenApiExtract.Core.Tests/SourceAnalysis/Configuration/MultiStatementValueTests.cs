@@ -1516,10 +1516,11 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        // None of the values of the source: the one the tool gives a contact name it does not compute.
-        TraceBuild.Text(document, "/info/contact/name").Should().NotBeNull().And.NotBe("Edited").And.NotBe("Fresh");
-        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
-            TraceBuild.Seen(diagnostics));
+        // None of the values of the source: the one the tool gives a contact name it does not compute — the company of the
+        // assembly — and the warning, which names the flag of the contact name, at the second call.
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Subjects.Contains("--contact-name"), TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
