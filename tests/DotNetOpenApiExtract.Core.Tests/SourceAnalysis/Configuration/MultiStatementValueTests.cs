@@ -2097,9 +2097,8 @@ public class MultiStatementValueTests
             static class Setup { public static void Run(IServiceCollection services, string tag) => services.AddRouting(); }
             """);
 
-        var name = PropertyName(document, "OrderSummaryHttp");
-        name.Should().NotContain("_");
-        char.IsLower(name[0]).Should().BeTrue(name);
+        // The policy is the default: camelCase of the property RealDtoMarker (US-4).
+        PropertyName(document, "OrderSummaryHttp").Should().Be("realDtoMarker");
         diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(JsonHeader + body, "// MARK"))
             .Should().Contain(d => d.Feature == "json" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
     }
