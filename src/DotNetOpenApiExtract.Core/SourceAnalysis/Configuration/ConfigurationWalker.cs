@@ -111,6 +111,16 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private readonly Dictionary<TracedBody, ImmutableHashSet<VariableCell>> _freeCells = new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>
+    /// A write a delegate of a registration makes through a path (Н3): through a captured variable, or a member read through
+    /// one. <paramref name="Members"/> are the members it wrote, <paramref name="Entries"/> whether it changed the entries;
+    /// neither — the object went to code the tool does not read.
+    /// </summary>
+    private sealed record PathEffect(TracedValue Path, TrackedObject Object, IReadOnlyList<(string Name, ExpressionSyntax Written)> Members, bool Entries, SyntaxNode Place);
+
+    /// <summary>The writes delegates made through a path, checked when the walk ends (Н3).</summary>
+    private readonly List<PathEffect> _pathEffects = [];
+
     /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
     private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
 
@@ -165,6 +175,7 @@ internal sealed class ConfigurationWalker
 
         var walker = new ConfigurationWalker(context);
         var root = walker.WalkEntryPoint(entryPoint);
+        walker.CheckPathEffects();
         return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList(), walker._reached, walker._compilation);
     }
 
@@ -378,7 +389,9 @@ internal sealed class ConfigurationWalker
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
         // path again.
-        if (replayable && !CapturesOf(key.Body).Writes)
+        // A write through a path made in it is checked against the path when the walk ends (Н3): a replay would make it
+        // without the path.
+        if (replayable && !CapturesOf(key.Body).Writes && !frame.WroteThroughPath)
         {
             _summaries[key] = summary with { Objects = reached };
             // The summary holds for other objects in the same states when the body changes only objects its arguments
@@ -576,6 +589,8 @@ internal sealed class ConfigurationWalker
         }
 
         var failure = new FailedValue(call, ValueFailureKind.Escaped);
+        foreach (var value in bound.Concat(captured))
+            NoteEscapeThroughPath(value, call);
         foreach (var tracked in ValueStore.Reached(bound.Concat(captured)).ToList())
             Write(tracked, tracked.State.Escaped(failure));
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
@@ -2725,12 +2740,14 @@ internal sealed class ConfigurationWalker
     private void WriteMember(AssignmentExpressionSyntax assignment, TracedValue value)
     {
         var target = (MemberAccessExpressionSyntax)assignment.Left;
-        if (ValueStore.Deref(ValueOfPath(target.Expression)) is not ReferenceValue { Object: var tracked })
+        var path = ValueOfPath(target.Expression);
+        if (ValueStore.Deref(path) is not ReferenceValue { Object: var tracked })
             return;
         var held = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression)
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
         var name = target.Name.Identifier.Text;
+        NotePathEffect(path, tracked, [(name, assignment.Right)], entries: false, assignment);
         Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
     }
 
@@ -2740,17 +2757,23 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void WriteEntry(SyntaxNode place, ExpressionSyntax dictionary, ExpressionSyntax key, ExpressionSyntax written, TracedValue value)
     {
-        if (ValueStore.Deref(ValueOfPath(dictionary)) is ReferenceValue { Object: var tracked })
+        var path = ValueOfPath(dictionary);
+        if (ValueStore.Deref(path) is ReferenceValue { Object: var tracked })
         {
+            NotePathEffect(path, tracked, [], entries: true, place);
             var keyValue = Held(key, ValueOfPath(key));
             Write(tracked, tracked.State.WithEntry(new ObjectEntry(keyValue, Held(written, value), place, key, written, KeyText(keyValue))));
             return;
         }
 
         if (dictionary is MemberAccessExpressionSyntax member
-            && ValueStore.Deref(ValueOfPath(member.Expression)) is ReferenceValue { Object: var owner }
+            && ValueOfPath(member.Expression) is var ownerPath
+            && ValueStore.Deref(ownerPath) is ReferenceValue { Object: var owner }
             && owner.State.Member(member.Name.Identifier.Text) == null)
+        {
+            NotePathEffect(ownerPath, owner, [(member.Name.Identifier.Text, written)], entries: false, place);
             Write(owner, owner.State.With(member.Name.Identifier.Text, new FailedValue(place, ValueFailureKind.NotStraight), place, written));
+        }
     }
 
     private void WriteEntry(AssignmentExpressionSyntax assignment, ElementAccessExpressionSyntax element, TracedValue value)
@@ -2774,7 +2797,10 @@ internal sealed class ConfigurationWalker
         }
 
         if (ValueStore.Deref(receiver) is ReferenceValue { Object: var tracked } && name is "Remove" or "Clear" or "TryAdd")
+        {
+            NotePathEffect(receiver, tracked, [], entries: true, invocation);
             Write(tracked, tracked.State.WithEntriesFailed(new FailedValue(invocation, ValueFailureKind.NotStraight)));
+        }
     }
 
     /// <summary>
@@ -2792,8 +2818,74 @@ internal sealed class ConfigurationWalker
         if (handed.Count == 0)
             return;
         var failure = new FailedValue(invocation, ValueFailureKind.Escaped);
+        foreach (var value in handed)
+            NoteEscapeThroughPath(value, invocation);
         foreach (var tracked in ValueStore.Reached(handed).ToList())
             Write(tracked, tracked.State.Escaped(failure));
+    }
+
+    /// <summary>An object a delegate hands to code the tool does not read through a path (Н3).</summary>
+    private void NoteEscapeThroughPath(TracedValue value, SyntaxNode place)
+    {
+        if (ValueStore.Deref(value) is ReferenceValue { Object: var tracked })
+            NotePathEffect(value, tracked, [], entries: false, place);
+    }
+
+    /// <summary>
+    /// A write a delegate of a registration makes to <paramref name="tracked"/>, found through <paramref name="path"/>
+    /// (Н3, ПР-7): the delegate runs after the configuration, and the path may lead elsewhere by then. The write is made
+    /// here and checked against the path when the walk ends (<see cref="CheckPathEffects"/>); no body on the path now is
+    /// replayed, since a replay would make it without the path.
+    /// </summary>
+    private void NotePathEffect(TracedValue path, TrackedObject tracked, IReadOnlyList<(string Name, ExpressionSyntax Written)> members, bool entries, SyntaxNode place)
+    {
+        if (_hostDelegates.Count == 0 || _configurationEnded || InForeign || path is not (CapturedValue or DeferredMemberValue or FrozenMemberValue))
+            return;
+        _pathEffects.Add(new PathEffect(path, tracked, members, entries, place));
+        foreach (var frame in _frames)
+            frame.WroteThroughPath = true;
+    }
+
+    /// <summary>
+    /// The writes delegates made through a path, against the path as the configuration leaves it (Н3, ПР-7): a path that
+    /// still leads to the object written keeps the write. A path that leads elsewhere led the write there: what it wrote
+    /// is not computed at the write in both objects, and an object it handed to code the tool does not read is that one,
+    /// with all it holds. A path that leads to nothing known — or one of several refused, where a refused write may have
+    /// changed the way of another — may have led it to any object the walk follows: every one of them is refused.
+    /// </summary>
+    private void CheckPathEffects()
+    {
+        // The ends as the configuration leaves them, before any refusal changes a state on the way.
+        var refused = new List<(PathEffect Effect, TrackedObject? End)>();
+        foreach (var effect in _pathEffects)
+        {
+            var end = ValueStore.Deref(effect.Path) is ReferenceValue { Object: var tracked } ? tracked : null;
+            if (!ReferenceEquals(end, effect.Object))
+                refused.Add((effect, end));
+        }
+        foreach (var (effect, end) in refused)
+        {
+            var known = end != null && refused.Count == 1;
+            if (effect.Members.Count == 0 && !effect.Entries)
+            {
+                var escaped = new FailedValue(effect.Place, ValueFailureKind.Escaped);
+                var handed = known ? ValueStore.Reached(new TracedValue[] { new ReferenceValue(end!) }).Prepend(effect.Object).ToList() : _objects.ToList();
+                foreach (var tracked in handed)
+                    tracked.State = tracked.State.Escaped(escaped);
+                continue;
+            }
+            var failure = new FailedValue(effect.Place, ValueFailureKind.NotStraight);
+            var written = known ? new List<TrackedObject> { effect.Object, end! } : _objects.ToList();
+            foreach (var tracked in written)
+            {
+                var state = tracked.State;
+                foreach (var (name, expression) in effect.Members)
+                    state = state.With(name, failure, effect.Place, expression);
+                if (effect.Entries)
+                    state = state.WithEntriesFailed(failure);
+                tracked.State = state;
+            }
+        }
     }
 
     /// <summary>The lambda an argument is: written there, or the one value of a local delegate variable.</summary>
@@ -3057,6 +3149,9 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
         public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
+
+        /// <summary>Whether a write through a path was made while it was on the path (Н3): its summary is not replayed.</summary>
+        public bool WroteThroughPath { get; set; }
     }
 
     /// <summary>

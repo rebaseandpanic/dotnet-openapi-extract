@@ -445,6 +445,63 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Equal("Written");
     }
 
+    /// <summary>
+    /// A delegate that renames the object it reaches through an alias, the alias given another holder after the
+    /// registration (AFTER) or not.
+    /// </summary>
+    private const string RenameThroughAnAlias = """
+        var target = new OpenApiInfo { Title = "Kept", Version = "1" };
+        var holder = new Box.OpenApiInfo();
+        var alias = holder;
+        builder.Services.AddSwaggerGen(o =>
+        {
+            Put(holder, target);
+            Rename(alias.Value!);
+            o.SwaggerDoc("v1", target);
+        });
+        AFTER
+        builder.Build().Run();
+
+        static void Put(Box.OpenApiInfo item, OpenApiInfo info) => item.Value = info;
+        static void Rename(OpenApiInfo info) => info.Title = "Changed"; // MARK
+
+        static class Box
+        {
+            public sealed class OpenApiInfo
+            {
+                public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+            }
+        }
+        """;
+
+    [Fact]
+    public void WriteOfTheDelegateThroughAVariableGivenAnotherObjectLater_IsNotComputed()
+    {
+        // ПР-7: the delegate runs after the configuration, when alias holds the other holder: Rename renames another
+        // object than target. The tool does not follow which, and the title it wrote is not computed (US-5 «отказ»): the
+        // title of the assembly, with the warning of info at the write.
+        var program = ProgramHeader + RenameThroughAnAlias.Replace(
+            "AFTER", "alias = new Box.OpenApiInfo { Value = new OpenApiInfo { Title = \"Other\" } };");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void WriteOfTheDelegateThroughAVariableStillOnTheObject_IsItsWrite()
+    {
+        // ПР-7: alias still holds the holder of target when the delegate runs: Rename renames target.
+        var program = ProgramHeader + RenameThroughAnAlias.Replace("AFTER", "");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Changed");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
     [Fact]
     public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall()
     {
