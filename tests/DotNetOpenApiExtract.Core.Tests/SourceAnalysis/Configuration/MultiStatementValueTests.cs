@@ -2487,6 +2487,105 @@ public class MultiStatementValueTests
             diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
 
+    [Fact]
+    public void CallNotFollowedThatReceivesTheServicesInAMemberOfAnAnonymousObject_MayRemoveTheRegistrationsBeforeIt()
+    {
+        // ИНВ-5, ПР-5, ПР-6: the calls that reach the bound come before the registration, when the anonymous holder holds
+        // another collection; past the bound, the call reads the host's collection from the holder and may remove the
+        // registration: no document is chosen — the title of the assembly — with the warning of info at the call.
+        var calls = string.Join("\n", Enumerable.Range(0, 256).Select(i => $"Remove(\"t{i}\");"));
+        var program = "using Microsoft.Extensions.DependencyInjection.Extensions;\nusing Microsoft.Extensions.Options;\n" + ProgramHeader + """
+            var holder = new { Services = (IServiceCollection)new ServiceCollection() };
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Removed", Version = "1" }));
+            holder = new { Services = builder.Services };
+            Remove("last"); // MARK
+            builder.Build().Run();
+
+            void Remove(string tag) => holder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.NotApplied().Where(d => d.SourceLocation == ProgramLine(program, "// MARK"))
+            .Should().Contain(d => d.Feature == "info" && d.Subjects[0] == "repetition", TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void CallNotFollowedThatReceivesAnInfoInAHolderOfAnyType_LeavesItsTitleUnknown()
+    {
+        // ИНВ-5, US-5 «отказ»: past the bound, the call receives shown in a holder of the project and renames it: the title
+        // is not computed — the title of the assembly, with the warning of info — never the "Kept" the call replaced.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(new Holder {{ Value = new OpenApiInfo() }}, \"t{i}\");"));
+        var program = ProgramHeader + """
+            var shown = new OpenApiInfo { Title = "Kept", Version = "1" };
+
+            """ + calls + """
+
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", shown));
+            Setup.Run(new Holder { Value = shown }, "last"); // MARK
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(Holder box, string tag) => box.Value!.Title = "Changed";
+            }
+            sealed class Holder
+            {
+                public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    public static TheoryData<string> WritesThroughAHolderTheWalkDoesNotFollow => new()
+    {
+        // A holder of the project, written in a method of the project.
+        """
+        var shown = new OpenApiInfo { Title = "Kept", Version = "1" };
+        builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", shown));
+        Setup.Run(new Holder { Value = shown });
+        builder.Build().Run();
+        static class Setup
+        {
+            public static void Run(Holder box) => box.Value!.Title = "Changed";
+        }
+        sealed class Holder
+        {
+            public Microsoft.OpenApi.OpenApiInfo? Value { get; set; }
+        }
+        """,
+        // An anonymous holder, written where it is made.
+        """
+        var shown = new OpenApiInfo { Title = "Kept", Version = "1" };
+        builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", shown));
+        var box = new { Value = shown };
+        box.Value.Title = "Changed";
+        builder.Build().Run();
+        """,
+    };
+
+    [Theory]
+    [MemberData(nameof(WritesThroughAHolderTheWalkDoesNotFollow))]
+    public void WriteOfAnInfoThroughAHolderTheWalkDoesNotFollow_IsNotLost(string body)
+    {
+        // US-5, ПР-7: the configuration renames shown through a holder whose members the walk does not follow: the title is
+        // "Changed", or not computed (US-5 «отказ») — the title of the assembly, with the warning of info — never the "Kept"
+        // the write replaced.
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, ProgramHeader + body);
+
+        var title = TraceBuild.Text(document, "/info/title");
+        title.Should().BeOneOf(["Changed", "ConditionalFormsApi"], TraceBuild.Seen(diagnostics));
+        if (title == "ConditionalFormsApi")
+            diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // Harness
     // =========================================================================

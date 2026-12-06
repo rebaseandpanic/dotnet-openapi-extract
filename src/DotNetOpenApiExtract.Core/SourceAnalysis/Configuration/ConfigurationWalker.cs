@@ -133,6 +133,22 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private readonly List<TracedValue> _hidden = [];
 
+    /// <summary>
+    /// The objects the walk follows that it also holds where it does not follow them (Н10): put in a holder it does not
+    /// follow, or handed to code the tool does not read. A write the walk cannot place may be a write of any of them, or of
+    /// an object one of them reaches.
+    /// </summary>
+    private readonly List<TrackedObject> _lost = [];
+
+    private readonly HashSet<TrackedObject> _lostSet = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// The writes the walk could not place that delegates of registrations make (Н10): the delegate runs after the
+    /// configuration, when an object lost later may be among those the write reaches. When the walk ends, every lost
+    /// object a write of them may be is refused.
+    /// </summary>
+    private readonly List<(Func<TrackedObject, bool> May, FailedValue Failure)> _blindInDelegates = [];
+
     /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
     private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
 
@@ -187,6 +203,7 @@ internal sealed class ConfigurationWalker
 
         var walker = new ConfigurationWalker(context);
         var root = walker.WalkEntryPoint(entryPoint);
+        walker.RefuseBlind();
         walker.CheckPathEffects();
         return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList(), walker._reached, walker._compilation);
     }
@@ -621,6 +638,9 @@ internal sealed class ConfigurationWalker
             NoteEscapeThroughPath(value, call);
         foreach (var tracked in ValueStore.Reached(bound.Concat(captured)).ToList())
             Write(tracked, tracked.State.Escaped(failure));
+        // It may keep what it receives anywhere, and reach every object held where the walk does not follow it (Н10).
+        Lose(ValueStore.Reached(bound.Concat(captured)));
+        EscapeLost(_ => true, call);
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
         if (!captures.Writes || _configurationEnded || InForeign)
             return;
@@ -1123,6 +1143,16 @@ internal sealed class ConfigurationWalker
                         case ArgumentListSyntax or BracketedArgumentListSyntax or ArgumentSyntax:
                             foreach (var nested in child.DescendantNodes(n => n is not ExpressionSyntax).OfType<ExpressionSyntax>())
                                 parts.Add(Eval(nested));
+                            break;
+                        // A member of an anonymous object, an element of a collection expression (Н10).
+                        case AnonymousObjectMemberDeclaratorSyntax declarator:
+                            parts.Add(Eval(declarator.Expression));
+                            break;
+                        case ExpressionElementSyntax element:
+                            parts.Add(Eval(element.Expression));
+                            break;
+                        case SpreadElementSyntax spread:
+                            parts.Add(Eval(spread.Expression));
                             break;
                     }
                 }
@@ -2862,8 +2892,10 @@ internal sealed class ConfigurationWalker
         var path = ValueOfPath(target.Expression);
         if (ValueStore.Deref(path) is not ReferenceValue { Object: var tracked })
         {
-            // A member of an object the walk does not follow, or of a type: held where the walk does not follow it (Н6).
+            // A member of an object the walk does not follow, or of a type: held where the walk does not follow it (Н6), and
+            // a write of any lost object of that type (Н10).
             Hide([value]);
+            WriteBlind(target.Expression, assignment);
             return;
         }
         var held = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression)
@@ -2897,8 +2929,10 @@ internal sealed class ConfigurationWalker
             NotePathEffect(ownerPath, owner, [(member.Name.Identifier.Text, written)], entries: false, place);
             Write(owner, owner.State.With(member.Name.Identifier.Text, new FailedValue(place, ValueFailureKind.NotStraight), place, written));
         }
-        // An entry of a dictionary the walk does not follow: held where the walk does not follow it (Н6).
+        // An entry of a dictionary the walk does not follow: held where the walk does not follow it (Н6), and a write of any
+        // lost dictionary of that type (Н10).
         Hide([value, ValueOfPath(key)]);
+        WriteBlind(dictionary, place);
     }
 
     private void WriteEntry(AssignmentExpressionSyntax assignment, ElementAccessExpressionSyntax element, TracedValue value)
@@ -2921,10 +2955,17 @@ internal sealed class ConfigurationWalker
             return;
         }
 
-        if (ValueStore.Deref(receiver) is ReferenceValue { Object: var tracked } && name is "Remove" or "Clear" or "TryAdd")
+        if (name is not ("Remove" or "Clear" or "TryAdd"))
+            return;
+        if (ValueStore.Deref(receiver) is ReferenceValue { Object: var tracked })
         {
             NotePathEffect(receiver, tracked, [], entries: true, invocation);
             Write(tracked, tracked.State.WithEntriesFailed(new FailedValue(invocation, ValueFailureKind.NotStraight)));
+        }
+        else
+        {
+            // A change of a dictionary the walk does not follow there: of any lost dictionary of that type (Н10).
+            WriteBlind(access.Expression, invocation);
         }
     }
 
@@ -2940,8 +2981,16 @@ internal sealed class ConfigurationWalker
                 : LocalFunctionOf(a.Expression) is { } function ? CapturedThrough(function)
                 : Enumerable.Repeat(ValueOfPath(a.Expression), 1))
             .Where(v => ValueStore.Deref(v) is ReferenceValue).ToList();
+        // An argument the walk does not resolve to an object, of a type that may hold one, may hold any lost object: that
+        // code may change it there (Н10).
+        if (invocation.ArgumentList.Arguments.Any(a => DelegateOf(a.Expression) == null && LocalFunctionOf(a.Expression) == null
+                && ValueStore.Deref(ValueOfPath(a.Expression)) is not ReferenceValue
+                && CouldHold(Model(a.SyntaxTree)?.GetTypeInfo(a.Expression).Type)))
+            EscapeLost(_ => true, invocation);
         if (handed.Count == 0)
             return;
+        // What it is handed, it may keep and give back anywhere (Н10).
+        Lose(ValueStore.Reached(handed));
         var failure = new FailedValue(invocation, ValueFailureKind.Escaped);
         // A path at any depth of what it hands may lead elsewhere when a delegate runs (Н3, Н6).
         foreach (var value in handed.Concat(ValueStore.Reached(handed).SelectMany(o => ValuesOf(o.State))).ToList())
@@ -2958,11 +3007,135 @@ internal sealed class ConfigurationWalker
     {
         if (values.Count == 0)
             return;
-        foreach (var value in values.Concat(ValueStore.Reached(values).SelectMany(o => ValuesOf(o.State))).Select(ValueStore.Deref))
+        var reached = ValueStore.Reached(values).ToList();
+        foreach (var value in values.Concat(reached.SelectMany(o => ValuesOf(o.State))).Select(ValueStore.Deref))
         {
             if ((IsConfigurationValue(value) || value is TransformedDocumentValue) && !_hidden.Contains(value))
                 _hidden.Add(value);
         }
+        // And every object the walk follows among them, or that one of them reaches, is lost (Н10).
+        Lose(reached);
+    }
+
+    /// <summary><paramref name="objects"/> are held where the walk does not follow them (Н10).</summary>
+    private void Lose(IEnumerable<TrackedObject> objects)
+    {
+        foreach (var tracked in objects)
+        {
+            if (_lostSet.Add(tracked))
+                _lost.Add(tracked);
+        }
+    }
+
+    /// <summary>
+    /// A write the walk cannot place (Н10): of a member or an entry of <paramref name="receiver"/>, whose object the walk
+    /// does not follow there. It may be a write of any lost object of the type of the receiver, or of an object one of
+    /// them reaches: each of them goes to code the tool does not read at <paramref name="place"/> — and, in a delegate
+    /// of a registration, so does every such object lost before the walk ends.
+    /// </summary>
+    private void WriteBlind(ExpressionSyntax receiver, SyntaxNode place)
+    {
+        var type = Model(receiver.SyntaxTree)?.GetTypeInfo(receiver).Type;
+        if (!CouldBeTracked(type))
+            return;
+        EscapeLost(o => MayBe(o, type), place);
+    }
+
+    /// <summary>
+    /// Every lost object <paramref name="may"/> admits, and every object one reaches, goes to code the tool does not read at
+    /// <paramref name="place"/> (Н10); in a delegate of a registration, also every one lost later (<see cref="RefuseBlind"/>).
+    /// </summary>
+    private void EscapeLost(Func<TrackedObject, bool> may, SyntaxNode place)
+    {
+        // Code that runs only for other options, or after the configuration, writes nothing of the host's (ПР-5).
+        if (_configurationEnded || InForeign)
+            return;
+        var failure = new FailedValue(place, ValueFailureKind.Escaped);
+        if (_hostDelegates.Count > 0)
+            _blindInDelegates.Add((may, failure));
+        if (_lost.Count == 0)
+            return;
+        foreach (var tracked in ValueStore.Reached(_lost.Select(o => (TracedValue)new ReferenceValue(o))).Where(may).ToList())
+            Write(tracked, tracked.State.Escaped(failure));
+    }
+
+    /// <summary>
+    /// The writes delegates made that the walk could not place, against the objects lost by the end of the walk (Н10): a
+    /// delegate runs after the configuration, when they are all lost.
+    /// </summary>
+    private void RefuseBlind()
+    {
+        if (_blindInDelegates.Count == 0 || _lost.Count == 0)
+            return;
+        var lost = ValueStore.Reached(_lost.Select(o => (TracedValue)new ReferenceValue(o))).ToList();
+        foreach (var (may, failure) in _blindInDelegates)
+        {
+            foreach (var tracked in lost.Where(may))
+            {
+                tracked.State = tracked.State.Escaped(failure);
+                tracked.RefuseAll(failure);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a value of the static type <paramref name="type"/> may be an object the walk follows (US-5): a type of its
+    /// names or one derived from it, any type, or an interface such an object may implement — of the project, of the
+    /// document model, of the collections.
+    /// </summary>
+    private static bool CouldBeTracked(ITypeSymbol? type)
+    {
+        if (type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic or TypeKind.TypeParameter } || type.SpecialType == SpecialType.System_Object)
+            return true;
+        if (type.TypeKind == TypeKind.Interface)
+        {
+            var space = type.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+            return type.Locations.Any(l => l.IsInSource)
+                || space.StartsWith("Microsoft.OpenApi", StringComparison.Ordinal)
+                || space.StartsWith("System.Collections", StringComparison.Ordinal);
+        }
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            if (ValueStore.IsTrackedType(current))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Whether a value of the static type <paramref name="type"/> may hold an object the walk follows, at any depth.</summary>
+    private static bool CouldHold(ITypeSymbol? type, int depth = 0)
+    {
+        if (CouldBeTracked(type) || depth > 8)
+            return true;
+        return type switch
+        {
+            { IsAnonymousType: true } => true,
+            { SpecialType: not SpecialType.None } => false,
+            { TypeKind: TypeKind.Delegate or TypeKind.Enum } => false,
+            IArrayTypeSymbol array => CouldHold(array.ElementType, depth + 1),
+            INamedTypeSymbol named when named.Locations.Any(l => l.IsInSource) => true,
+            INamedTypeSymbol named => named.TypeArguments.Any(t => CouldHold(t, depth + 1)),
+            _ => true,
+        };
+    }
+
+    /// <summary>Whether <paramref name="tracked"/> may be a value of the static type <paramref name="type"/>.</summary>
+    private bool MayBe(TrackedObject tracked, ITypeSymbol? type)
+    {
+        if (!CouldBeTracked(type))
+            return false;
+        if (type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic or TypeKind.TypeParameter } || type.SpecialType == SpecialType.System_Object)
+            return true;
+        if (tracked.Creation is not { } creation || Model(creation.SyntaxTree)?.GetTypeInfo(creation).Type is not INamedTypeSymbol { TypeKind: not TypeKind.Error } own)
+            return true;
+        if (type.TypeKind == TypeKind.Interface)
+            return own.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, type.OriginalDefinition));
+        for (ITypeSymbol? current = own; current != null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, type.OriginalDefinition))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>An object a delegate hands to code the tool does not read through a path (Н3).</summary>
