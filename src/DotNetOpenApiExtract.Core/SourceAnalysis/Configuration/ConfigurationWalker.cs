@@ -3220,7 +3220,10 @@ internal sealed class ConfigurationWalker
                 {
                     AssignmentExpressionSyntax assignment => assignment.Left == identifier,
                     ArgumentSyntax argument => !argument.RefKindKeyword.IsKind(SyntaxKind.None) && !argument.RefKindKeyword.IsKind(SyntaxKind.InKeyword),
-                    PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax or RefExpressionSyntax => true,
+                    // Only an increment or a decrement writes: `!`, `-`, `~` and the null-forgiving `!` read.
+                    PrefixUnaryExpressionSyntax prefix => prefix.IsKind(SyntaxKind.PreIncrementExpression) || prefix.IsKind(SyntaxKind.PreDecrementExpression),
+                    PostfixUnaryExpressionSyntax postfix => postfix.IsKind(SyntaxKind.PostIncrementExpression) || postfix.IsKind(SyntaxKind.PostDecrementExpression),
+                    RefExpressionSyntax => true,
                     _ => false,
                 };
                 if (writes && !written.Contains(symbol, SymbolEqualityComparer.Default))

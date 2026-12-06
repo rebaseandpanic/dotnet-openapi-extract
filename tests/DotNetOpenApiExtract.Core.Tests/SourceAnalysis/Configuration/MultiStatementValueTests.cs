@@ -1885,22 +1885,26 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Contain("Jwt");
     }
 
-    [Fact]
-    public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed()
+    [Theory]
+    [InlineData("last = v + title;")]
+    [InlineData("last = title!;")]
+    public void CallNotFollowedOfALocalFunction_LeavesAVariableItOnlyReadsComputed(string write)
     {
         // ИНВ-5, US-5 «отказ»: a call past the bound makes unknown what it may change — the variable the function
-        // writes — and the fields the refusal does not touch stay computed: the title it only reads.
+        // writes — and the fields the refusal does not touch stay computed: the title it only reads, also through the
+        // null-forgiving operator.
         var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Note(\"w{i}\");"));
         var program = ProgramHeader + """
             var title = "Kept";
             var last = "";
-            void Note(string v) { last = v + title; }
+            void Note(string v) { WRITE }
 
             """ + calls + """
 
             builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = title, Version = "1" }));
             builder.Build().Run();
             """;
+        program = program.Replace("WRITE", write);
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
