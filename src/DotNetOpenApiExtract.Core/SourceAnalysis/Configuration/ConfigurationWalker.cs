@@ -449,7 +449,7 @@ internal sealed class ConfigurationWalker
         // A write through a path the body made is made again on every frame on the path, as the write itself is (Н9): none of
         // them is replayed for other objects, and each holds the cells of those paths.
         foreach (var frame in _frames)
-            frame.WritePaths.AddRange(summary.WritePaths);
+            frame.WritePaths.UnionWith(summary.WritePaths);
 
         FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
         if (summary.Handed.Count > 0 && failed == null)
@@ -3338,10 +3338,10 @@ internal sealed class ConfigurationWalker
         public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
 
         /// <summary>
-        /// The paths of the writes made through a path while it was on the path (Н3): its summary is not replayed for other
+        /// The paths of the writes made through a path while it was on the path, each once (Н3, Н9): its summary is not replayed for other
         /// objects, and the cells on those paths are held by it like the cells of its views.
         /// </summary>
-        public List<TracedValue> WritePaths { get; } = [];
+        public HashSet<TracedValue> WritePaths { get; } = [];
     }
 
     /// <summary>
