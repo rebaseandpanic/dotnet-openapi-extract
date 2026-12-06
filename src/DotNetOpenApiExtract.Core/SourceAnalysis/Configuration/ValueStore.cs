@@ -263,28 +263,85 @@ internal static class ValueStore
     /// </summary>
     public static TracedValue Deref(TracedValue value)
     {
-        for (var depth = 0; depth < 64; depth++)
+        var steps = 0;
+        var broken = false;
+        return Resolve(value, ref steps, ref broken, [], null);
+    }
+
+    /// <summary>The most steps the resolution of one value takes, its owners included (ИНВ-5, Л1).</summary>
+    private const int ResolveBudget = 256;
+
+    /// <summary>
+    /// The resolution of <paramref name="value"/> with the steps of the whole resolution it is part of and the nodes on
+    /// its way — the cells, the frozen members, the members of objects — in <paramref name="path"/>. A node met again on
+    /// the way is a cycle, and the steps run out only on a graph as large: either gives a value not computed at the last
+    /// place on the way (<paramref name="place"/>), never a deeper recursion (Л1).
+    /// </summary>
+    private static TracedValue Resolve(TracedValue value, ref int steps, ref bool broken, List<object> path, SyntaxNode? place)
+    {
+        var start = path.Count;
+        try
         {
-            switch (value)
+            while (true)
             {
-                case CapturedValue captured:
-                    value = captured.Cell.Value;
-                    continue;
-                case DeferredMemberValue deferred:
-                    value = Deref(deferred.Owner) is ReferenceValue { Object.State: var state }
-                        ? state.Member(deferred.Member)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown
-                        : TracedValue.Unknown;
-                    continue;
-                case FrozenMemberValue frozen:
-                    value = Deref(frozen.Path.Owner) is ReferenceValue { Object: var tracked } && ReferenceEquals(tracked, frozen.Object)
-                        ? frozen.Value
-                        : new FailedValue(frozen.Place, ValueFailureKind.NotStraight);
-                    continue;
-                default:
-                    return value;
+                if (++steps > ResolveBudget)
+                    return Broken(ref broken, place);
+                switch (value)
+                {
+                    case CapturedValue captured:
+                        if (path.Contains(captured.Cell))
+                            return Broken(ref broken, place);
+                        path.Add(captured.Cell);
+                        value = captured.Cell.Value;
+                        continue;
+
+                    case DeferredMemberValue deferred:
+                    {
+                        var owner = Resolve(deferred.Owner, ref steps, ref broken, path, place);
+                        if (broken)
+                            return owner;
+                        if (owner is not ReferenceValue { Object: var tracked })
+                            return TracedValue.Unknown;
+                        var at = (tracked, deferred.Member);
+                        if (path.Contains(at))
+                            return Broken(ref broken, place);
+                        path.Add(at);
+                        var member = tracked.State.Member(deferred.Member);
+                        place = member?.Place ?? place;
+                        value = member?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
+                        continue;
+                    }
+
+                    case FrozenMemberValue frozen:
+                    {
+                        if (path.Contains(frozen))
+                            return Broken(ref broken, place);
+                        path.Add(frozen);
+                        place = frozen.Place;
+                        var owner = Resolve(frozen.Path.Owner, ref steps, ref broken, path, place);
+                        if (broken)
+                            return owner;
+                        value = owner is ReferenceValue { Object: var tracked } && ReferenceEquals(tracked, frozen.Object)
+                            ? frozen.Value
+                            : new FailedValue(frozen.Place, ValueFailureKind.NotStraight);
+                        continue;
+                    }
+
+                    default:
+                        return value;
+                }
             }
         }
-        return TracedValue.Unknown;
+        finally
+        {
+            path.RemoveRange(start, path.Count - start);
+        }
+    }
+
+    private static TracedValue Broken(ref bool broken, SyntaxNode? place)
+    {
+        broken = true;
+        return place == null ? TracedValue.Unknown : new FailedValue(place, ValueFailureKind.NotStraight);
     }
 
     /// <summary>The objects <paramref name="values"/> reach through their members, each once, in a fixed order.</summary>

@@ -1489,6 +1489,41 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void ObjectThatHoldsItself_ReadThroughAMemberTheDelegateFroze_IsResolvedInFiniteTime()
+    {
+        // ИНВ-5: the read of the title goes through a member that holds the read itself; the walk ends, and the title,
+        // whose way the tool does not resolve, is not computed (US-5 «отказ»): the title of the assembly, with the warning
+        // of info at the write that froze the read.
+        var program = ProgramHeader + """
+            var node = new Probe.OpenApiInfo { Name = "Stable" };
+            node.Next = node;
+            builder.Services.AddSwaggerGen(o =>
+            {
+                Keep(node, node.Next.Next);
+                o.SwaggerDoc("v1", new Microsoft.OpenApi.OpenApiInfo { Title = node.Next.Name, Version = "1" });
+            });
+            builder.Build().Run();
+
+            static void Keep(Probe.OpenApiInfo target, Probe.OpenApiInfo value) => target.Next = value; // MARK
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public OpenApiInfo Next { get; set; } = null!;
+                    public string Name { get; init; } = "";
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServicesAndOptions_MakesTheSettingsOfOtherOptionsUnknown()
     {
         // ИНВ-5, ПР-6 «последнее побеждает» (JSON): past the bound, a call that receives the collection may register any
