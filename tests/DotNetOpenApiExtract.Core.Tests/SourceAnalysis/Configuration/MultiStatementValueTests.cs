@@ -1303,6 +1303,41 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void MethodCalledAgainInTheSameState_ThatHandsItsObjectThroughACapturedVariable_GivesNoObjectOfTheFirstCall()
+    {
+        // US-5, ПР-7: the second call creates its own contact "Fresh"; the first one, edited since, is not the one it gives.
+        // The tool does not prove which object the variable the delegate captures holds at the second call: the contact
+        // is not computed there (US-5 «отказ»), with the warning of info at that call.
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "T", Version = "1" };
+            var host = builder.Host;
+            Docs.Reset(info);
+            Docs.Make(host, info);
+            var first = info.Contact!;
+            first.Name = "Edited";
+            Docs.Reset(info);
+            Docs.Make(host, info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            static class Docs
+            {
+                public static void Reset(OpenApiInfo info) => info.Contact = null;
+                public static void Make(ConfigureHostBuilder host, OpenApiInfo info)
+                {
+                    var contact = new OpenApiContact { Name = "Fresh" };
+                    host.ConfigureServices((_, _) => info.Contact = contact);
+                }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.At(document, "/info/contact/name").Should().BeNull();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void TreeOfObjectsEachLevelCreatesTwiceOver_IsBuiltInBoundedMemory_AndLeavesTheObjectUnknown()
     {
         // ИНВ-5: each level creates two dictionaries and fills each with the level below, so the tree doubles at every

@@ -382,10 +382,15 @@ internal sealed class ConfigurationWalker
                 objects[original] = new TrackedObject(original.Creation);
         }
 
+        // A captured variable or a member read through one leads through a cell of the first walk, which a replay does not
+        // make anew: when that way reaches an object the replay maps onto another, the value is not computed at the call (И2).
+        bool Stale(TracedValue value) =>
+            ValueStore.Reached(Edges(value)).Any(o => objects.ContainsKey(o) || summary.Handed.Contains(o));
         TracedValue Map(TracedValue value) => value switch
         {
             ReferenceValue { Object: var o } when failed != null && summary.Handed.Contains(o) => failed,
             ReferenceValue { Object: var o } when objects.TryGetValue(o, out var mapped) => new ReferenceValue(mapped),
+            CapturedValue or DeferredMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
             _ => value,
         };
 
@@ -408,6 +413,29 @@ internal sealed class ConfigurationWalker
         {
             var tracked = objects.GetValueOrDefault(group.Key, group.Key);
             Write(tracked, tracked.State, [.. group]);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> and every value it reads through: the value of a captured variable, the owner of a member
+    /// read through one, down to the object.
+    /// </summary>
+    private static IEnumerable<TracedValue> Edges(TracedValue value)
+    {
+        for (var depth = 0; depth < 64; depth++)
+        {
+            yield return value;
+            switch (value)
+            {
+                case CapturedValue captured:
+                    value = captured.Cell.Value;
+                    break;
+                case DeferredMemberValue deferred:
+                    value = deferred.Owner;
+                    break;
+                default:
+                    yield break;
+            }
         }
     }
 
