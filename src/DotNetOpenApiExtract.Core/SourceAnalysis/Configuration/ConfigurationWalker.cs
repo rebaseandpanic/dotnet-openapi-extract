@@ -99,6 +99,18 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private readonly Dictionary<(TrackedObject Object, string Member), List<VariableCell>> _pinnedMembers = [];
 
+    /// <summary>The number of frames created so far.</summary>
+    private long _frameSerial;
+
+    /// <summary>The frame each cell of a captured variable belongs to: the frame that declares the variable.</summary>
+    private readonly Dictionary<VariableCell, Frame> _cellFrames = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// The cells each traced body depends on that its walk neither was given nor made (Л2): the cells of variables of the
+    /// frames around it, and the cells taken at calls in a delegate before it.
+    /// </summary>
+    private readonly Dictionary<TracedBody, ImmutableHashSet<VariableCell>> _freeCells = new(ReferenceEqualityComparer.Instance);
+
     /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
     private readonly Dictionary<VariableCell, List<VariableCell>> _cellHomes = new(ReferenceEqualityComparer.Instance);
 
@@ -164,7 +176,7 @@ internal sealed class ConfigurationWalker
             MethodDeclarationSyntax method => (SyntaxNode?)method.Body ?? method.ExpressionBody,
             _ => entryPoint,
         };
-        var frame = new Frame(body ?? entryPoint, 0);
+        var frame = new Frame(body ?? entryPoint, 0, _frameSerial++);
         _stack.Add(frame.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -234,7 +246,9 @@ internal sealed class ConfigurationWalker
         // A summary holds where the bodies it entered are not on the path, and the bodies its walk found on the path —
         // whose calls it did not follow — are on it again: the walk would enter and stop at the same bodies.
         var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
-            && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains);
+            && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains)
+            // The cells of the frames around it the summary depends on are the cells a walk here would take (Л2).
+            && summary.Frames.All(_frames.Contains);
         // A replay that hands out fresh objects makes as many as the summary hands: their count is part of the cost of
         // the body (Ж2), so the objects replays make are bounded as the walks are.
         var copies = replay && !summary!.HandedShown ? summary.Handed.Count : 0;
@@ -278,7 +292,9 @@ internal sealed class ConfigurationWalker
         if (key.Foreign && _foreignScope == null)
             _foreignScope = (key.Body, _stack.Count);
 
-        var frame = new Frame(key.Body, _stack.Count);
+        var frame = new Frame(key.Body, _stack.Count, _frameSerial++);
+        // The cells the key gives the walk: the same cells at every call with this key.
+        var keyCells = CellsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State))));
         var before = Snapshot();
         var createdBefore = _objects.Count;
         _stack.Add(key.Body);
@@ -336,10 +352,21 @@ internal sealed class ConfigurationWalker
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
         };
+        // The cells it depends on that are not the key's and not of a frame its walk made (Л2): a cell taken at a call
+        // before it is taken anew at each call — such a summary is not replayed; a cell of a frame around it is the same
+        // where that frame is on the path.
+        var free = CellsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
+                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))))
+            .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
+            .Where(c => !keyCells.Contains(c) && !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
+            .ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
+        _freeCells[summary.Body] = free;
+        var replayable = free.All(c => c.Owner == null && _cellFrames.ContainsKey(c));
+        summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
         // path again.
-        if (!CapturesOf(key.Body).Writes)
+        if (replayable && !CapturesOf(key.Body).Writes)
         {
             _summaries[key] = summary with { Objects = reached };
             // The summary holds for other objects in the same states when the body changes only objects its arguments
@@ -2382,6 +2409,7 @@ internal sealed class ConfigurationWalker
         {
             cells.Add(cell = new VariableCell(value));
             _cellHomes[cell] = cells;
+            _cellFrames[cell] = frame;
         }
         return new CapturedValue(cell);
     }
@@ -2801,6 +2829,46 @@ internal sealed class ConfigurationWalker
         }
     }
 
+    /// <summary>The values of the members and the entries of <paramref name="state"/>.</summary>
+    private static IEnumerable<TracedValue> ValuesOf(ObjectState state) =>
+        state.Members.Select(m => m.Value).Concat(state.Entries.SelectMany(e => new[] { e.Key, e.Value }));
+
+    /// <summary>The values an action shows: the views of its arguments and of the run of its registration.</summary>
+    private static IEnumerable<TracedValue> ViewValues(ConfigurationAction action) =>
+        action.View.Concat(action.Options?.RegistrationView ?? []).Select(v => v.Stored).OfType<TracedValue>();
+
+    /// <summary>
+    /// The cells of captured variables <paramref name="values"/> read through, at any depth: through the cells, the
+    /// owners of members read through them, and the members and entries of the objects they reach.
+    /// </summary>
+    private static HashSet<VariableCell> CellsOf(IEnumerable<TracedValue> values)
+    {
+        var cells = new HashSet<VariableCell>(ReferenceEqualityComparer.Instance);
+        var objects = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TracedValue>(values);
+        while (pending.TryPop(out var value))
+        {
+            switch (value)
+            {
+                case CapturedValue { Cell: var cell } when cells.Add(cell):
+                    pending.Push(cell.Value);
+                    break;
+                case DeferredMemberValue deferred:
+                    pending.Push(deferred.Owner);
+                    break;
+                case FrozenMemberValue frozen:
+                    pending.Push(frozen.Path);
+                    pending.Push(frozen.Value);
+                    break;
+                case ReferenceValue { Object: var tracked } when objects.Add(tracked):
+                    foreach (var held in ValuesOf(tracked.State))
+                        pending.Push(held);
+                    break;
+            }
+        }
+        return cells;
+    }
+
     /// <summary>
     /// The runs of registrations of documents of <c>AddOpenApi</c> the options and the documents of transformers among
     /// <paramref name="values"/> come from, in order (И3).
@@ -2896,9 +2964,12 @@ internal sealed class ConfigurationWalker
     // =========================================================================
 
     /// <summary>The state of the walk of one body.</summary>
-    private sealed class Frame(SyntaxNode body, int index)
+    private sealed class Frame(SyntaxNode body, int index, long serial)
     {
         public SyntaxNode Body { get; } = body;
+
+        /// <summary>The order of its creation in the walk: a frame created during the walk of a body has a later one.</summary>
+        public long Serial { get; } = serial;
 
         /// <summary>The position of the body on the path.</summary>
         public int Index { get; } = index;
@@ -2957,6 +3028,9 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The bodies above it on the path whose calls the walk did not follow.</summary>
         public ImmutableHashSet<SyntaxNode> Cut { get; init; } = [];
+
+        /// <summary>The frames around it whose cells of captured variables it depends on (Л2).</summary>
+        public ImmutableArray<Frame> Frames { get; init; } = [];
     }
 
     /// <summary>
