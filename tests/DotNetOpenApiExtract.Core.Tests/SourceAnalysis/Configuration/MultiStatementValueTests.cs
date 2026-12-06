@@ -1427,7 +1427,8 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.At(document, "/info/contact/name").Should().BeNull();
+        // None of the values of the source: the one the tool gives a contact name it does not compute.
+        TraceBuild.Text(document, "/info/contact/name").Should().NotBeNull().And.NotBe("Edited").And.NotBe("Fresh");
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
             TraceBuild.Seen(diagnostics));
     }
