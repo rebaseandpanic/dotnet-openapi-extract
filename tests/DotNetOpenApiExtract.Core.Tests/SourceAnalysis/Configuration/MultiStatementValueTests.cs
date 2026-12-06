@@ -2357,7 +2357,8 @@ public class MultiStatementValueTests
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
         TraceBuild.SchemeNames(document).Should().BeEmpty(TraceBuild.Seen(diagnostics));
-        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic, TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName
+            && d.SourceLocation == ProgramLine(program, "c.AddSecurityDefinition(name"), TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
