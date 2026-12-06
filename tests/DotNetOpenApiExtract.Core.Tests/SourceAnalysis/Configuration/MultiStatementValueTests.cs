@@ -2050,6 +2050,33 @@ public class MultiStatementValueTests
     }
 
     [Fact]
+    public void CallNotFollowedInTheDelegateOfARegistrationOnAnotherCollection_LeavesTheHostsDeclarationApplied()
+    {
+        // ПР-5: past the bound, the call that receives the host's collection stands in the delegate of a registration on
+        // another collection, which does not run on the host's configuration: it removes nothing of the host's, and the
+        // declaration before it stays applied.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Setup.Run(other, \"t{i}\");"));
+        var program = ProgramHeader + """
+            var other = new ServiceCollection();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Kept", Version = "1" }));
+
+            """ + calls + """
+
+            other.AddSwaggerGen(_ => Setup.Run(builder.Services, "last"));
+            builder.Build().Run();
+            static class Setup
+            {
+                public static void Run(IServiceCollection services, string tag) { }
+            }
+            """;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Kept");
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
     public void CallNotFollowedThatReceivesTheServices_MayReadTheOptionsBeforeALaterRegistration()
     {
         // ИНВ-5, ПР-7: past the bound (reached on another collection), the call on the host's collection may build a

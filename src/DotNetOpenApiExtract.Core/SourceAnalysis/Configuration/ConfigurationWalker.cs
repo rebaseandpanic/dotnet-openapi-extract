@@ -570,13 +570,14 @@ internal sealed class ConfigurationWalker
                 }
                 RecordWith(link, call, name, ActionKind.SchemeRegistration, [ConfigurationArea.Security], field: null, options: null, []);
                 // It may also remove the registrations made so far (ПР-5) and read the options before the configuration
-                // ends (ПР-7): a removal of each type and a service provider built at the call, neither proved (Л3).
-                foreach (var kind in NotFollowedKinds)
+                // ends (ПР-7): a removal of each type and a service provider built at the call, neither proved (Л3) — unless
+                // it runs only for other options, which does not run on the host's configuration (ПР-5, Н5).
+                foreach (var kind in NotFollowedKinds.Where(_ => !InForeign))
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Removal, kind,
                         new ConfigurationLink(LinkKind.Removal, call, LinkReason.Repetition, Subjects: [name])), _links));
                 }
-                if (!_configurationEnded)
+                if (!_configurationEnded && !InForeign)
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, null,
                         new ConfigurationLink(LinkKind.Read, call, LinkReason.Repetition, Subjects: [name])), _links));
@@ -2147,7 +2148,8 @@ internal sealed class ConfigurationWalker
                 EvalArguments(invocation, delegates: false);
                 if (surface.Deferred)
                     return true;
-                if (OptionsBinding.Removed(surface) is { } removed && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
+                // Code that runs only for other options does not run on the host's configuration (ПР-5, Н5).
+                if (OptionsBinding.Removed(surface) is { } removed && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign } && !InForeign)
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Removal, removed,
                         new ConfigurationLink(LinkKind.Removal, invocation, LinkReason.Removed)), _links));
@@ -2162,7 +2164,7 @@ internal sealed class ConfigurationWalker
 
             case SurfaceKind.ServiceProviderBuild:
                 EvalArguments(invocation, delegates: false);
-                if (!_configurationEnded && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign })
+                if (!_configurationEnded && receiver is not ReceiverValue { Origin.Kind: OriginKind.Foreign } && !InForeign)
                 {
                     _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, null,
                         new ConfigurationLink(LinkKind.Read, invocation, LinkReason.EarlyRead)), _links));
@@ -2246,7 +2248,7 @@ internal sealed class ConfigurationWalker
         // A wrapper of an object of its own reads that object, not the host's options.
         if (receiver is DetachedOptionsValue)
             return null;
-        if (!_configurationEnded && OptionsBinding.EarlyRead(node, name, Model(node.SyntaxTree)) is { } kind)
+        if (!_configurationEnded && !InForeign && OptionsBinding.EarlyRead(node, name, Model(node.SyntaxTree)) is { } kind)
         {
             _frame.Entries.Add(new EventEntry(new ConfigurationEvent(LinkKind.Read, kind,
                 new ConfigurationLink(LinkKind.Read, node, LinkReason.EarlyRead)), _links));
