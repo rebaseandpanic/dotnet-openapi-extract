@@ -371,7 +371,8 @@ internal sealed class ConfigurationWalker
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
         // proved for that call only: this body holds them too, and its caller proves them again with its own key.
         var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
-                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))));
+                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State)))
+                .Concat(frame.WritePaths));
         var held = holdings.Cells
             .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
             .Where(c => !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
@@ -399,7 +400,7 @@ internal sealed class ConfigurationWalker
             // A write through a path made in it is checked, when the walk ends, against the path and the object of this walk
             // (Н3): a replay with the same key writes the same object through the same path, which that check covers; a
             // replay of the shape writes other objects, which it does not.
-            if (effects.All(e => given.Contains(e.Object)) && !frame.WroteThroughPath && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
+            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0 && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
                 _shapes[shape] = summary with { Objects = reached };
         }
         return summary;
@@ -2850,7 +2851,7 @@ internal sealed class ConfigurationWalker
             return;
         _pathEffects.Add(new PathEffect(path, tracked, members, entries, place));
         foreach (var frame in _frames)
-            frame.WroteThroughPath = true;
+            frame.WritePaths.Add(path);
     }
 
     /// <summary>
@@ -3157,8 +3158,11 @@ internal sealed class ConfigurationWalker
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
         public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
 
-        /// <summary>Whether a write through a path was made while it was on the path (Н3): its summary is not replayed for other objects.</summary>
-        public bool WroteThroughPath { get; set; }
+        /// <summary>
+        /// The paths of the writes made through a path while it was on the path (Н3): its summary is not replayed for other
+        /// objects, and the cells on those paths are held by it like the cells of its views.
+        /// </summary>
+        public List<TracedValue> WritePaths { get; } = [];
     }
 
     /// <summary>
