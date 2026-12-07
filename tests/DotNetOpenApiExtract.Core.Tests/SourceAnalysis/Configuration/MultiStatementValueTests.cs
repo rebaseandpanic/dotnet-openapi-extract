@@ -1496,6 +1496,67 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            // The owner goes to unread code inside the branch: what it held before the branch goes there with it.
+            "owner gone inside the branch that gave its member another object",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            if (flag)
+            {
+                holder.Contact = new OpenApiContact { Name = "Other" };
+                GC.KeepAlive(holder); // MARK
+            }
+            holder.Contact!.Name = "Changed";
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "owner gone inside a loop that gave its member another object",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            while (flag)
+            {
+                holder.Contact = new OpenApiContact { Name = "Other" };
+                Console.WriteLine(holder); // MARK
+                break;
+            }
+            holder.Contact!.Name = "Changed";
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "owner gone inside a section of a switch that gave its member another object",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            switch (builder.Environment.EnvironmentName)
+            {
+                case "Staging":
+                    holder.Contact = new OpenApiContact { Name = "Other" };
+                    Docs.Keep(holder);
+                    break;
+            }
+            holder.Contact!.Name = "Changed";
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static readonly List<OpenApiInfo> Kept = [];
+                public static void Keep(OpenApiInfo info) => Kept.Add(info); // MARK
+            }
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     /// <summary>

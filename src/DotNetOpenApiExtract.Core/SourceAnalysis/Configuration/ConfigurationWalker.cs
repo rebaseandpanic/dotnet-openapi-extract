@@ -2908,9 +2908,15 @@ internal sealed class ConfigurationWalker
     {
         foreach (var (tracked, state) in before)
         {
-            // An object gone where the walk does not follow it stays so on every path (US-5 «уход»).
-            if (tracked.Gone != null || ReferenceEquals(tracked.State, state))
+            if (ReferenceEquals(tracked.State, state))
                 continue;
+            // An object gone where the walk does not follow it stays so on every path (US-5 «уход»): on the path that skips
+            // the code it holds what it held before, which goes with it.
+            if (tracked.Gone != null)
+            {
+                Escape(ValuesOf(state), tracked.Gone.Place);
+                continue;
+            }
             var after = tracked.State;
             foreach (var member in after.Members)
             {
