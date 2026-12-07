@@ -789,15 +789,36 @@ internal sealed class ConfigurationWalker
         foreach (var variable in declaration.Variables)
         {
             var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
-            // A lambda that is the one value of its local is read where the local is registered (ПР-4); anywhere else the
-            // local goes, it is a delegate the walk does not read (US-5 «уход»).
+            // A lambda or a method group that is the one value of its local is read where the local is registered (ПР-4);
+            // anywhere else the local goes, it is a delegate the walk does not read (US-5 «уход»). The local holds the
+            // receiver of the group, created here.
             var value = variable.Initializer is not { } initializer
                 ? TracedValue.Unknown
-                : ObjectView.Strip(initializer.Value) is AnonymousFunctionExpressionSyntax && _targets.SingleValueOf(variable, symbol) != null
-                    ? TracedValue.Unknown
+                : ObjectView.Strip(initializer.Value) is var single
+                  && (single is AnonymousFunctionExpressionSyntax || IsMethodGroup(single)) && _targets.SingleValueOf(variable, symbol) != null
+                    ? HeldDelegate(single, variable)
                     : Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable);
             SetLocal(_frame, KeyOf(symbol, variable.Identifier.Text), value, variable);
         }
+    }
+
+    /// <summary>Whether <paramref name="expression"/> names a method group: <c>M</c>, <c>x.M</c>.</summary>
+    private bool IsMethodGroup(ExpressionSyntax expression) =>
+        expression is IdentifierNameSyntax or MemberAccessExpressionSyntax
+        && Model(expression.SyntaxTree)?.GetSymbolInfo(expression) is { } info
+        && (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is IMethodSymbol;
+
+    /// <summary>
+    /// What a delegate variable holds when <paramref name="single"/>, a lambda or a method group, is its one value: nothing
+    /// the walk computes, but the receiver of a group, evaluated at <paramref name="place"/>, which the delegate holds —
+    /// whatever reaches the variable reaches it (US-5 «уход»).
+    /// </summary>
+    private TracedValue HeldDelegate(ExpressionSyntax single, SyntaxNode place)
+    {
+        if (single is not MemberAccessExpressionSyntax group)
+            return TracedValue.Unknown;
+        var held = ValueStore.Possible([Eval(group.Expression)]);
+        return held.IsEmpty ? TracedValue.Unknown : new FailedValue(place, ValueFailureKind.NotStraight) { Possible = held };
     }
 
     /// <summary>
@@ -1607,7 +1628,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? heldReceiver = null)
     {
         var value = ObjectView.Strip(argument);
         if (IsChoice(value) != null)
@@ -1632,7 +1653,7 @@ internal sealed class ConfigurationWalker
             return;
         }
 
-        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity);
+        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity, heldReceiver);
     }
 
     /// <summary>Walks the body of <paramref name="lambda"/> with its first parameter bound to <paramref name="options"/>.</summary>
@@ -1967,7 +1988,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadOtherDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax value, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? heldReceiver = null)
     {
         var model = Model(value.SyntaxTree);
         var info = model?.GetSymbolInfo(value);
@@ -1983,7 +2004,9 @@ internal sealed class ConfigurationWalker
                 _readingVariables.Add(variable.Identifier.Text);
                 try
                 {
-                    ReadDelegate(registration, name, single, arguments, receiver, options, arity);
+                    // A group held in the variable is read with the receiver it was created on.
+                    var held = ValueStore.Deref(Lookup(variable)) is FailedValue { Possible: [var only] } ? only : null;
+                    ReadDelegate(registration, name, single, arguments, receiver, options, arity, held);
                 }
                 finally
                 {
@@ -1999,7 +2022,7 @@ internal sealed class ConfigurationWalker
         if (value is IdentifierNameSyntax or MemberAccessExpressionSyntax)
         {
             var group = bound as IMethodSymbol ?? (info?.CandidateSymbols is [IMethodSymbol only] ? only : null);
-            var groupReceiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
+            var groupReceiver = value is MemberAccessExpressionSyntax member ? heldReceiver ?? Eval(member.Expression) : TracedValue.Unknown;
             var target = arity.Select(count => (Count: count, Target: _targets.OfGroup(value, bound as IMethodSymbol, groupReceiver, parameters: count)))
                 .FirstOrDefault(t => t.Target != null);
             if (target.Target is { } found)
@@ -2846,6 +2869,16 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void EscapeDelegate(ExpressionSyntax expression, SyntaxNode place)
     {
+        // A delegate variable whose one value is a method group: the receiver it holds, and what a local function it names
+        // captures.
+        if (ObjectView.Strip(expression) is IdentifierNameSyntax variable
+            && Model(variable.SyntaxTree)?.GetSymbolInfo(variable).Symbol is ILocalSymbol local
+            && _targets.SingleValue(variable, local) is { } single && IsMethodGroup(ObjectView.Strip(single)))
+        {
+            Escape([ValueOfPath(variable)], place);
+            EscapeDelegate(ObjectView.Strip(single), place);
+            return;
+        }
         IReadOnlyList<ISymbol> symbols = DelegateOf(expression) is { } lambda ? CapturedBy(lambda)
             : LocalFunctionOf(expression) is { } function ? CapturesOf(function).Symbols
             : [];

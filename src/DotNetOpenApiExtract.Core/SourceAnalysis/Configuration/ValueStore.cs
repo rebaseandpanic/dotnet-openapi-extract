@@ -34,9 +34,10 @@ internal sealed record ReferenceValue(TrackedObject Object) : TracedValue;
 internal sealed record FailedValue(SyntaxNode Place, ValueFailureKind Kind) : TracedValue
 {
     /// <summary>
-    /// The objects the value may be, when it is one of values the walk follows that it does not tell apart — a member
-    /// written under a condition holds the one it held or the one written (US-5). They stay where the walk follows them
-    /// while the value stays in a member; whatever reaches the value, or writes through it, reaches each of them.
+    /// The objects the value may be or hold, when the walk does not tell them apart — a member written under a condition
+    /// holds the one it held or the one written; a delegate holds the receiver of its group (US-5). They stay where the
+    /// walk follows them while the value stays where it is; whatever reaches the value, or writes through it, reaches each
+    /// of them.
     /// </summary>
     public ImmutableArray<TracedValue> Possible { get; init; } = [];
 

@@ -1385,8 +1385,8 @@ public class MultiStatementValueTests
             "group of an instance method of the object as a delegate",
             """
             var scopes = new Dictionary<string, string> { ["read"] = "Read access" };
-            Action clear = scopes.Clear; // MARK
-            clear();
+            Action clear = scopes.Clear;
+            clear(); // MARK
             builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
             {
                 Type = SecuritySchemeType.OAuth2,
@@ -1402,6 +1402,38 @@ public class MultiStatementValueTests
             builder.Build().Run();
             """,
             "/components/securitySchemes/OAuth", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic
+        },
+        {
+            "group of an extension method on the object, held in a delegate variable handed to unread code",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Action<string> rename = info.Rename;
+            Array.ForEach(["Changed"], rename); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Rename(this OpenApiInfo info, string title) => info.Title = title;
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "group of an extension method on the object, held in a delegate variable a lambda handed to unread code captures",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Action<string> rename = info.Rename;
+            GC.KeepAlive((Action)(() => rename("Changed"))); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Rename(this OpenApiInfo info, string title) => info.Title = title;
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
         {
             "key of the indexed initializer of a collection the walk does not follow",
@@ -1834,6 +1866,34 @@ public class MultiStatementValueTests
             builder.Build().Run();
             """,
             "/info/contact/name", "Team"
+        },
+        {
+            "group of an extension method on the object kept in a delegate variable a registration reads",
+            """
+            var info = new OpenApiInfo { Title = "Kept", Version = "1" };
+            Action<SwaggerGenOptions> setup = info.Publish;
+            builder.Services.AddSwaggerGen(setup);
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Publish(this OpenApiInfo info, SwaggerGenOptions options) =>
+                    options.SwaggerDoc("v1", info);
+            }
+            """,
+            "/info/title", "Kept"
+        },
+        {
+            "group of a local function that captures the object, kept in a delegate variable a registration reads",
+            """
+            var info = new OpenApiInfo { Title = "Kept", Version = "1" };
+            Action<SwaggerGenOptions> setup = Configure;
+            builder.Services.AddSwaggerGen(setup);
+            builder.Build().Run();
+
+            void Configure(SwaggerGenOptions options) => options.SwaggerDoc("v1", info);
+            """,
+            "/info/title", "Kept"
         },
         {
             "a call of the same method for other options leaves no mark on the variable of the call for the host's",
