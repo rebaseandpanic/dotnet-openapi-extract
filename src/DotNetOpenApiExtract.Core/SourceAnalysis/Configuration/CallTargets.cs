@@ -342,11 +342,14 @@ internal sealed class CallTargets
     /// </summary>
     /// <param name="name">The identifier of the variable at the registration.</param>
     /// <param name="local">The bound local, if any; without it the declaration is found by name in the enclosing bodies.</param>
-    public ExpressionSyntax? SingleValue(IdentifierNameSyntax name, ILocalSymbol? local)
-    {
-        var declarator = local != null
+    public ExpressionSyntax? SingleValue(IdentifierNameSyntax name, ILocalSymbol? local) =>
+        SingleValueOf(local != null
             ? local.DeclaringSyntaxReferences.Select(r => r.GetSyntax()).OfType<VariableDeclaratorSyntax>().FirstOrDefault()
-            : DeclarationByName(name);
+            : DeclarationByName(name), local);
+
+    /// <summary>The one value of the delegate variable <paramref name="declarator"/> declares, as <see cref="SingleValue"/> gives it.</summary>
+    public ExpressionSyntax? SingleValueOf(VariableDeclaratorSyntax? declarator, ILocalSymbol? local)
+    {
         if (declarator?.Initializer?.Value is not { } initializer)
             return null;
 

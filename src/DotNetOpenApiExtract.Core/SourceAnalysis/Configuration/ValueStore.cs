@@ -85,6 +85,9 @@ internal sealed class VariableCell(TracedValue value)
     /// <summary>The latest value written to the variable before the end of the configuration.</summary>
     public TracedValue Value { get; set; } = value;
 
+    /// <summary>The key of the variable in the frame that declares it: its symbol, or its name when it does not bind.</summary>
+    public object? Key { get; init; }
+
     /// <summary>
     /// For the value an argument passes at a call in a delegate (ПР-7): the delegate, whose writes after the call
     /// this cell does not take; <see langword="null"/> for the variable itself.
@@ -235,8 +238,24 @@ internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation
     /// <summary>The creation, or <see langword="null"/> for an object the tool knows the type holds without one.</summary>
     public BaseObjectCreationExpressionSyntax? Creation { get; } = creation;
 
+    /// <summary>The order of its creation in the walk: an object created later has a greater one.</summary>
+    public long Serial { get; init; }
+
     /// <summary>The current state. A write replaces it; a state already read stays as it was.</summary>
     public ObjectState State { get; set; } = ObjectState.Empty;
+
+    /// <summary>
+    /// Where the object went where the walk does not follow it (US-5 «уход»), or <see langword="null"/>: from there to the
+    /// end of the extraction nothing of it is known, and no later write makes it known again.
+    /// </summary>
+    public FailedValue? Gone { get; private set; }
+
+    /// <summary>The object goes where the walk does not follow it at <paramref name="failure"/>: the first such place stays.</summary>
+    public void Escape(FailedValue failure)
+    {
+        Gone ??= failure;
+        State = ObjectState.Empty.Escaped(Gone);
+    }
 
     /// <summary>The members a write through a path refused when the walk ended (Н7), with the refusal.</summary>
     private Dictionary<string, FailedValue>? _refusedMembers;

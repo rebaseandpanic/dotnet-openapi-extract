@@ -129,42 +129,18 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// The values of the configuration held where the walk does not follow them (Н6): a body the walk does not read may
-    /// read any of them.
+    /// read any of them. The list only grows.
     /// </summary>
     private readonly List<TracedValue> _hidden = [];
 
-    /// <summary>
-    /// The objects the walk follows that it also holds where it does not follow them (Н10): put in a holder it does not
-    /// follow, or handed to code the tool does not read. A write the walk cannot place may be a write of any of them, or of
-    /// an object one of them reaches.
-    /// </summary>
-    private readonly List<TrackedObject> _lost = [];
-
-    private readonly HashSet<TrackedObject> _lostSet = new(ReferenceEqualityComparer.Instance);
+    /// <summary>The number of objects the walk has created: the serial of the next one.</summary>
+    private long _objectSerial;
 
     /// <summary>
-    /// How many values the walk has held where it does not follow them, and objects it has lost (Н6, Н10): both only grow,
-    /// so an equal count is the same of each. A body that reads or adds to them is replayed only at the count it was walked
-    /// at (П2).
+    /// The variables whose every later value goes where the walk does not follow it (US-5 «уход»): captured by a delegate
+    /// the walk does not read, or the root of a way a delegate of a registration wrote or handed away through.
     /// </summary>
-    private long _hiddenVersion;
-
-    /// <summary>
-    /// Every body on the path reads the values held where the walk does not follow them, or the lost objects, or adds to
-    /// them (Н6, Н10): what it does depends on more than its key.
-    /// </summary>
-    private void TouchHidden()
-    {
-        foreach (var frame in _frames)
-            frame.Hidden = true;
-    }
-
-    /// <summary>
-    /// The writes the walk could not place that delegates of registrations make (Н10): the delegate runs after the
-    /// configuration, when an object lost later may be among those the write reaches. When the walk ends, every lost
-    /// object a write of them may be is refused.
-    /// </summary>
-    private readonly List<(Func<TrackedObject, bool> May, FailedValue Failure)> _blindInDelegates = [];
+    private readonly HashSet<object> _escapingVariables = new(KeyComparer.Instance);
 
     /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
     private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
@@ -220,7 +196,6 @@ internal sealed class ConfigurationWalker
 
         var walker = new ConfigurationWalker(context);
         var root = walker.WalkEntryPoint(entryPoint);
-        walker.RefuseBlind();
         walker.CheckPathEffects();
         return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList(), walker._reached, walker._compilation);
     }
@@ -257,8 +232,14 @@ internal sealed class ConfigurationWalker
                 WalkStatements(block.Statements);
                 break;
             case ArrowExpressionClauseSyntax arrow:
-                Eval(arrow.Expression);
+            {
+                // What a method that returns a value gives goes where the walk does not follow it (US-5 «уход»).
+                var value = Eval(arrow.Expression);
+                if (arrow.Parent is not (MethodDeclarationSyntax { ReturnType: PredefinedTypeSyntax { Keyword.RawKind: (int)SyntaxKind.VoidKeyword } }
+                    or LocalFunctionStatementSyntax { ReturnType: PredefinedTypeSyntax { Keyword.RawKind: (int)SyntaxKind.VoidKeyword } }))
+                    Escape([value], arrow);
                 break;
+            }
             case CompilationUnitSyntax unit:
                 WalkStatements(unit.Members.OfType<GlobalStatementSyntax>().Select(g => g.Statement));
                 break;
@@ -308,10 +289,7 @@ internal sealed class ConfigurationWalker
         var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
             && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains)
             // The cells of the frames around it the summary depends on are the cells a walk here would take (Л2).
-            && summary.Frames.All(_frames.Contains)
-            // What it read of the values held where the walk does not follow them, and of the lost objects, is what a walk
-            // here would read (П2).
-            && (summary.HiddenAt is not { } at || at == _hiddenVersion);
+            && summary.Frames.All(_frames.Contains);
         // A replay that hands out fresh objects makes as many as the summary hands: their count is part of the cost of
         // the body (Ж2), so the objects replays make are bounded as the walks are.
         var copies = replay && !summary!.HandedShown ? summary.Handed.Count : 0;
@@ -361,7 +339,6 @@ internal sealed class ConfigurationWalker
         var keyCells = HoldingsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State)))).Cells;
         var before = Snapshot();
         var createdBefore = _objects.Count;
-        var hiddenBefore = _hiddenVersion;
         _stack.Add(key.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -417,7 +394,6 @@ internal sealed class ConfigurationWalker
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
             WritePaths = [.. frame.WritePaths],
-            HiddenAt = frame.Hidden ? hiddenBefore : null,
         };
         // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
@@ -438,9 +414,9 @@ internal sealed class ConfigurationWalker
         if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
             _partlyGathered.Add(summary.Body);
         var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c))
-            // A body whose walk changed what it read of the values held where the walk does not follow them and of the lost
-            // objects would read them otherwise at the next call (П2).
-            && !(frame.Hidden && _hiddenVersion != hiddenBefore)
+            // A call past the bound in it read the values held where the walk does not follow them, which grow: the next
+            // call may find more (П2).
+            && !frame.NotFollowedInside
             // A replay hands a fresh copy of an object it creates, while a write through a path in it stays a write of the
             // object of the first walk, which the check at the end of the walk refuses: the copy would keep the write (П3).
             && !(handed.Count > 0 && frame.WritePaths.Count > 0);
@@ -458,9 +434,7 @@ internal sealed class ConfigurationWalker
             // A write through a path made in it is checked, when the walk ends, against the path and the object of this walk
             // (Н3): a replay with the same key writes the same object through the same path, which that check covers; a
             // replay of the shape writes other objects, which it does not.
-            // A body that read or added to the values held where the walk does not follow them, or the lost objects, holds them
-            // of the objects of its walk (Н10).
-            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0 && !frame.Hidden
+            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0
                 && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
                 _shapes[shape] = summary with { Objects = reached };
         }
@@ -498,15 +472,12 @@ internal sealed class ConfigurationWalker
         // them is replayed for other objects, and each holds the cells of those paths.
         foreach (var frame in _frames)
             frame.WritePaths.UnionWith(summary.WritePaths);
-        // And so is what it read of the values held where the walk does not follow them, and of the lost objects (П2).
-        if (summary.HiddenAt != null)
-            TouchHidden();
 
         FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
         if (summary.Handed.Count > 0 && failed == null)
         {
             foreach (var original in summary.Handed)
-                objects[original] = new TrackedObject(original.Creation);
+                objects[original] = new TrackedObject(original.Creation) { Serial = _objectSerial++ };
         }
 
         // A captured variable or a member read through one leads through a cell of the first walk, which a replay does not
@@ -612,8 +583,10 @@ internal sealed class ConfigurationWalker
     private void NotFollowed(
         SyntaxNode call, ConfigurationLink callLink, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, Captures captures)
     {
-        // What it does depends on the values held where the walk does not follow them, which grow (П2).
-        TouchHidden();
+        // What it does depends on the values held where the walk does not follow them, which grow: no body on the path is
+        // kept as a summary (П2).
+        foreach (var frame in _frames)
+            frame.NotFollowedInside = true;
         // What the body may take: its arguments and captures, and what a member or an entry of an object they reach holds —
         // a walk of the body reads such a member as it is held (Н4).
         var given = bound.Concat(captured).ToList();
@@ -668,15 +641,14 @@ internal sealed class ConfigurationWalker
             _links = saved;
         }
 
-        var failure = new FailedValue(call, ValueFailureKind.Escaped);
         // A path at any depth of what it receives may lead elsewhere when a delegate runs (Н3, Н6).
         foreach (var value in held)
             NoteEscapeThroughPath(value, call);
-        foreach (var tracked in ValueStore.Reached(bound.Concat(captured)).ToList())
-            Write(tracked, tracked.State.Escaped(failure));
-        // It may keep what it receives anywhere, and reach every object held where the walk does not follow it (Н10).
-        Lose(ValueStore.Reached(bound.Concat(captured)));
-        EscapeLost(_ => true, call);
+        // Every object its arguments and captures reach goes where the walk does not follow it (US-5 «уход»), and so does
+        // every later value of a variable it captures: it may keep a delegate over it.
+        Escape(bound.Concat(captured), call);
+        foreach (var symbol in captures.Symbols)
+            _escapingVariables.Add(symbol);
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
         if (!captures.Writes || _configurationEnded || InForeign)
             return;
@@ -886,9 +858,10 @@ internal sealed class ConfigurationWalker
                 return [];
 
             case ReturnStatementSyntax ret:
-                // The value is not traced; the calls in it run.
+                // The value is not traced; the calls in it run, and an object it gives goes where the walk does not follow
+                // it (US-5 «уход»).
                 if (ret.Expression is { } value)
-                    Eval(value);
+                    Escape([Eval(value)], ret);
                 return [new Exit(SyntaxKind.ReturnStatement, ret, Conditional: false, null)];
 
             case ThrowStatementSyntax thrown:
@@ -949,7 +922,8 @@ internal sealed class ConfigurationWalker
                 });
 
             case CommonForEachStatementSyntax loop:
-                Eval(loop.Expression);
+                // The variable of the loop holds what the walk does not tell apart (US-5 «уход»).
+                Escape([Eval(loop.Expression)], loop.Expression);
                 return Loop(loop.Statement, () => WalkStatement(loop.Statement));
 
             case DoStatementSyntax loop:
@@ -987,8 +961,9 @@ internal sealed class ConfigurationWalker
             case UsingStatementSyntax usingStatement:
                 if (usingStatement.Declaration != null)
                     Declare(usingStatement.Declaration);
+                // Its Dispose is code the walk does not read (US-5 «уход»).
                 if (usingStatement.Expression != null)
-                    Eval(usingStatement.Expression);
+                    Escape([Eval(usingStatement.Expression)], usingStatement.Expression);
                 return WalkStatement(usingStatement.Statement);
 
             case LockStatementSyntax lockStatement:
@@ -1007,7 +982,7 @@ internal sealed class ConfigurationWalker
 
             case YieldStatementSyntax yield:
                 if (yield.Expression != null)
-                    Eval(yield.Expression);
+                    Escape([Eval(yield.Expression)], yield);
                 return [];
 
             default:
@@ -1030,9 +1005,13 @@ internal sealed class ConfigurationWalker
         foreach (var variable in declaration.Variables)
         {
             var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
-            var value = variable.Initializer is { } initializer
-                ? Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable)
-                : TracedValue.Unknown;
+            // A lambda that is the one value of its local is read where the local is registered (ПР-4); anywhere else the
+            // local goes, it is a delegate the walk does not read (US-5 «уход»).
+            var value = variable.Initializer is not { } initializer
+                ? TracedValue.Unknown
+                : ObjectView.Strip(initializer.Value) is AnonymousFunctionExpressionSyntax && _targets.SingleValueOf(variable, symbol) != null
+                    ? TracedValue.Unknown
+                    : Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable);
             SetLocal(_frame, KeyOf(symbol, variable.Identifier.Text), value, variable);
         }
     }
@@ -1093,12 +1072,25 @@ internal sealed class ConfigurationWalker
             case PostfixUnaryExpressionSyntax bang when bang.IsKind(SyntaxKind.SuppressNullableWarningExpression):
                 return Eval(bang.Operand);
 
-            case AnonymousFunctionExpressionSyntax:
-                // A lambda runs where it is called or registered.
+            case BinaryExpressionSyntax asCast when asCast.IsKind(SyntaxKind.AsExpression):
+                return Eval(asCast.Left);
+
+            case AnonymousFunctionExpressionSyntax lambda:
+                // A lambda the walk reads is read where it is called or registered, never as a value: as a value it goes to
+                // code the walk does not read, and so does what it captures (US-5 «уход»).
+                EscapeDelegate(lambda, lambda);
                 return TracedValue.Unknown;
 
             case IdentifierNameSyntax identifier:
-                return Lookup(identifier);
+            {
+                var value = Lookup(identifier);
+                // A local function or a delegate variable named as a value: what it captures goes where the walk does not
+                // follow it (US-5 «уход»).
+                if (Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier) is { } info
+                    && (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is IMethodSymbol { MethodKind: MethodKind.LocalFunction } or ILocalSymbol { Type.TypeKind: TypeKind.Delegate })
+                    EscapeDelegate(identifier, identifier);
+                return value;
+            }
 
             case InvocationExpressionSyntax invocation:
                 return EvalInvocation(invocation);
@@ -1109,16 +1101,19 @@ internal sealed class ConfigurationWalker
             case MemberBindingExpressionSyntax binding:
                 return EvalMember(binding, binding.Name.Identifier.Text, _conditionalReceiver);
 
+            // A choice gives a value the walk does not know: an object it may give is reachable where the walk does not
+            // follow it (US-5 «уход»).
             case ConditionalAccessExpressionSyntax access:
             {
                 var receiver = Eval(access.Expression);
                 var savedReceiver = _conditionalReceiver;
-                Conditionally(LinkKind.ConditionalAccess, access.WhenNotNull, () =>
+                var whenNotNull = Conditionally(LinkKind.ConditionalAccess, access.WhenNotNull, () =>
                 {
                     _conditionalReceiver = receiver;
-                    Eval(access.WhenNotNull);
+                    return Eval(access.WhenNotNull);
                 });
                 _conditionalReceiver = savedReceiver;
+                Escape([whenNotNull], access);
                 return TracedValue.Unknown;
             }
 
@@ -1127,7 +1122,10 @@ internal sealed class ConfigurationWalker
                 Eval(ternary.Condition);
                 var whenTrue = Conditionally(LinkKind.ConditionalArm, ternary.WhenTrue, () => Eval(ternary.WhenTrue));
                 var whenFalse = Conditionally(LinkKind.ConditionalArm, ternary.WhenFalse, () => Eval(ternary.WhenFalse));
-                return Equals(whenTrue, whenFalse) ? whenTrue : TracedValue.Unknown;
+                if (Equals(whenTrue, whenFalse))
+                    return whenTrue;
+                Escape([whenTrue, whenFalse], ternary);
+                return TracedValue.Unknown;
             }
 
             case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.LogicalAndExpression) || binary.IsKind(SyntaxKind.LogicalOrExpression):
@@ -1136,22 +1134,27 @@ internal sealed class ConfigurationWalker
                 return TracedValue.Unknown;
 
             case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.CoalesceExpression):
-                Eval(binary.Left);
-                Conditionally(LinkKind.CoalesceRight, binary.Right, () => Eval(binary.Right));
+            {
+                var left = Eval(binary.Left);
+                var right = Conditionally(LinkKind.CoalesceRight, binary.Right, () => Eval(binary.Right));
+                Escape([left, right], binary);
                 return TracedValue.Unknown;
+            }
 
             case SwitchExpressionSyntax switchExpression:
             {
                 Eval(switchExpression.GoverningExpression);
+                var arms = new List<TracedValue>();
                 foreach (var arm in switchExpression.Arms)
                 {
-                    Conditionally(LinkKind.SwitchArm, arm, () =>
+                    arms.Add(Conditionally(LinkKind.SwitchArm, arm, () =>
                     {
                         if (arm.WhenClause != null)
                             Eval(arm.WhenClause.Condition);
-                        Eval(arm.Expression);
-                    });
+                        return Eval(arm.Expression);
+                    }));
                 }
+                Escape(arms, switchExpression);
                 return TracedValue.Unknown;
             }
 
@@ -1166,8 +1169,10 @@ internal sealed class ConfigurationWalker
 
             default:
             {
-                // An expression the walk does not trace — an array, a collection, a tuple, an anonymous object: a value of
-                // the configuration in it is held where the walk does not follow it (Н6).
+                // An expression the walk does not trace — an array, a collection, a tuple, an anonymous object, an
+                // interpolation, an operator: a value of the configuration in it is held where the walk does not follow it
+                // (Н6), and so is an object it holds (US-5 «уход»). Only a comparison and a test of the type that declares
+                // nothing keep their operands where they are.
                 var parts = new List<TracedValue>();
                 foreach (var child in expression.ChildNodes())
                 {
@@ -1190,42 +1195,68 @@ internal sealed class ConfigurationWalker
                         case SpreadElementSyntax spread:
                             parts.Add(Eval(spread.Expression));
                             break;
+                        case InterpolationSyntax interpolation:
+                            parts.Add(Eval(interpolation.Expression));
+                            break;
                     }
                 }
-                Hide(parts);
+                if (!KeepsItsOperands(expression))
+                    Hide(parts, expression);
                 return TracedValue.Unknown;
             }
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="expression"/> leaves its operands where they are: a comparison of references, a test of the
+    /// type or of a pattern that declares no variable. Any other form the walk does not trace may keep an operand.
+    /// </summary>
+    private static bool KeepsItsOperands(ExpressionSyntax expression) => expression switch
+    {
+        BinaryExpressionSyntax binary => binary.IsKind(SyntaxKind.EqualsExpression) || binary.IsKind(SyntaxKind.NotEqualsExpression)
+                                         || binary.IsKind(SyntaxKind.IsExpression),
+        IsPatternExpressionSyntax pattern => !pattern.Pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>().Any(),
+        _ => false,
+    };
 
     private TracedValue EvalAssignment(AssignmentExpressionSyntax assignment)
     {
         if (assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression))
         {
             // The write happens only when the member is null: a field write under the condition of ??=.
-            Conditionally(LinkKind.CoalesceRight, assignment.Right, () =>
+            var written = Conditionally(LinkKind.CoalesceRight, assignment.Right, () =>
             {
-                var written = Eval(assignment.Right);
+                var right = Eval(assignment.Right);
                 if (assignment.Left is MemberAccessExpressionSyntax)
                 {
-                    WriteMember(assignment, written);
+                    WriteMember(assignment, right);
                     RecordFieldWrite(assignment, assignment.Left);
                 }
                 else if (LocalKey(assignment.Left) == null)
-                    Hide([written]);
+                    Hide([right], assignment);
+                return right;
             });
             if (LocalKey(assignment.Left) is { } coalesced)
+            {
+                // The local holds what it held or the value written, which the walk does not tell apart (US-5 «уход»).
+                Escape([written], assignment);
                 SetLocal(_frame, coalesced, ValueStore.IsStored(_frame.Env.GetValueOrDefault(coalesced))
                     ? new FailedValue(assignment, ValueFailureKind.ConditionalWrite)
                     : TracedValue.Unknown, assignment);
+            }
             return TracedValue.Unknown;
         }
 
         var value = Eval(assignment.Right);
         if (LocalKey(assignment.Left) is { } key)
         {
+            // A local function writes a variable of the body around it, which the walk does not follow there: the value
+            // goes where the walk does not follow it (US-5 «уход»).
             if (ForgetCaptured(assignment.Left))
+            {
+                Escape([value], assignment);
                 return value;
+            }
             var symbol = Model(assignment.Left.SyntaxTree)?.GetSymbolInfo(assignment.Left).Symbol;
             SetLocal(_frame, key, assignment.IsKind(SyntaxKind.SimpleAssignmentExpression)
                 ? Stored(assignment.Right, value, assignment, TypeOf(symbol))
@@ -1247,10 +1278,10 @@ internal sealed class ConfigurationWalker
         }
         else
         {
-            // A field or a property named alone, or any other target: a place the walk does not follow (Н6).
+            // A field or a property named alone, or any other target: a place the walk does not follow (Н6, US-5 «уход»).
             if (assignment.Left is not IdentifierNameSyntax)
                 Eval(assignment.Left);
-            Hide([value]);
+            Hide([value], assignment);
         }
         return value;
     }
@@ -1265,7 +1296,7 @@ internal sealed class ConfigurationWalker
             foreach (var argument in creation.ArgumentList.Arguments)
                 held.Add(Eval(argument.Expression));
         }
-        Hide(held);
+        Hide(held, creation);
 
         var type = Model(creation.SyntaxTree)?.GetTypeInfo(creation).Type as INamedTypeSymbol;
         if (ValueStore.IsTracked(creation, type))
@@ -1276,7 +1307,7 @@ internal sealed class ConfigurationWalker
             held.Clear();
             foreach (var expression in creation.Initializer.Expressions)
                 held.Add(Eval(expression is AssignmentExpressionSyntax member ? member.Right : expression));
-            Hide(held);
+            Hide(held, creation);
         }
 
         var name = type is { TypeKind: not TypeKind.Error }
@@ -1334,7 +1365,7 @@ internal sealed class ConfigurationWalker
 
         // A member of an object a delegate reads through a captured variable is read as the configuration leaves
         // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
-        var resolved = DerefOrLose(receiver);
+        var resolved = ValueStore.Deref(receiver);
         if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
             return new DeferredMemberValue(receiver, name);
         if (resolved is ReferenceValue { Object: var owner })
@@ -1359,13 +1390,21 @@ internal sealed class ConfigurationWalker
 
     private TracedValue EvalInvocation(InvocationExpressionSyntax invocation)
     {
+        // nameof runs nothing.
+        if (invocation.Expression is IdentifierNameSyntax { Identifier.Text: "nameof" } && MethodOf(invocation) == null)
+            return TracedValue.Unknown;
+
         var value = EvalCall(invocation);
 
-        // A variable passed by ref or out may hold another value after the call.
+        // A variable passed by ref or out may hold another value after the call, and what it held goes where the walk does
+        // not follow it (US-5 «уход»).
         foreach (var argument in invocation.ArgumentList.Arguments)
         {
             if (argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) || argument.RefKindKeyword.IsKind(SyntaxKind.OutKeyword))
+            {
+                Escape([ValueOfPath(argument.Expression)], invocation);
                 Forget(argument.Expression, invocation);
+            }
         }
         return value;
     }
@@ -1400,6 +1439,8 @@ internal sealed class ConfigurationWalker
         {
             if (_frames[i].Env.ContainsKey(symbol))
             {
+                // What it held may still be what it holds, through a way the walk does not follow (US-5 «уход»).
+                Escape([_frames[i].Env[symbol]], place ?? identifier);
                 SetLocal(_frames[i], symbol, ValueStore.IsStored(_frames[i].Env[symbol])
                     ? new FailedValue(place ?? identifier, ValueFailureKind.NotStraight)
                     : Typed(TracedValue.Unknown, TypeOf(symbol), identifier), place ?? identifier);
@@ -1476,13 +1517,16 @@ internal sealed class ConfigurationWalker
             return TracedValue.Unknown;
         }
 
-        // Code the tool does not read may keep what it receives anywhere (Н6).
-        Hide(invocation.ArgumentList.Arguments.Select(a => Eval(a.Expression)).ToList());
+        // Code the tool does not read may keep what it receives anywhere (Н6), and change it in any way (US-5 «уход»).
+        Hide(invocation.ArgumentList.Arguments.Select(a => Eval(a.Expression)).ToList(), invocation);
 
-        // A change of a dictionary the walk follows (the scopes of a flow); an object handed to code the tool
-        // does not read may be changed there in any way (US-5).
-        ChangeTracked(invocation, name, receiver);
-        EscapeArguments(invocation);
+        // An entry added to a dictionary the walk follows (the scopes of a flow); else the receiver, and a delegate
+        // variable the call invokes, go to code the tool does not read (US-5 «уход»).
+        if (!ChangeTracked(invocation, name))
+        {
+            Escape([receiver], invocation);
+            EscapeDelegate(invocation.Expression, invocation);
+        }
 
         if (name == ConfigurationSurface.BuildMethodName
             && receiver is ReceiverValue { Kind: ReceiverKind.ApplicationBuilder or ReceiverKind.HostBuilder or ReceiverKind.WebHostBuilder })
@@ -1818,8 +1862,13 @@ internal sealed class ConfigurationWalker
                     WalkStatements(block.Statements);
                     break;
                 case ExpressionSyntax expression:
-                    Eval(expression);
+                {
+                    // What a delegate that returns a value gives goes to the host, which the walk does not read (US-5 «уход»).
+                    var value = Eval(expression);
+                    if (Model(lambda.SyntaxTree)?.GetSymbolInfo(lambda).Symbol is not IMethodSymbol { ReturnsVoid: true })
+                        Escape([value], expression);
                     break;
+                }
             }
         }
         finally
@@ -1837,13 +1886,19 @@ internal sealed class ConfigurationWalker
         _ => [],
     };
 
-    /// <summary>Evaluates the arguments of <paramref name="invocation"/>; a lambda is not read unless <paramref name="delegates"/>.</summary>
+    /// <summary>
+    /// Evaluates the arguments of <paramref name="invocation"/>; a lambda is not read unless <paramref name="delegates"/>, and
+    /// what it captures then goes where the walk does not follow it (US-5 «уход»).
+    /// </summary>
     private void EvalArguments(InvocationExpressionSyntax invocation, bool delegates)
     {
         foreach (var argument in invocation.ArgumentList.Arguments)
         {
-            if (!delegates && ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax)
+            if (!delegates && ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax lambda)
+            {
+                EscapeDelegate(lambda, lambda);
                 continue;
+            }
             Eval(argument.Expression);
         }
     }
@@ -1955,6 +2010,9 @@ internal sealed class ConfigurationWalker
 
         var link = LinkProof.Prove(LinkKind.Call, invocation, target.BySymbol ? target.Outcome : null, target.Outcome,
             () => BindingInputAt(invocation, receiver));
+        // The receiver of an instance method is its this, which the walk does not follow (US-5 «уход»).
+        if (symbol is { IsStatic: false, IsExtensionMethod: false } || symbol == null && !target.ReceiverIsThis)
+            Escape([receiver], invocation);
         var arguments = symbol != null
             ? ArgumentValues(invocation, symbol, receiver)
             : SyntacticArgumentValues(invocation, receiver, target.ReceiverIsThis);
@@ -2044,7 +2102,7 @@ internal sealed class ConfigurationWalker
         for (var i = 0; i < arguments.Count; i++)
         {
             var argument = arguments[i];
-            var value = ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : AtTheCall(Held(argument.Expression, Eval(argument.Expression)));
+            var value = ArgumentValue(argument.Expression);
             var position = argument.NameColon is { } named
                 ? definition.Parameters.IndexOf(definition.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text)!)
                 : i + (reduced ? 1 : 0);
@@ -2053,6 +2111,20 @@ internal sealed class ConfigurationWalker
         }
 
         return position => position >= 0 && position < values.Length ? values[position] : TracedValue.Unknown;
+    }
+
+    /// <summary>
+    /// The value an argument passes to a method of the project. A lambda is a delegate the walk does not read there: what it
+    /// captures goes where the walk does not follow it (US-5 «уход»).
+    /// </summary>
+    private TracedValue ArgumentValue(ExpressionSyntax argument)
+    {
+        if (ObjectView.Strip(argument) is AnonymousFunctionExpressionSyntax lambda)
+        {
+            EscapeDelegate(lambda, lambda);
+            return TracedValue.Unknown;
+        }
+        return AtTheCall(Held(argument, Eval(argument)));
     }
 
     /// <summary>
@@ -2066,7 +2138,7 @@ internal sealed class ConfigurationWalker
         if (receiverIsThis)
             values.Add(receiver);
         foreach (var argument in invocation.ArgumentList.Arguments)
-            values.Add(ObjectView.Strip(argument.Expression) is AnonymousFunctionExpressionSyntax ? TracedValue.Unknown : AtTheCall(Held(argument.Expression, Eval(argument.Expression))));
+            values.Add(ArgumentValue(argument.Expression));
         return position => position >= 0 && position < values.Count ? values[position] : TracedValue.Unknown;
     }
 
@@ -2500,6 +2572,9 @@ internal sealed class ConfigurationWalker
         // variables keep their values, for the reading of its own code.
         if (InForeign && _foreignScope is { } scope && !InForeignScope(frame, key, scope))
             return;
+        // A value given to a variable whose values escape goes where the walk does not follow it (US-5 «уход»).
+        if (_escapingVariables.Contains(key))
+            Escape([value], place ?? frame.Body);
         frame.Env[key] = value;
         if (place != null)
             frame.LastWrite[key] = place;
@@ -2542,11 +2617,20 @@ internal sealed class ConfigurationWalker
         return Held(right, value);
     }
 
-    /// <summary>The value of a local after code that may not have run changed it from <paramref name="before"/> to <paramref name="after"/>.</summary>
-    private TracedValue ConditionalValue(object key, TracedValue? before, TracedValue after) =>
-        ValueStore.IsStored(before) || ValueStore.IsStored(after)
-            ? new FailedValue(_frame.LastWrite.GetValueOrDefault(key) ?? _frame.Body, ValueFailureKind.ConditionalWrite)
-            : TracedValue.Unknown;
+    /// <summary>
+    /// The value of a local after code that may not have run changed it from <paramref name="before"/> to <paramref name="after"/>.
+    /// An object it may hold on either path is reachable through it, which the walk does not follow (US-5 «уход»).
+    /// </summary>
+    private TracedValue ConditionalValue(object key, TracedValue? before, TracedValue after)
+    {
+        if (!ValueStore.IsStored(before) && !ValueStore.IsStored(after))
+            return TracedValue.Unknown;
+        var failure = new FailedValue(_frame.LastWrite.GetValueOrDefault(key) ?? _frame.Body, ValueFailureKind.ConditionalWrite);
+        // A local declared in that code is out of scope after it: no way through it remains.
+        if (before != null)
+            Escape([before, after], failure.Place);
+        return failure;
+    }
 
     /// <summary>
     /// The value of a variable or parameter read in a delegate of a registration from the code around it: the
@@ -2567,7 +2651,7 @@ internal sealed class ConfigurationWalker
             frame.Cells[key] = cells = [];
         if (cells.FirstOrDefault(c => c.Owner == null) is not { } cell)
         {
-            cells.Add(cell = new VariableCell(value));
+            cells.Add(cell = new VariableCell(value) { Key = key });
             _cellHomes[cell] = cells;
             _cellFrames[cell] = frame;
         }
@@ -2647,7 +2731,7 @@ internal sealed class ConfigurationWalker
             case MemberAccessExpressionSyntax member:
             {
                 var owner = ValueOfPath(member.Expression);
-                var resolved = DerefOrLose(owner);
+                var resolved = ValueStore.Deref(owner);
                 if (owner is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
                     return new DeferredMemberValue(owner, member.Name.Identifier.Text);
                 if (resolved is ReferenceValue { Object: var tracked })
@@ -2660,20 +2744,6 @@ internal sealed class ConfigurationWalker
             default:
                 return TracedValue.Unknown;
         }
-    }
-
-    /// <summary>
-    /// <paramref name="value"/> resolved (<see cref="ValueStore.Deref(TracedValue)"/>). A resolution that stops short of
-    /// the value — a way deeper than the resolution follows, or a cycle — leaves the value not computed, and what it is
-    /// cannot be told from what the way reaches: every object the start of the way reaches is held where the walk does
-    /// not follow it (Н10).
-    /// </summary>
-    private TracedValue DerefOrLose(TracedValue value)
-    {
-        var resolved = ValueStore.Deref(value, out var broken);
-        if (broken)
-            Lose(ValueStore.Reached([StartOf(value)]));
-        return resolved;
     }
 
     /// <summary>The value a way of members read through starts at: the owner of the first member on it.</summary>
@@ -2761,7 +2831,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private ReferenceValue Create(BaseObjectCreationExpressionSyntax creation)
     {
-        var tracked = new TrackedObject(creation);
+        var tracked = new TrackedObject(creation) { Serial = _objectSerial++ };
         _objects.Add(tracked);
         _created[creation] = tracked;
         var state = ObjectState.Empty;
@@ -2802,8 +2872,9 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void Write(TrackedObject tracked, ObjectState state, IReadOnlyCollection<string>? written = null)
     {
-        // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made.
-        if (_configurationEnded || InForeign)
+        // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made. An
+        // object gone where the walk does not follow it stays unknown (US-5 «уход»).
+        if (_configurationEnded || InForeign || tracked.Gone != null)
             return;
         var names = WrittenNames(tracked.State, state, tracked, written);
         _writing++;
@@ -2821,6 +2892,8 @@ internal sealed class ConfigurationWalker
     /// <summary>The write of <paramref name="state"/> into <paramref name="tracked"/>, of the members <paramref name="names"/> — all it changes when none are given.</summary>
     private void WriteNow(TrackedObject tracked, ObjectState state, List<string>? names)
     {
+        if (tracked.Gone != null)
+            return;
         names ??= WrittenNames(tracked.State, state, tracked, null);
         // The writes a body makes, kept by its summary: a replay makes them again, value equal or not (ПР-7).
         foreach (var name in names)
@@ -2972,18 +3045,19 @@ internal sealed class ConfigurationWalker
     {
         var target = (MemberAccessExpressionSyntax)assignment.Left;
         var path = ValueOfPath(target.Expression);
-        if (DerefOrLose(path) is not ReferenceValue { Object: var tracked })
+        var name = target.Name.Identifier.Text;
+        // The info of the document of a transformer is an action of the info (RecordFieldWrite), which reads the object it
+        // is given as the configuration leaves it.
+        if (ValueStore.Deref(path) is TransformedDocumentValue && name == "Info")
+            return;
+        if (ValueStore.Deref(path) is not ReferenceValue { Object: var tracked } || tracked.Gone != null)
         {
-            // A member of an object the walk does not follow, or of a type: held where the walk does not follow it (Н6), and
-            // a write of any lost object of that type (Н10).
-            Hide([value]);
-            WriteBlind(target.Expression, assignment);
+            UnplacedWrite(path, [value], assignment);
             return;
         }
         var held = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression)
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
-        var name = target.Name.Identifier.Text;
         NotePathEffect(path, tracked, [(name, assignment.Right)], entries: false, assignment);
         Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
     }
@@ -2995,7 +3069,7 @@ internal sealed class ConfigurationWalker
     private void WriteEntry(SyntaxNode place, ExpressionSyntax dictionary, ExpressionSyntax key, ExpressionSyntax written, TracedValue value)
     {
         var path = ValueOfPath(dictionary);
-        if (DerefOrLose(path) is ReferenceValue { Object: var tracked })
+        if (ValueStore.Deref(path) is ReferenceValue { Object: var tracked } && tracked.Gone == null)
         {
             NotePathEffect(path, tracked, [], entries: true, place);
             var keyValue = Held(key, ValueOfPath(key));
@@ -3006,15 +3080,13 @@ internal sealed class ConfigurationWalker
         if (dictionary is MemberAccessExpressionSyntax member
             && ValueOfPath(member.Expression) is var ownerPath
             && ValueStore.Deref(ownerPath) is ReferenceValue { Object: var owner }
-            && owner.State.Member(member.Name.Identifier.Text) == null)
+            && owner.Gone == null && owner.State.Member(member.Name.Identifier.Text) == null)
         {
             NotePathEffect(ownerPath, owner, [(member.Name.Identifier.Text, written)], entries: false, place);
             Write(owner, owner.State.With(member.Name.Identifier.Text, new FailedValue(place, ValueFailureKind.NotStraight), place, written));
         }
-        // An entry of a dictionary the walk does not follow: held where the walk does not follow it (Н6), and a write of any
-        // lost dictionary of that type (Н10).
-        Hide([value, ValueOfPath(key)]);
-        WriteBlind(dictionary, place);
+        // An entry of a dictionary the walk does not follow there.
+        UnplacedWrite(path, [value, ValueOfPath(key)], place);
     }
 
     private void WriteEntry(AssignmentExpressionSyntax assignment, ElementAccessExpressionSyntax element, TracedValue value)
@@ -3024,211 +3096,113 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A call on a dictionary the walk follows: <c>Add(key, value)</c> adds an entry; any other change leaves
-    /// the entries unknown.
+    /// <c>Add(key, value)</c> on a dictionary the walk follows: an entry added. Returns whether the call was one; any other
+    /// call on the dictionary is code the tool does not read.
     /// </summary>
-    private void ChangeTracked(InvocationExpressionSyntax invocation, string? name, TracedValue receiver)
+    private bool ChangeTracked(InvocationExpressionSyntax invocation, string? name)
     {
-        if (invocation.Expression is not MemberAccessExpressionSyntax access)
-            return;
-        if (name == "Add" && invocation.ArgumentList.Arguments is [var key, var value])
-        {
-            WriteEntry(invocation, access.Expression, key.Expression, value.Expression, ValueOfPath(value.Expression));
-            return;
-        }
-
-        if (name is not ("Remove" or "Clear" or "TryAdd"))
-            return;
-        if (DerefOrLose(receiver) is ReferenceValue { Object: var tracked })
-        {
-            NotePathEffect(receiver, tracked, [], entries: true, invocation);
-            Write(tracked, tracked.State.WithEntriesFailed(new FailedValue(invocation, ValueFailureKind.NotStraight)));
-        }
-        else
-        {
-            // A change of a dictionary the walk does not follow there: of any lost dictionary of that type (Н10).
-            WriteBlind(access.Expression, invocation);
-        }
+        if (invocation.Expression is not MemberAccessExpressionSyntax access || name != "Add"
+            || invocation.ArgumentList.Arguments is not [var key, var value])
+            return false;
+        WriteEntry(invocation, access.Expression, key.Expression, value.Expression, ValueOfPath(value.Expression));
+        return true;
     }
 
     /// <summary>
-    /// The objects the walk follows that <paramref name="invocation"/> hands to code the tool does not read, with
-    /// every object they hold: what that code does to them is not known (US-5, «отказ»).
+    /// A write the walk cannot place: of a member or an entry of an object it does not follow there, or of one gone where it
+    /// does not follow it. What it writes is held where the walk does not follow it (Н6, US-5 «уход»). A way of members
+    /// read through a captured variable that the walk does not resolve leads to an object of what its start reaches: each
+    /// of them goes there too.
+    /// </summary>
+    private void UnplacedWrite(TracedValue path, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
+    {
+        Hide(written, place);
+        if (path is DeferredMemberValue or FrozenMemberValue)
+            Escape([StartOf(path)], place);
+    }
+
+    /// <summary>
+    /// The objects the walk follows that <paramref name="invocation"/> hands to code the tool does not read, with every object
+    /// they hold, and the delegates it hands there with what they capture (US-5 «уход»).
     /// </summary>
     private void EscapeArguments(InvocationExpressionSyntax invocation)
     {
-        // An object goes there as an argument, or in what a delegate it is handed captures.
-        var handed = invocation.ArgumentList.Arguments
-            .SelectMany(a => DelegateOf(a.Expression) is { } lambda ? CapturedBy(lambda)
-                : LocalFunctionOf(a.Expression) is { } function ? CapturedThrough(function)
-                : Enumerable.Repeat(ValueOfPath(a.Expression), 1))
-            .Where(v => ValueStore.Deref(v) is ReferenceValue).ToList();
-        // An argument the walk does not resolve to an object, of a type that may hold one, may hold any lost object: that
-        // code may change it there (Н10).
-        if (invocation.ArgumentList.Arguments.Any(a => DelegateOf(a.Expression) == null && LocalFunctionOf(a.Expression) == null
-                && DerefOrLose(ValueOfPath(a.Expression)) is not ReferenceValue
-                && CouldHold(Model(a.SyntaxTree)?.GetTypeInfo(a.Expression).Type)))
-            EscapeLost(_ => true, invocation);
-        if (handed.Count == 0)
-            return;
-        // What it is handed, it may keep and give back anywhere (Н10).
-        Lose(ValueStore.Reached(handed));
-        var failure = new FailedValue(invocation, ValueFailureKind.Escaped);
-        // A path at any depth of what it hands may lead elsewhere when a delegate runs (Н3, Н6).
-        foreach (var value in handed.Concat(ValueStore.Reached(handed).SelectMany(o => ValuesOf(o.State))).ToList())
-            NoteEscapeThroughPath(value, invocation);
-        foreach (var tracked in ValueStore.Reached(handed).ToList())
-            Write(tracked, tracked.State.Escaped(failure));
+        foreach (var argument in invocation.ArgumentList.Arguments)
+        {
+            EscapeDelegate(argument.Expression, invocation);
+            Escape([ValueOfPath(argument.Expression)], invocation);
+        }
     }
 
     /// <summary>
     /// <paramref name="values"/> are held where the walk does not follow them (Н6): every value of the configuration among
-    /// them, or in an object they reach, is one a body the walk does not read may read.
+    /// them, or in an object they reach, is one a body the walk does not read may read; and every object they reach goes
+    /// where the walk does not follow it (US-5 «уход»).
     /// </summary>
-    private void Hide(IReadOnlyCollection<TracedValue> values)
+    private void Hide(IReadOnlyCollection<TracedValue> values, SyntaxNode place)
     {
         if (values.Count == 0)
             return;
         var reached = ValueStore.Reached(values).ToList();
         foreach (var value in values.Concat(reached.SelectMany(o => ValuesOf(o.State))).Select(ValueStore.Deref))
         {
-            if (!IsConfigurationValue(value) && value is not TransformedDocumentValue)
-                continue;
-            TouchHidden();
-            if (!_hidden.Contains(value))
-            {
+            if ((IsConfigurationValue(value) || value is TransformedDocumentValue) && !_hidden.Contains(value))
                 _hidden.Add(value);
-                _hiddenVersion++;
-            }
         }
-        // And every object the walk follows among them, or that one of them reaches, is lost (Н10).
-        Lose(reached);
-    }
-
-    /// <summary><paramref name="objects"/> are held where the walk does not follow them (Н10).</summary>
-    private void Lose(IEnumerable<TrackedObject> objects)
-    {
-        foreach (var tracked in objects)
-        {
-            TouchHidden();
-            if (_lostSet.Add(tracked))
-            {
-                _lost.Add(tracked);
-                _hiddenVersion++;
-            }
-        }
+        Escape(values, place);
     }
 
     /// <summary>
-    /// A write the walk cannot place (Н10): of a member or an entry of <paramref name="receiver"/>, whose object the walk
-    /// does not follow there. It may be a write of any lost object of the type of the receiver, or of an object one of
-    /// them reaches: each of them goes to code the tool does not read at <paramref name="place"/> — and, in a delegate
-    /// of a registration, so does every such object lost before the walk ends.
+    /// Every object <paramref name="values"/> reach — through their members and entries, a captured variable, a member read
+    /// through one — goes where the walk does not follow it at <paramref name="place"/> (US-5 «уход»): from there to the
+    /// end of the extraction nothing of it is known. A captured variable on the way escapes every later value it gets: what
+    /// it holds when a delegate runs is what went there. Nothing goes anywhere from code that runs only for other options or
+    /// after the configuration (ПР-5, ПР-7).
     /// </summary>
-    private void WriteBlind(ExpressionSyntax receiver, SyntaxNode place)
+    private void Escape(IEnumerable<TracedValue> values, SyntaxNode place)
     {
-        var type = Model(receiver.SyntaxTree)?.GetTypeInfo(receiver).Type;
-        if (!CouldBeTracked(type))
-            return;
-        EscapeLost(o => MayBe(o, type), place);
-    }
-
-    /// <summary>
-    /// Every lost object <paramref name="may"/> admits, and every object one reaches, goes to code the tool does not read at
-    /// <paramref name="place"/> (Н10); in a delegate of a registration, also every one lost later (<see cref="RefuseBlind"/>).
-    /// </summary>
-    private void EscapeLost(Func<TrackedObject, bool> may, SyntaxNode place)
-    {
-        TouchHidden();
-        // Code that runs only for other options, or after the configuration, writes nothing of the host's (ПР-5).
         if (_configurationEnded || InForeign)
             return;
-        var failure = new FailedValue(place, ValueFailureKind.Escaped);
-        if (_hostDelegates.Count > 0)
-            _blindInDelegates.Add((may, failure));
-        if (_lost.Count == 0)
-            return;
-        foreach (var tracked in ValueStore.Reached(_lost.Select(o => (TracedValue)new ReferenceValue(o))).Where(may).ToList())
-            Write(tracked, tracked.State.Escaped(failure));
-    }
-
-    /// <summary>
-    /// The writes delegates made that the walk could not place, against the objects lost by the end of the walk (Н10): a
-    /// delegate runs after the configuration, when they are all lost.
-    /// </summary>
-    private void RefuseBlind()
-    {
-        if (_blindInDelegates.Count == 0 || _lost.Count == 0)
-            return;
-        var lost = ValueStore.Reached(_lost.Select(o => (TracedValue)new ReferenceValue(o))).ToList();
-        foreach (var (may, failure) in _blindInDelegates)
+        FailedValue? failure = null;
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<TracedValue>(values);
+        while (pending.TryPop(out var value))
         {
-            foreach (var tracked in lost.Where(may))
+            if (!seen.Add(value))
+                continue;
+            switch (value)
             {
-                tracked.State = tracked.State.Escaped(failure);
-                tracked.RefuseAll(failure);
+                case CapturedValue { Cell: var cell }:
+                    if (cell.Key != null)
+                        _escapingVariables.Add(cell.Key);
+                    pending.Push(cell.Value);
+                    break;
+                case DeferredMemberValue or FrozenMemberValue:
+                    pending.Push(ValueStore.Deref(value));
+                    break;
+                case ReferenceValue { Object: var tracked } when seen.Add(tracked):
+                    foreach (var held in ValuesOf(tracked.State))
+                        pending.Push(held);
+                    tracked.Escape(failure ??= new FailedValue(place, ValueFailureKind.Escaped));
+                    break;
             }
         }
     }
 
     /// <summary>
-    /// Whether a value of the static type <paramref name="type"/> may be an object the walk follows (US-5): a type of its
-    /// names or one derived from it, any type, or an interface such an object may implement — of the project, of the
-    /// document model, of the collections.
+    /// The delegate <paramref name="expression"/> is, when the walk does not read it there — a lambda, a local function, a
+    /// delegate variable with one value: every variable it captures escapes, with every value it gets later (US-5 «уход»).
     /// </summary>
-    private static bool CouldBeTracked(ITypeSymbol? type)
+    private void EscapeDelegate(ExpressionSyntax expression, SyntaxNode place)
     {
-        if (type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic or TypeKind.TypeParameter } || type.SpecialType == SpecialType.System_Object)
-            return true;
-        if (type.TypeKind == TypeKind.Interface)
+        IReadOnlyList<ISymbol> symbols = DelegateOf(expression) is { } lambda ? CapturedBy(lambda)
+            : LocalFunctionOf(expression) is { } function ? CapturesOf(function).Symbols
+            : [];
+        foreach (var symbol in symbols)
         {
-            var space = type.ContainingNamespace?.ToDisplayString() ?? string.Empty;
-            return type.Locations.Any(l => l.IsInSource)
-                || space.StartsWith("Microsoft.OpenApi", StringComparison.Ordinal)
-                || space.StartsWith("System.Collections", StringComparison.Ordinal);
+            _escapingVariables.Add(symbol);
+            Escape([CapturedLocal(symbol)], place);
         }
-        for (var current = type; current != null; current = current.BaseType)
-        {
-            if (ValueStore.IsTrackedType(current))
-                return true;
-        }
-        return false;
-    }
-
-    /// <summary>Whether a value of the static type <paramref name="type"/> may hold an object the walk follows, at any depth.</summary>
-    private static bool CouldHold(ITypeSymbol? type, int depth = 0)
-    {
-        if (CouldBeTracked(type) || depth > 8)
-            return true;
-        return type switch
-        {
-            { IsAnonymousType: true } => true,
-            { SpecialType: not SpecialType.None } => false,
-            { TypeKind: TypeKind.Delegate or TypeKind.Enum } => false,
-            IArrayTypeSymbol array => CouldHold(array.ElementType, depth + 1),
-            INamedTypeSymbol named when named.Locations.Any(l => l.IsInSource) => true,
-            INamedTypeSymbol named => named.TypeArguments.Any(t => CouldHold(t, depth + 1)),
-            _ => true,
-        };
-    }
-
-    /// <summary>Whether <paramref name="tracked"/> may be a value of the static type <paramref name="type"/>.</summary>
-    private bool MayBe(TrackedObject tracked, ITypeSymbol? type)
-    {
-        if (!CouldBeTracked(type))
-            return false;
-        if (type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic or TypeKind.TypeParameter } || type.SpecialType == SpecialType.System_Object)
-            return true;
-        if (tracked.Creation is not { } creation || Model(creation.SyntaxTree)?.GetTypeInfo(creation).Type is not INamedTypeSymbol { TypeKind: not TypeKind.Error } own)
-            return true;
-        if (type.TypeKind == TypeKind.Interface)
-            return own.AllInterfaces.Any(i => SymbolEqualityComparer.Default.Equals(i.OriginalDefinition, type.OriginalDefinition));
-        for (ITypeSymbol? current = own; current != null; current = current.BaseType)
-        {
-            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, type.OriginalDefinition))
-                return true;
-        }
-        return false;
     }
 
     /// <summary>An object a delegate hands to code the tool does not read through a path (Н3).</summary>
@@ -3318,7 +3292,7 @@ internal sealed class ConfigurationWalker
         {
             var escaped = new FailedValue(effect.Place, ValueFailureKind.Escaped);
             var handed = end != null ? ValueStore.Reached(new TracedValue[] { new ReferenceValue(end) }).Prepend(effect.Object).ToList() : _objects.ToList();
-            foreach (var tracked in handed)
+            foreach (var tracked in handed.Where(o => o.Gone == null))
             {
                 tracked.State = tracked.State.Escaped(escaped);
                 tracked.RefuseAll(escaped);
@@ -3327,7 +3301,7 @@ internal sealed class ConfigurationWalker
         }
         var failure = new FailedValue(effect.Place, ValueFailureKind.NotStraight);
         var written = end != null ? new List<TrackedObject> { effect.Object, end } : _objects.ToList();
-        foreach (var tracked in written)
+        foreach (var tracked in written.Where(o => o.Gone == null))
         {
             var state = tracked.State;
             foreach (var (name, expression) in effect.Members)
@@ -3351,27 +3325,26 @@ internal sealed class ConfigurationWalker
     };
 
     /// <summary>
-    /// The values of the variables <paramref name="lambda"/> reads from the code around it, directly or through a
-    /// local function it calls.
+    /// The variables <paramref name="lambda"/> reads or writes from the code around it, directly or through a local function
+    /// it calls.
     /// </summary>
-    private IEnumerable<TracedValue> CapturedBy(AnonymousFunctionExpressionSyntax lambda)
+    private List<ISymbol> CapturedBy(AnonymousFunctionExpressionSyntax lambda)
     {
         var model = Model(lambda.SyntaxTree);
+        var symbols = new List<ISymbol>();
         foreach (var name in lambda.Body.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
         {
             if (model?.GetSymbolInfo(name).Symbol is not { } symbol)
                 continue;
-            if (LocalFunctionBody(symbol) is { } body)
-            {
-                foreach (var captured in CapturedThrough(body))
-                    yield return captured;
-                continue;
-            }
-            if (name is not IdentifierNameSyntax identifier || symbol is not (ILocalSymbol or IParameterSymbol)
-                || symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span)))
-                continue;
-            yield return Lookup(identifier);
+            IReadOnlyList<ISymbol> captured = LocalFunctionBody(symbol) is { } body
+                ? CapturesOf(body).Symbols
+                : name is IdentifierNameSyntax && symbol is ILocalSymbol or IParameterSymbol
+                  && !symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span))
+                    ? [symbol]
+                    : [];
+            symbols.AddRange(captured.Where(c => !symbols.Contains(c, SymbolEqualityComparer.Default)));
         }
+        return symbols;
     }
 
     /// <summary>The body of the local function <paramref name="symbol"/> names, or <see langword="null"/>.</summary>
@@ -3387,9 +3360,6 @@ internal sealed class ConfigurationWalker
             ? (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is { } symbol ? LocalFunctionBody(symbol) : null
             : null;
 
-    /// <summary>The values of the variables a local function reads from around it, through every local function it calls.</summary>
-    private IEnumerable<TracedValue> CapturedThrough(SyntaxNode body) => CapturesOf(body).Symbols.Select(CapturedLocal);
-
     /// <summary>The state of every object the walk follows, before code that may not run.</summary>
     private List<(TrackedObject Object, ObjectState State)> Snapshot() => _objects.Select(o => (o, o.State)).ToList();
 
@@ -3398,7 +3368,8 @@ internal sealed class ConfigurationWalker
     {
         foreach (var (tracked, state) in before)
         {
-            if (!ReferenceEquals(tracked.State, state))
+            // An object gone where the walk does not follow it stays so on every path (US-5 «уход»).
+            if (tracked.Gone == null && !ReferenceEquals(tracked.State, state))
                 tracked.State = state.Conditionally(tracked.State);
         }
     }
@@ -3609,11 +3580,8 @@ internal sealed class ConfigurationWalker
         /// </summary>
         public HashSet<TracedValue> WritePaths { get; } = [];
 
-        /// <summary>
-        /// Whether it, or a body it called, read or added to the values held where the walk does not follow them or the lost
-        /// objects (Н6, Н10, П2).
-        /// </summary>
-        public bool Hidden { get; set; }
+        /// <summary>Whether a call past the bound stands in it, or in a body it called (П2): it is not kept as a summary.</summary>
+        public bool NotFollowedInside { get; set; }
     }
 
     /// <summary>
@@ -3646,12 +3614,6 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The paths of the writes made through a path in it, at every depth of its calls (Н3, Н9).</summary>
         public ImmutableArray<TracedValue> WritePaths { get; init; } = [];
-
-        /// <summary>
-        /// The count of the values held where the walk does not follow them and of the lost objects its walk read or added to
-        /// (<see cref="_hiddenVersion"/>), or <see langword="null"/> when it did neither (П2).
-        /// </summary>
-        public long? HiddenAt { get; init; }
     }
 
     /// <summary>
