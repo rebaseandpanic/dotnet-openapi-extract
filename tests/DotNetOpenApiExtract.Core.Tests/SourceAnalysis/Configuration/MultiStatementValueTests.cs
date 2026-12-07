@@ -1346,6 +1346,28 @@ public class MultiStatementValueTests
             """,
             "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "group of an instance method of the object as a delegate",
+            """
+            var scopes = new Dictionary<string, string> { ["read"] = "Read access" };
+            Action clear = scopes.Clear; // MARK
+            clear();
+            builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.OAuth2,
+                Flows = new OpenApiOAuthFlows
+                {
+                    Implicit = new OpenApiOAuthFlow
+                    {
+                        AuthorizationUrl = new Uri("https://login.example.com/authorize"),
+                        Scopes = scopes
+                    }
+                }
+            }));
+            builder.Build().Run();
+            """,
+            "/components/securitySchemes/OAuth", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic
+        },
     };
 
     [Theory]

@@ -897,7 +897,15 @@ internal sealed class ConfigurationWalker
                 return EvalInvocation(invocation);
 
             case MemberAccessExpressionSyntax member:
-                return EvalMemberAccess(member, Eval(member.Expression));
+            {
+                var receiver = Eval(member.Expression);
+                // A group of an instance method as a value: the delegate holds its receiver, and runs code the walk does
+                // not read on that receiver (US-5 «уход»).
+                if (Model(member.SyntaxTree)?.GetSymbolInfo(member) is { } group
+                    && (group.Symbol ?? group.CandidateSymbols.FirstOrDefault()) is IMethodSymbol { IsStatic: false })
+                    Escape([receiver], member);
+                return EvalMemberAccess(member, receiver);
+            }
 
             case MemberBindingExpressionSyntax binding:
                 return EvalMember(binding, binding.Name.Identifier.Text, _conditionalReceiver);
