@@ -1017,13 +1017,15 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// Whether <paramref name="expression"/> leaves its operands where they are: a comparison of references, a test of the
-    /// type or of a pattern that declares no variable. Any other form the walk does not trace may keep an operand.
+    /// Whether <paramref name="expression"/> leaves its operands where they are: a comparison the compiler proves built in, a
+    /// test of the type or of a pattern that declares no variable. Any other form the walk does not trace may keep an
+    /// operand: an operator of the project or of another assembly runs code on it.
     /// </summary>
-    private static bool KeepsItsOperands(ExpressionSyntax expression) => expression switch
+    private bool KeepsItsOperands(ExpressionSyntax expression) => expression switch
     {
-        BinaryExpressionSyntax binary => binary.IsKind(SyntaxKind.EqualsExpression) || binary.IsKind(SyntaxKind.NotEqualsExpression)
-                                         || binary.IsKind(SyntaxKind.IsExpression),
+        BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.EqualsExpression) || binary.IsKind(SyntaxKind.NotEqualsExpression) =>
+            Model(binary.SyntaxTree)?.GetSymbolInfo(binary).Symbol is IMethodSymbol { MethodKind: MethodKind.BuiltinOperator },
+        BinaryExpressionSyntax binary => binary.IsKind(SyntaxKind.IsExpression),
         IsPatternExpressionSyntax pattern => !pattern.Pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>().Any(),
         _ => false,
     };

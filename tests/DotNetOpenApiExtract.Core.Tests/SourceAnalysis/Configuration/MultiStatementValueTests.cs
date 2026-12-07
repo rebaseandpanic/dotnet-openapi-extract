@@ -1383,6 +1383,29 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "operand of an operator of the project",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            _ = new Probe() == info; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            sealed class Probe
+            {
+                public static bool operator ==(Probe probe, OpenApiInfo info)
+                {
+                    info.Title = "Changed";
+                    return true;
+                }
+
+                public static bool operator !=(Probe probe, OpenApiInfo info) => !(probe == info);
+                public override bool Equals(object? other) => ReferenceEquals(this, other);
+                public override int GetHashCode() => base.GetHashCode();
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]
