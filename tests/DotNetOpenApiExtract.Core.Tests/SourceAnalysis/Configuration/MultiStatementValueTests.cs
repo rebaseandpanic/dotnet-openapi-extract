@@ -1180,11 +1180,11 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        // The name the tool gives a contact without one: the name of the assembly. Neither the email nor the address
-        // written again comes from the source.
+        // The name the tool gives a contact without one: the name of the assembly. The fixture gives no email and no
+        // address, from the build or a flag: neither is in the document.
         TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
-        TraceBuild.Text(document, "/info/contact/email").Should().NotBe("team@example.com");
-        TraceBuild.Text(document, "/info/contact/url").Should().NotBe("https://example.com/team");
+        TraceBuild.At(document, "/info/contact/email").Should().BeNull();
+        TraceBuild.At(document, "/info/contact/url").Should().BeNull();
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
         warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
         warning.Subjects.Should().Contain("--contact-name").And.Contain("--contact-email").And.Contain("--contact-url");
