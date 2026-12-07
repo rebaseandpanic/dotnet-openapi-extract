@@ -1909,6 +1909,9 @@ internal sealed class ConfigurationWalker
                 : i + (reduced ? 1 : 0);
             if (position >= 0 && position < values.Length && !definition.Parameters[position].IsParams)
                 values[position] = value;
+            else
+                // An argument of params goes into an array the walk does not follow (US-5 «уход»).
+                Escape([value], invocation);
         }
 
         return position => position >= 0 && position < values.Length ? values[position] : TracedValue.Unknown;

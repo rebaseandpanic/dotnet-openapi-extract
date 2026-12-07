@@ -1271,6 +1271,49 @@ public class MultiStatementValueTests
         TraceBuild.SchemeNames(document).Should().Equal(["Control"], form);
     }
 
+    /// <summary>
+    /// More ways a reference to an object of several statements leaves what the walk follows (US-5 «уход»): the
+    /// configuration after the header, the pointer of a field the escape leaves unknown, the value the tool gives it
+    /// (none: absent), and the code of the warning at the escape.
+    /// </summary>
+    public static TheoryData<string, string, string, string?, string> MoreEscapes => new()
+    {
+        {
+            "expanded params of a method of the project",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Docs.Rename(info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Rename(params OpenApiInfo[] items) => items[0].Title = "Changed";
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(MoreEscapes))]
+    public void ObjectThatEscapesThroughAnotherForm_IsUnknown_WithTheWarningOfItsAreaAtTheEscape(
+        string form, string body, string pointer, string? fallback, string code)
+    {
+        // US-5 «уход»: the field the escape touches is not from the source — the value of the tool, or absent — with the
+        // warning of its area at the escape.
+        var program = ProgramHeader + body;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        if (fallback == null)
+            TraceBuild.At(document, pointer).Should().BeNull(form + ": " + TraceBuild.Seen(diagnostics));
+        else
+            TraceBuild.Text(document, pointer).Should().Be(fallback, form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == code && d.SourceLocation == ProgramLine(program, "// MARK"),
+            form + ": " + TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================
