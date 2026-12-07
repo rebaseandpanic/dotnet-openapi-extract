@@ -1180,11 +1180,14 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        // The name the tool gives a contact without one: the name of the assembly.
+        // The name the tool gives a contact without one: the name of the assembly. Neither the email nor the address
+        // written again comes from the source.
         TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
+        TraceBuild.Text(document, "/info/contact/email").Should().NotBe("team@example.com");
+        TraceBuild.Text(document, "/info/contact/url").Should().NotBe("https://example.com/team");
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
         warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
-        warning.Subjects.Should().Contain("--contact-name");
+        warning.Subjects.Should().Contain("--contact-name").And.Contain("--contact-email").And.Contain("--contact-url");
     }
 
     [Fact]
@@ -1243,8 +1246,9 @@ public class MultiStatementValueTests
     [MemberData(nameof(Escapes))]
     public void ObjectThatEscapes_IsUnknownForGood_WithTheWarningOfInfoAtTheEscape_AndAnotherObjectStaysComputed(string form, string escape, string after)
     {
-        // US-5 «уход»: from the escape on, nothing of info comes from the source — the title is the one of the assembly,
-        // though written again after the escape — with the warning of info at the escape. control, reached only through
+        // US-5 «уход»: from the escape on, nothing of info comes from the source — the title is the one of the assembly and
+        // the version the one of the tool, though both are written again after the escape — with the warning of info at
+        // the escape. control, reached only through
         // locals, stays computed, also after a call that receives an object of its own.
         var program = ProgramHeader + """
             var info = new OpenApiInfo { Title = "Before", Version = "1" };
@@ -1253,6 +1257,7 @@ public class MultiStatementValueTests
             """ + escape + """
 
             info.Title = "Again";
+            info.Version = "2";
             Console.WriteLine(new { Environment = "Dev" });
             builder.Services.AddSwaggerGen(c =>
             {
@@ -1266,6 +1271,7 @@ public class MultiStatementValueTests
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
         TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", form);
+        TraceBuild.Text(document, "/info/version").Should().Be("v1", form);
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
             form + ": " + TraceBuild.Seen(diagnostics));
         TraceBuild.SchemeNames(document).Should().Equal(["Control"], form);
