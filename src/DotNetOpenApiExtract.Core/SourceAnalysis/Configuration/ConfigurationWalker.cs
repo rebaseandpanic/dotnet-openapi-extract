@@ -76,28 +76,17 @@ internal sealed class ConfigurationWalker
     private readonly List<HostDelegate> _hostDelegates = [];
 
     /// <summary>
-    /// A delegate of a registration being read, the body it is read in, and what it has written so far: the members of
-    /// objects and the captured variables, which a call in it after the write sees in the value the delegate gave.
+    /// A delegate of a registration being read, the body it is read in, and the serial of the first object created in it: an
+    /// object created before it is one it reaches only through what it captures.
     /// </summary>
-    private sealed class HostDelegate(AnonymousFunctionExpressionSyntax lambda, int frame)
+    private sealed class HostDelegate(AnonymousFunctionExpressionSyntax lambda, int frame, long objects)
     {
         public AnonymousFunctionExpressionSyntax Lambda { get; } = lambda;
 
         public int Frame { get; } = frame;
 
-        /// <summary>The members of objects the delegate has written, by any write: its own, a method it calls, a replay.</summary>
-        public HashSet<(TrackedObject Object, string Member)> Members { get; } = [];
-
-        public HashSet<VariableCell> Variables { get; } = new(ReferenceEqualityComparer.Instance);
+        public long Objects { get; } = objects;
     }
-
-    /// <summary>
-    /// The cells of members taken at a call in a delegate, by the member. A cell reads the member as the configuration
-    /// leaves the object until a write of a delegate, which runs after the call, freezes it at the value before that
-    /// write; a write of the configuration then reaches it, and code that may not run makes a cell it changed not
-    /// computed (<see cref="NoteWrite"/>, <see cref="ConditionalizePinned"/>).
-    /// </summary>
-    private readonly Dictionary<(TrackedObject Object, string Member), List<VariableCell>> _pinnedMembers = [];
 
     /// <summary>The number of frames created so far.</summary>
     private long _frameSerial;
@@ -107,25 +96,9 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// The cells each traced body holds that its walk did not make (Л2, Н2): the cells of variables of the frames around it,
-    /// the cells taken at calls in a delegate, and the cells its key was given — which its caller proves again.
+    /// and the cells its key was given — which its caller proves again.
     /// </summary>
     private readonly Dictionary<TracedBody, ImmutableHashSet<VariableCell>> _freeCells = new(ReferenceEqualityComparer.Instance);
-
-    /// <summary>
-    /// A write a delegate of a registration makes through a path (Н3): through a captured variable, or a member read through
-    /// one. <paramref name="Members"/> are the members it wrote, <paramref name="Entries"/> whether it changed the entries;
-    /// neither — the object went to code the tool does not read.
-    /// </summary>
-    private sealed record PathEffect(TracedValue Path, TrackedObject Object, IReadOnlyList<(string Name, ExpressionSyntax Written)> Members, bool Entries, SyntaxNode Place);
-
-    /// <summary>The writes delegates made through a path, checked when the walk ends (Н3).</summary>
-    private readonly List<PathEffect> _pathEffects = [];
-
-    /// <summary>The members a write through a path wrote (Н7).</summary>
-    private readonly HashSet<(TrackedObject Object, string Member)> _pathWritten = [];
-
-    /// <summary>The objects a delegate handed through a path to code the tool does not read (Н7).</summary>
-    private readonly HashSet<TrackedObject> _pathEscaped = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// The values of the configuration held where the walk does not follow them (Н6): a body the walk does not read may
@@ -142,11 +115,14 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private readonly HashSet<object> _escapingVariables = new(KeyComparer.Instance);
 
+    /// <summary>
+    /// The variables a delegate of a registration wrote from the code around it (US-5 «уход»): the delegate runs after the
+    /// configuration, and its writes are not modeled — every value of the variable from that write on is not known.
+    /// </summary>
+    private readonly Dictionary<object, FailedValue> _writtenByDelegates = new(KeyComparer.Instance);
+
     /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
     private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
-
-    /// <summary>The cells of each captured variable, by cell: a pinned cell joins the cells of its variable.</summary>
-    private readonly Dictionary<VariableCell, List<VariableCell>> _cellHomes = new(ReferenceEqualityComparer.Instance);
 
     private Frame _frame = null!;
     private ImmutableList<ConfigurationLink> _links = ImmutableList<ConfigurationLink>.Empty;
@@ -196,7 +172,6 @@ internal sealed class ConfigurationWalker
 
         var walker = new ConfigurationWalker(context);
         var root = walker.WalkEntryPoint(entryPoint);
-        walker.CheckPathEffects();
         return new ConfigurationTrace(root, walker._attributedInputs.Distinct(StringComparer.Ordinal).ToList(), walker._reached, walker._compilation);
     }
 
@@ -393,33 +368,28 @@ internal sealed class ConfigurationWalker
             HandedStates = [.. handed.Select(o => (o, o.State))],
             HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
             Cut = cuts,
-            WritePaths = [.. frame.WritePaths],
         };
         // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
         // proved for that call only: this body holds them too, and its caller proves them again with its own key.
         var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
-                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State)))
-                .Concat(frame.WritePaths));
+                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))));
         var held = holdings.Cells
             .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
             .Where(c => !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
             .ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
         _freeCells[summary.Body] = held;
-        // Of them, the ones its own key does not prove: a cell taken at a call is taken anew at each call — such a summary
-        // is not replayed; a cell of a frame around it is the same where that frame is on the path.
+        // Of them, the ones its own key does not prove: a cell of a frame around it is the same where that frame is on the
+        // path.
         var free = held.Where(c => !keyCells.Contains(c)).ToImmutableHashSet<VariableCell>(ReferenceEqualityComparer.Instance);
         // Cells it holds past what the gathering visits, here or in a body it calls, are not known to be proved: no
         // replay of it nor of a body that calls it (Н1).
         if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
             _partlyGathered.Add(summary.Body);
-        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(c => c.Owner == null && _cellFrames.ContainsKey(c))
+        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(_cellFrames.ContainsKey)
             // A call past the bound in it read the values held where the walk does not follow them, which grow: the next
             // call may find more (П2).
-            && !frame.NotFollowedInside
-            // A replay hands a fresh copy of an object it creates, while a write through a path in it stays a write of the
-            // object of the first walk, which the check at the end of the walk refuses: the copy would keep the write (П3).
-            && !(handed.Count > 0 && frame.WritePaths.Count > 0);
+            && !frame.NotFollowedInside;
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
@@ -431,10 +401,7 @@ internal sealed class ConfigurationWalker
             // and captures reach, and no action of it shows one of them: the views of its actions are shared by
             // every replay, and an object they show is the object of the first walk.
             var given = reached.ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-            // A write through a path made in it is checked, when the walk ends, against the path and the object of this walk
-            // (Н3): a replay with the same key writes the same object through the same path, which that check covers; a
-            // replay of the shape writes other objects, which it does not.
-            if (effects.All(e => given.Contains(e.Object)) && frame.WritePaths.Count == 0
+            if (effects.All(e => given.Contains(e.Object))
                 && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
                 _shapes[shape] = summary with { Objects = reached };
         }
@@ -468,11 +435,6 @@ internal sealed class ConfigurationWalker
                 objects[summary.Objects[i]] = reached[i];
         }
 
-        // A write through a path the body made is made again on every frame on the path, as the write itself is (Н9): none of
-        // them is replayed for other objects, and each holds the cells of those paths.
-        foreach (var frame in _frames)
-            frame.WritePaths.UnionWith(summary.WritePaths);
-
         FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
         if (summary.Handed.Count > 0 && failed == null)
         {
@@ -488,7 +450,7 @@ internal sealed class ConfigurationWalker
         {
             ReferenceValue { Object: var o } when failed != null && summary.Handed.Contains(o) => failed,
             ReferenceValue { Object: var o } when objects.TryGetValue(o, out var mapped) => new ReferenceValue(mapped),
-            CapturedValue or DeferredMemberValue or FrozenMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
+            CapturedValue or DeferredMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
             _ => value,
         };
 
@@ -530,10 +492,6 @@ internal sealed class ConfigurationWalker
                     break;
                 case DeferredMemberValue deferred:
                     value = deferred.Owner;
-                    break;
-                case FrozenMemberValue frozen:
-                    yield return frozen.Value;
-                    value = frozen.Path.Owner;
                     break;
                 default:
                     yield break;
@@ -641,9 +599,6 @@ internal sealed class ConfigurationWalker
             _links = saved;
         }
 
-        // A path at any depth of what it receives may lead elsewhere when a delegate runs (Н3, Н6).
-        foreach (var value in held)
-            NoteEscapeThroughPath(value, call);
         // Every object its arguments and captures reach goes where the walk does not follow it (US-5 «уход»), and so does
         // every later value of a variable it captures: it may keep a delegate over it.
         Escape(bound.Concat(captured), call);
@@ -698,12 +653,11 @@ internal sealed class ConfigurationWalker
         var exits = new List<Exit>();
         var saved = _links;
         var resolvedBefore = _frame.ResolvedLabels.ToHashSet(StringComparer.Ordinal);
-        var pushed = new List<(ConfigurationLink Link, string Label, List<(TrackedObject Object, ObjectState State)> States, Dictionary<object, TracedValue> Locals, List<(VariableCell Cell, TracedValue Value)> Pinned)>();
+        var pushed = new List<(ConfigurationLink Link, string Label, List<(TrackedObject Object, ObjectState State)> States, Dictionary<object, TracedValue> Locals)>();
         string? skipUntil = null;
         // The values before the first conditional exit: what the code after it writes may not be written (US-5).
         List<(TrackedObject Object, ObjectState State)>? beforeExit = null;
         Dictionary<object, TracedValue>? localsBeforeExit = null;
-        List<(VariableCell Cell, TracedValue Value)>? pinnedBeforeExit = null;
         SyntaxNode? firstExit = null;
         var list = statements.ToList();
         var labels = list.OfType<LabeledStatementSyntax>().Select(l => l.Identifier.Text).ToHashSet(StringComparer.Ordinal);
@@ -730,7 +684,7 @@ internal sealed class ConfigurationWalker
                     // have been written; what follows the label is written on every path (US-5).
                     foreach (var entry in pushed.Where(p => p.Label == label).ToList())
                     {
-                        ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
+                        ConditionalizeSince(entry.States, entry.Locals, entry.Link.Node);
                         pushed.Remove(entry);
                     }
                 }
@@ -746,7 +700,7 @@ internal sealed class ConfigurationWalker
             foreach (var entry in pushed.Where(p => _frame.ResolvedLabels.Contains(p.Label)).ToList())
             {
                 _links = _links.Remove(entry.Link);
-                ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
+                ConditionalizeSince(entry.States, entry.Locals, entry.Link.Node);
                 pushed.Remove(entry);
             }
 
@@ -771,13 +725,12 @@ internal sealed class ConfigurationWalker
                     if (!_frame.PendingGotos.TryGetValue(exit.Label!, out var links))
                         _frame.PendingGotos[exit.Label!] = links = [];
                     links.Add(link);
-                    pushed.Add((link, exit.Label!, Snapshot(), new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer), PinnedSnapshot()));
+                    pushed.Add((link, exit.Label!, Snapshot(), new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer)));
                 }
                 else
                 {
                     beforeExit ??= Snapshot();
                     localsBeforeExit ??= new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
-                    pinnedBeforeExit ??= PinnedSnapshot();
                     firstExit ??= exit.Node;
                 }
             }
@@ -804,9 +757,9 @@ internal sealed class ConfigurationWalker
         _links = saved;
         // A goto whose label this list does not reach, and an exit, leave the rest of the list conditional.
         foreach (var entry in pushed)
-            ConditionalizeSince(entry.States, entry.Locals, entry.Pinned, entry.Link.Node);
+            ConditionalizeSince(entry.States, entry.Locals, entry.Link.Node);
         if (beforeExit != null)
-            ConditionalizeSince(beforeExit, localsBeforeExit!, pinnedBeforeExit!, firstExit!);
+            ConditionalizeSince(beforeExit, localsBeforeExit!, firstExit!);
         return exits;
     }
 
@@ -815,10 +768,9 @@ internal sealed class ConfigurationWalker
     /// written: the objects and the locals of the store it changed are conditional from there (US-5).
     /// </summary>
     private void ConditionalizeSince(
-        List<(TrackedObject Object, ObjectState State)> states, Dictionary<object, TracedValue> locals, List<(VariableCell Cell, TracedValue Value)> pinned, SyntaxNode node)
+        List<(TrackedObject Object, ObjectState State)> states, Dictionary<object, TracedValue> locals, SyntaxNode node)
     {
         Conditionalize(states);
-        ConditionalizePinned(pinned, node);
         foreach (var (key, value) in _frame.Env.ToList())
         {
             if (locals.TryGetValue(key, out var previous) && !Equals(previous, value)
@@ -1027,7 +979,6 @@ internal sealed class ConfigurationWalker
         var savedEnded = _configurationEnded;
         var before = new Dictionary<object, TracedValue>(_frame.Env, _frame.Env.Comparer);
         var states = Snapshot();
-        var pinned = PinnedSnapshot();
         _links = _links.Add(LinkProof.Conditional(kind, node));
         try
         {
@@ -1044,7 +995,6 @@ internal sealed class ConfigurationWalker
                     SetLocal(_frame, key, ConditionalValue(key, previous, value), place: null);
             }
             Conditionalize(states);
-            ConditionalizePinned(pinned, node);
         }
     }
 
@@ -1366,15 +1316,15 @@ internal sealed class ConfigurationWalker
         // A member of an object a delegate reads through a captured variable is read as the configuration leaves
         // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
         var resolved = ValueStore.Deref(receiver);
-        if (receiver is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
+        if (receiver is CapturedValue or DeferredMemberValue && resolved is ReferenceValue)
             return new DeferredMemberValue(receiver, name);
         if (resolved is ReferenceValue { Object: var owner })
         {
             var state = owner.State;
             if (state.Member(name) is { } member)
-                return AfterPathWrite(owner, name, member.Value, member.Place);
+                return member.Value;
             if (state.Failure != null)
-                return AfterPathWrite(owner, name, state.Failure, node);
+                return state.Failure;
         }
 
         if (OnMemberRead(node, name, receiver) is { } read)
@@ -1850,7 +1800,7 @@ internal sealed class ConfigurationWalker
             Bind(parameter, values(parameter));
 
         // The host runs the delegate when it creates the options: a variable it reads from around it is read in its last value.
-        _hostDelegates.Add(new HostDelegate(lambda, _frame.Index));
+        _hostDelegates.Add(new HostDelegate(lambda, _frame.Index, _objectSerial));
         var foreignScope = _foreignScope;
         if (InForeign && _foreignScope == null)
             _foreignScope = (lambda, _frame.Index);
@@ -2124,7 +2074,7 @@ internal sealed class ConfigurationWalker
             EscapeDelegate(lambda, lambda);
             return TracedValue.Unknown;
         }
-        return AtTheCall(Held(argument, Eval(argument)));
+        return Held(argument, Eval(argument));
     }
 
     /// <summary>
@@ -2575,23 +2525,37 @@ internal sealed class ConfigurationWalker
         // A value given to a variable whose values escape goes where the walk does not follow it (US-5 «уход»).
         if (_escapingVariables.Contains(key))
             Escape([value], place ?? frame.Body);
+        // A delegate of a registration that writes a variable it captures runs after the configuration, and its writes
+        // are not modeled: the variable is not known from that write on, whatever is written to it later, and what the
+        // delegate gave it goes where the walk does not follow it (US-5 «уход», ПР-7).
+        if (!_writtenByDelegates.ContainsKey(key) && place != null && CapturedByTheDelegate(frame, key))
+            _writtenByDelegates[key] = new FailedValue(place, ValueFailureKind.NotStraight);
+        if (_writtenByDelegates.TryGetValue(key, out var written))
+        {
+            Escape([value], written.Place);
+            value = written;
+        }
         frame.Env[key] = value;
         if (place != null)
             frame.LastWrite[key] = place;
         if (_configurationEnded || InForeign || !frame.Cells.TryGetValue(key, out var cells))
             return;
         foreach (var cell in cells)
-        {
-            // A cell pinned at a call in a delegate does not see the writes that delegate makes after the call.
-            if (cell.Owner == null || !_hostDelegates.Any(h => h.Lambda == cell.Owner))
-                cell.Value = value;
-            // The variable as the delegates being read wrote it: a call after the write passes this value.
-            if (cell.Owner == null)
-            {
-                foreach (var host in _hostDelegates)
-                    host.Variables.Add(cell);
-            }
-        }
+            cell.Value = value;
+    }
+
+    /// <summary>
+    /// Whether a write of the variable <paramref name="key"/> of <paramref name="frame"/> is one the innermost delegate of a
+    /// registration being read makes to a variable it captures: declared outside it, in its frame or one around it.
+    /// </summary>
+    private bool CapturedByTheDelegate(Frame frame, object key)
+    {
+        if (_hostDelegates.Count == 0 || key is not ISymbol symbol)
+            return false;
+        var (lambda, delegateFrame) = (_hostDelegates[^1].Lambda, _hostDelegates[^1].Frame);
+        if (frame.Index != delegateFrame)
+            return frame.Index < delegateFrame;
+        return !symbol.DeclaringSyntaxReferences.Any(r => r.SyntaxTree == lambda.SyntaxTree && lambda.Span.Contains(r.Span));
     }
 
     /// <summary>
@@ -2649,73 +2613,12 @@ internal sealed class ConfigurationWalker
             return value;
         if (!frame.Cells.TryGetValue(key, out var cells))
             frame.Cells[key] = cells = [];
-        if (cells.FirstOrDefault(c => c.Owner == null) is not { } cell)
+        if (cells.FirstOrDefault() is not { } cell)
         {
             cells.Add(cell = new VariableCell(value) { Key = key });
-            _cellHomes[cell] = cells;
             _cellFrames[cell] = frame;
         }
         return new CapturedValue(cell);
-    }
-
-    /// <summary>
-    /// The value an argument of a call in a delegate of a registration passes to a method of the project: a
-    /// captured variable in its value at the call (ПР-7, US-5) — the writes the configuration makes after the
-    /// registration, which run before the delegate, are seen; the writes the delegate makes after the call are not.
-    /// </summary>
-    private TracedValue AtTheCall(TracedValue value)
-    {
-        if (_hostDelegates.Count == 0)
-            return value;
-        var host = _hostDelegates[^1];
-        if (value is DeferredMemberValue member)
-            return MemberAtTheCall(member, host);
-        if (value is not CapturedValue { Cell: var cell } || !_cellHomes.TryGetValue(cell, out var cells))
-            return value;
-        // A value already taken at a call in this delegate, passed on, is that same value: its identity is kept, so
-        // the bodies it reaches find their summaries (ИНВ-5).
-        if (cell.Owner == host.Lambda)
-            return value;
-        // The delegate wrote the variable before the call: it runs after the whole configuration, so that write is the
-        // last one the call can see — the value is the one it holds now, whatever the configuration writes later.
-        if (host.Variables.Contains(cell))
-            return new CapturedValue(new VariableCell(cell.Value) { Owner = host.Lambda });
-        var pinned = new VariableCell(cell.Value) { Owner = host.Lambda };
-        cells.Add(pinned);
-        _cellHomes[pinned] = cells;
-        return new CapturedValue(pinned);
-    }
-
-    /// <summary>
-    /// A member of a captured object an argument passes at a call in a delegate (ПР-7, US-5, И3). When the delegate
-    /// wrote it before the call, the value is the member as the object holds it now: the delegate runs after the whole
-    /// configuration, and the state holds the paths merged — a write under a condition is a value not computed. Else
-    /// the member as the configuration leaves the object, in a cell that a write of a delegate, which runs after the
-    /// call, freezes at the value before it (<see cref="NoteWrite"/>).
-    /// </summary>
-    private TracedValue MemberAtTheCall(DeferredMemberValue member, HostDelegate host)
-    {
-        if (ValueStore.Deref(member.Owner) is not ReferenceValue { Object: var tracked })
-            return member;
-        if (host.Members.Contains((tracked, member.Member)))
-        {
-            // The value the delegate's write left in this object — the value when the delegate runs only while the read
-            // still leads to this object then (Л2, ПР-7).
-            var written = tracked.State.Member(member.Member);
-            var value = written?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
-            return (written?.Place ?? tracked.State.Failure?.Place) is { } place ? Freeze(member, tracked, value, place) : value;
-        }
-        if (!_pinnedMembers.TryGetValue((tracked, member.Member), out var pinnedCells))
-            _pinnedMembers[(tracked, member.Member)] = pinnedCells = [];
-        // A cell this delegate took of the same read — the same captured root, the same members — that still reads it as
-        // the configuration leaves it saw no write of a delegate since, and the configuration does not run while the
-        // delegate is read: this call observes the same value, and passes the same cell, so the bodies it reaches find
-        // their summaries (ИНВ-5). Another variable holding the object now may hold another one when the delegate runs.
-        if (pinnedCells.FirstOrDefault(c => c.Owner == host.Lambda && Equals(c.Value, member)) is { } taken)
-            return new CapturedValue(taken);
-        var pinned = new VariableCell(member) { Owner = host.Lambda };
-        pinnedCells.Add(pinned);
-        return new CapturedValue(pinned);
     }
 
     /// <summary>
@@ -2732,13 +2635,10 @@ internal sealed class ConfigurationWalker
             {
                 var owner = ValueOfPath(member.Expression);
                 var resolved = ValueStore.Deref(owner);
-                if (owner is CapturedValue or DeferredMemberValue or FrozenMemberValue && resolved is ReferenceValue)
+                if (owner is CapturedValue or DeferredMemberValue && resolved is ReferenceValue)
                     return new DeferredMemberValue(owner, member.Name.Identifier.Text);
                 if (resolved is ReferenceValue { Object: var tracked })
-                {
-                    return AfterPathWrite(tracked, member.Name.Identifier.Text,
-                        tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown, member);
-                }
+                    return tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
                 return TracedValue.Unknown;
             }
             default:
@@ -2755,9 +2655,6 @@ internal sealed class ConfigurationWalker
             {
                 case DeferredMemberValue deferred:
                     value = deferred.Owner;
-                    continue;
-                case FrozenMemberValue frozen:
-                    value = frozen.Path.Owner;
                     continue;
                 default:
                     return value;
@@ -2784,7 +2681,7 @@ internal sealed class ConfigurationWalker
         var value = ValueOfPath(stripped);
         var computed = value switch
         {
-            ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue => true,
+            ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
             // A local holding an expression, a parameter bound to the value of its argument at the call (ПР-7), or a
             // member of an object the walk follows.
             ExpressionValue => stripped is MemberAccessExpressionSyntax || Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol or IParameterSymbol,
@@ -2808,7 +2705,7 @@ internal sealed class ConfigurationWalker
             return value switch
             {
                 ReferenceValue { Object: var nested } when stripped is BaseObjectCreationExpressionSyntax => HoldsComputed(nested.State, seen),
-                ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue => true,
+                ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue => true,
                 ExpressionValue => stripped is MemberAccessExpressionSyntax { Expression: var owner } && ValueStore.Deref(ValueOfPath(owner)) is ReferenceValue
                                    || stripped is IdentifierNameSyntax && Model(stripped.SyntaxTree)?.GetSymbolInfo(stripped).Symbol is ILocalSymbol,
                 _ => false,
@@ -2876,39 +2773,17 @@ internal sealed class ConfigurationWalker
         // object gone where the walk does not follow it stays unknown (US-5 «уход»).
         if (_configurationEnded || InForeign || tracked.Gone != null)
             return;
-        var names = WrittenNames(tracked.State, state, tracked, written);
-        _writing++;
-        try
-        {
-            WriteNow(tracked, state, names);
-        }
-        finally
-        {
-            _writing--;
-        }
-        HandTooDeep();
-    }
-
-    /// <summary>The write of <paramref name="state"/> into <paramref name="tracked"/>, of the members <paramref name="names"/> — all it changes when none are given.</summary>
-    private void WriteNow(TrackedObject tracked, ObjectState state, List<string>? names)
-    {
-        if (tracked.Gone != null)
-            return;
-        names ??= WrittenNames(tracked.State, state, tracked, null);
         // The writes a body makes, kept by its summary: a replay makes them again, value equal or not (ПР-7).
-        foreach (var name in names)
+        foreach (var name in WrittenNames(tracked.State, state, written))
             _frame.MemberWrites.Add((tracked, name));
-        if (_hostDelegates.Count > 0 || _pinnedMembers.Count > 0)
-            NoteWrite(tracked, tracked.State, state, names);
         tracked.State = state;
     }
 
     /// <summary>
-    /// The members a write of <paramref name="tracked"/> from <paramref name="before"/> to <paramref name="after"/> writes:
-    /// those it names (<paramref name="written"/>, a write of the same value included), those whose value changed, and
-    /// — when the object goes to code the tool does not read — every member a call took.
+    /// The members a write from <paramref name="before"/> to <paramref name="after"/> writes: those it names
+    /// (<paramref name="written"/>, a write of the same value included) and those whose value changed.
     /// </summary>
-    private List<string> WrittenNames(ObjectState before, ObjectState after, TrackedObject tracked, IReadOnlyCollection<string>? written)
+    private static List<string> WrittenNames(ObjectState before, ObjectState after, IReadOnlyCollection<string>? written)
     {
         var failed = !Equals(before.Failure, after.Failure);
         var names = before.Members.Select(m => m.Name).Concat(after.Members.Select(m => m.Name)).Distinct(StringComparer.Ordinal)
@@ -2916,128 +2791,22 @@ internal sealed class ConfigurationWalker
             .ToList();
         if (written != null)
             names.AddRange(written.Except(names, StringComparer.Ordinal));
-        if (failed)
-            names.AddRange(_pinnedMembers.Keys.Where(k => ReferenceEquals(k.Object, tracked)).Select(k => k.Member).Except(names, StringComparer.Ordinal));
         return names;
     }
 
     /// <summary>
-    /// The one place every write of a member is accounted for, by whatever path it comes — an assignment, a method,
-    /// a replay of a summary, an escape (И3). A write of a delegate of a registration: the member is one the delegate
-    /// wrote, which a later call in it reads as the object holds it; a cell a call took that still reads the member
-    /// as the configuration leaves it freezes at the value before the write, since the write runs after the call. A
-    /// write of the configuration: a frozen cell takes the new value, since the configuration runs before every
-    /// delegate. Code that may not run makes a changed cell conditional (<see cref="ConditionalizePinned"/>).
+    /// A write a delegate of a registration being read, or a method it calls, makes to <paramref name="tracked"/>, found
+    /// through <paramref name="path"/>, when the object was created before the delegate — one it reaches through what it
+    /// captures. The delegate runs after the configuration, and its writes are not modeled (US-5 «уход», ПР-7): the object,
+    /// what the start of the path reaches and every later value of the captured variable it starts at go where the walk
+    /// does not follow them at <paramref name="place"/>, with <paramref name="written"/>. Returns whether it was such a write.
     /// </summary>
-    private void NoteWrite(TrackedObject tracked, ObjectState before, ObjectState after, List<string> names)
+    private bool WrittenByTheDelegate(TracedValue path, TrackedObject tracked, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
     {
-        foreach (var name in names)
-        {
-            foreach (var host in _hostDelegates)
-                host.Members.Add((tracked, name));
-            if (!_pinnedMembers.TryGetValue((tracked, name), out var pinned))
-                continue;
-            foreach (var cell in pinned)
-            {
-                if (_hostDelegates.Count > 0)
-                {
-                    // Frozen for this object only: the path it was read through may lead elsewhere when the delegate runs (И4).
-                    if (cell.Value is DeferredMemberValue path)
-                        cell.Value = Freeze(path, tracked, MemberValue(before, name), after.Member(name)?.Place ?? after.Failure?.Place ?? _frame.Body);
-                }
-                else if (cell.Value is not DeferredMemberValue)
-                    SetFrozen(cell, MemberValue(after, name));
-            }
-        }
-    }
-
-    private static TracedValue MemberValue(ObjectState state, string name) =>
-        state.Member(name)?.Value ?? (TracedValue?)state.Failure ?? TracedValue.Unknown;
-
-    /// <summary>Gives a frozen cell of a member <paramref name="value"/>, keeping the path and the object it holds for (И4).</summary>
-    private void SetFrozen(VariableCell cell, TracedValue value) =>
-        cell.Value = cell.Value is FrozenMemberValue frozen ? Freeze(frozen.Path, frozen.Object, value, frozen.Place) : value;
-
-    /// <summary>
-    /// A frozen member (<see cref="ValueStore.Frozen"/>). One nested deeper than the walk follows is a value not computed
-    /// (Н1), and what that value would give is not followed past it (Н8): every object it reaches goes to code the tool
-    /// does not read at the write, and its path is a way there (Н3) — a write through it is not lost unseen.
-    /// </summary>
-    private TracedValue Freeze(DeferredMemberValue path, TrackedObject tracked, TracedValue value, SyntaxNode place)
-    {
-        var frozen = ValueStore.Frozen(path, tracked, value, place);
-        if (frozen is FailedValue failure)
-        {
-            _tooDeep.Enqueue((value, failure));
-            NoteEscapeThroughPath(path, place);
-            HandTooDeep();
-        }
-        return frozen;
-    }
-
-    /// <summary>
-    /// The values too deep to freeze, not handed yet (Н8): handed once no write is under way, so a write does not replace the
-    /// state its hand-over gave an object.
-    /// </summary>
-    private readonly Queue<(TracedValue Value, FailedValue Failure)> _tooDeep = new();
-
-    /// <summary>The writes under way: a hand-over of a value too deep to freeze waits for them (Н8).</summary>
-    private int _writing;
-
-    /// <summary>
-    /// Hands every object a value too deep to freeze reaches to code the tool does not read (Н8). A queue, not a recursion:
-    /// a hand-over that meets another value too deep queues it, and one pass hands each object once — it ends.
-    /// </summary>
-    private void HandTooDeep()
-    {
-        if (_writing > 0 || _tooDeep.Count == 0)
-            return;
-        _writing++;
-        try
-        {
-            var handed = new HashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-            while (_tooDeep.TryDequeue(out var item))
-            {
-                // Code that runs only for other options, or after the configuration, writes nothing of the host's (ПР-5).
-                if (_configurationEnded || InForeign)
-                    continue;
-                foreach (var tracked in ValueStore.Reached([item.Value]).Where(handed.Add).ToList())
-                    WriteNow(tracked, tracked.State.Escaped(item.Failure), null);
-            }
-        }
-        finally
-        {
-            _writing--;
-        }
-    }
-
-    /// <summary>The value of every cell of a member taken at a call, before code that may not run.</summary>
-    private List<(VariableCell Cell, TracedValue Value)> PinnedSnapshot() =>
-        [.. _pinnedMembers.Values.SelectMany(cells => cells).Select(c => (c, c.Value))];
-
-    /// <summary>
-    /// Every frozen cell of a member taken at a call that a write of the configuration in code which may not have run
-    /// changed: its value is not computed, as the member of the object (ПР-3, И3). A freeze itself is not conditional:
-    /// the write of the delegate that froze the cell runs after the call on every path, and the cell holds the value
-    /// the configuration leaves on each.
-    /// </summary>
-    private void ConditionalizePinned(List<(VariableCell Cell, TracedValue Value)> before, SyntaxNode node)
-    {
-        if (before.Count == 0)
-            return;
-        var changed = before.Where(b => b.Value is not DeferredMemberValue && !Equals(b.Cell.Value, b.Value))
-            .Select(b => b.Cell).ToHashSet(ReferenceEqualityComparer.Instance);
-        if (changed.Count == 0)
-            return;
-        foreach (var ((tracked, name), cells) in _pinnedMembers)
-        {
-            foreach (var cell in cells.Where(changed.Contains))
-            {
-                SetFrozen(cell, MemberValue(tracked.State, name) is FailedValue failure
-                    ? failure
-                    : new FailedValue(tracked.State.Member(name)?.Place ?? node, ValueFailureKind.ConditionalWrite));
-            }
-        }
+        if (_hostDelegates.Count == 0 || tracked.Serial >= _hostDelegates[^1].Objects)
+            return false;
+        Escape([new ReferenceValue(tracked), StartOf(path), .. written], place);
+        return true;
     }
 
     /// <summary>A write of a member of an object the walk follows: <c>info.Version = …</c>, <c>info.License.Name = …</c>, through any alias.</summary>
@@ -3058,8 +2827,8 @@ internal sealed class ConfigurationWalker
         var held = assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression)
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
-        NotePathEffect(path, tracked, [(name, assignment.Right)], entries: false, assignment);
-        Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
+        if (!WrittenByTheDelegate(path, tracked, [value], assignment))
+            Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
     }
 
     /// <summary>
@@ -3071,9 +2840,9 @@ internal sealed class ConfigurationWalker
         var path = ValueOfPath(dictionary);
         if (ValueStore.Deref(path) is ReferenceValue { Object: var tracked } && tracked.Gone == null)
         {
-            NotePathEffect(path, tracked, [], entries: true, place);
             var keyValue = Held(key, ValueOfPath(key));
-            Write(tracked, tracked.State.WithEntry(new ObjectEntry(keyValue, Held(written, value), place, key, written, KeyText(keyValue))));
+            if (!WrittenByTheDelegate(path, tracked, [value, keyValue], place))
+                Write(tracked, tracked.State.WithEntry(new ObjectEntry(keyValue, Held(written, value), place, key, written, KeyText(keyValue))));
             return;
         }
 
@@ -3082,8 +2851,8 @@ internal sealed class ConfigurationWalker
             && ValueStore.Deref(ownerPath) is ReferenceValue { Object: var owner }
             && owner.Gone == null && owner.State.Member(member.Name.Identifier.Text) == null)
         {
-            NotePathEffect(ownerPath, owner, [(member.Name.Identifier.Text, written)], entries: false, place);
-            Write(owner, owner.State.With(member.Name.Identifier.Text, new FailedValue(place, ValueFailureKind.NotStraight), place, written));
+            if (!WrittenByTheDelegate(ownerPath, owner, [], place))
+                Write(owner, owner.State.With(member.Name.Identifier.Text, new FailedValue(place, ValueFailureKind.NotStraight), place, written));
         }
         // An entry of a dictionary the walk does not follow there.
         UnplacedWrite(path, [value, ValueOfPath(key)], place);
@@ -3117,7 +2886,7 @@ internal sealed class ConfigurationWalker
     private void UnplacedWrite(TracedValue path, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
     {
         Hide(written, place);
-        if (path is DeferredMemberValue or FrozenMemberValue)
+        if (path is DeferredMemberValue)
             Escape([StartOf(path)], place);
     }
 
@@ -3177,9 +2946,16 @@ internal sealed class ConfigurationWalker
                         _escapingVariables.Add(cell.Key);
                     pending.Push(cell.Value);
                     break;
-                case DeferredMemberValue or FrozenMemberValue:
-                    pending.Push(ValueStore.Deref(value));
+                case DeferredMemberValue:
+                {
+                    // In a delegate, the member may hold another object when it runs: what the start of the way reaches
+                    // goes too, unless the member holds a value of an expression, which holds no object.
+                    var resolved = ValueStore.Deref(value);
+                    pending.Push(resolved);
+                    if (_hostDelegates.Count > 0 && resolved is not ExpressionValue)
+                        pending.Push(StartOf(value));
                     break;
+                }
                 case ReferenceValue { Object: var tracked } when seen.Add(tracked):
                     foreach (var held in ValuesOf(tracked.State))
                         pending.Push(held);
@@ -3202,116 +2978,6 @@ internal sealed class ConfigurationWalker
         {
             _escapingVariables.Add(symbol);
             Escape([CapturedLocal(symbol)], place);
-        }
-    }
-
-    /// <summary>An object a delegate hands to code the tool does not read through a path (Н3).</summary>
-    private void NoteEscapeThroughPath(TracedValue value, SyntaxNode place)
-    {
-        if (ValueStore.Deref(value) is ReferenceValue { Object: var tracked })
-            NotePathEffect(value, tracked, [], entries: false, place);
-    }
-
-    /// <summary>
-    /// A write a delegate of a registration makes to <paramref name="tracked"/>, found through <paramref name="path"/>
-    /// (Н3, ПР-7): the delegate runs after the configuration, and the path may lead elsewhere by then. The write is made
-    /// here and checked against the path when the walk ends (<see cref="CheckPathEffects"/>). A replay with the same key
-    /// makes it again to the same object through the same path, which that check covers; no body on the path now is
-    /// replayed for other objects, which it does not cover.
-    /// </summary>
-    private void NotePathEffect(TracedValue path, TrackedObject tracked, IReadOnlyList<(string Name, ExpressionSyntax Written)> members, bool entries, SyntaxNode place)
-    {
-        if (_hostDelegates.Count == 0 || _configurationEnded || InForeign || path is not (CapturedValue or DeferredMemberValue or FrozenMemberValue))
-            return;
-        _pathEffects.Add(new PathEffect(path, tracked, members, entries, place));
-        foreach (var frame in _frames)
-            frame.WritePaths.Add(path);
-        if (members.Count == 0 && !entries)
-            _pathEscaped.Add(tracked);
-        foreach (var (name, _) in members)
-            _pathWritten.Add((tracked, name));
-    }
-
-    /// <summary>
-    /// <paramref name="value"/> of the member <paramref name="name"/> of <paramref name="tracked"/>, found not through a path,
-    /// read in a delegate (Н7): when a write through a path wrote that member or handed the object away, the value is
-    /// frozen with its object, so a refusal of that write when the walk ends reaches the read and what is found through it.
-    /// </summary>
-    private TracedValue AfterPathWrite(TrackedObject tracked, string name, TracedValue value, SyntaxNode place) =>
-        _hostDelegates.Count > 0 && (_pathWritten.Contains((tracked, name)) || _pathEscaped.Contains(tracked))
-            ? Freeze(new DeferredMemberValue(new ReferenceValue(tracked), name), tracked, value, place)
-            : value;
-
-    /// <summary>
-    /// The writes delegates made through a path, against the path as the configuration leaves it (Н3, Н7, ПР-7): a path
-    /// that still leads to the object written keeps the write. A path that leads elsewhere led the write there: what it
-    /// wrote is not computed at the write in both objects, and an object it handed to code the tool does not read is that
-    /// one, with all it holds. A path that leads to nothing known — or one of several refused, where a refused write may
-    /// have changed the way of another — may have led it to any object the walk follows: every one of them is refused.
-    /// A refusal reaches what was read of the write (<see cref="TrackedObject.RefusalOf"/>), and the paths of the writes
-    /// kept are resolved again until none leads elsewhere: a write found through a refused one goes where nothing proves.
-    /// </summary>
-    private void CheckPathEffects()
-    {
-        var pending = _pathEffects.ToList();
-        // The ends as the configuration leaves them, before any refusal changes a state on the way.
-        var refused = Refused(pending);
-        var first = true;
-        while (refused.Count > 0)
-        {
-            foreach (var (effect, end) in refused)
-                RefusePathEffect(effect, first && end != null && refused.Count == 1 ? end : null);
-            var gone = refused.Select(r => r.Effect).ToHashSet(ReferenceEqualityComparer.Instance);
-            pending.RemoveAll(gone.Contains);
-            // A refusal changed states on the way of the writes kept: those that lead elsewhere now follow a refused write.
-            refused = [.. Refused(pending).Select(r => (r.Effect, (TrackedObject?)null))];
-            first = false;
-        }
-    }
-
-    /// <summary>The writes of <paramref name="effects"/> whose path does not lead to the object written, with the object it leads to.</summary>
-    private static List<(PathEffect Effect, TrackedObject? End)> Refused(List<PathEffect> effects)
-    {
-        var refused = new List<(PathEffect Effect, TrackedObject? End)>();
-        foreach (var effect in effects)
-        {
-            var end = ValueStore.Deref(effect.Path) is ReferenceValue { Object: var tracked } ? tracked : null;
-            if (!ReferenceEquals(end, effect.Object))
-                refused.Add((effect, end));
-        }
-        return refused;
-    }
-
-    /// <summary>
-    /// The refusal of <paramref name="effect"/>: in its object and <paramref name="end"/>, or in every object the walk follows
-    /// when the end is not known.
-    /// </summary>
-    private void RefusePathEffect(PathEffect effect, TrackedObject? end)
-    {
-        if (effect.Members.Count == 0 && !effect.Entries)
-        {
-            var escaped = new FailedValue(effect.Place, ValueFailureKind.Escaped);
-            var handed = end != null ? ValueStore.Reached(new TracedValue[] { new ReferenceValue(end) }).Prepend(effect.Object).ToList() : _objects.ToList();
-            foreach (var tracked in handed.Where(o => o.Gone == null))
-            {
-                tracked.State = tracked.State.Escaped(escaped);
-                tracked.RefuseAll(escaped);
-            }
-            return;
-        }
-        var failure = new FailedValue(effect.Place, ValueFailureKind.NotStraight);
-        var written = end != null ? new List<TrackedObject> { effect.Object, end } : _objects.ToList();
-        foreach (var tracked in written.Where(o => o.Gone == null))
-        {
-            var state = tracked.State;
-            foreach (var (name, expression) in effect.Members)
-            {
-                state = state.With(name, failure, effect.Place, expression);
-                tracked.Refuse(name, failure);
-            }
-            if (effect.Entries)
-                state = state.WithEntriesFailed(failure);
-            tracked.State = state;
         }
     }
 
@@ -3387,7 +3053,7 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// What values hold, at any depth: the cells of captured variables they read through, and the objects they reach —
-    /// through the cells, the owners of members read through them, the objects of frozen members, and the members and
+    /// through the cells, the owners of members read through them, and the members and
     /// entries of the objects they reach. <see cref="Complete"/> is <see langword="false"/> when the values hold more than
     /// the gathering visits: whoever needs all of them then takes the way that keeps nothing (Н1).
     /// </summary>
@@ -3423,12 +3089,6 @@ internal sealed class ConfigurationWalker
                     break;
                 case DeferredMemberValue deferred:
                     pending.Push(deferred.Owner);
-                    break;
-                case FrozenMemberValue frozen:
-                    // The object it holds for is compared, not read: its state is not part of the value.
-                    holdings.Objects.Add(frozen.Object);
-                    pending.Push(frozen.Path);
-                    pending.Push(frozen.Value);
                     break;
                 case ReferenceValue { Object: var tracked } when expanded.Add(tracked):
                     holdings.Objects.Add(tracked);
@@ -3574,12 +3234,6 @@ internal sealed class ConfigurationWalker
         /// <summary>The locals a delegate of a registration captures: their value follows every write (ПР-7).</summary>
         public Dictionary<object, List<VariableCell>> Cells { get; } = new(KeyComparer.Instance);
 
-        /// <summary>
-        /// The paths of the writes made through a path while it was on the path, each once (Н3, Н9): its summary is not replayed for other
-        /// objects, and the cells on those paths are held by it like the cells of its views.
-        /// </summary>
-        public HashSet<TracedValue> WritePaths { get; } = [];
-
         /// <summary>Whether a call past the bound stands in it, or in a body it called (П2): it is not kept as a summary.</summary>
         public bool NotFollowedInside { get; set; }
     }
@@ -3611,9 +3265,6 @@ internal sealed class ConfigurationWalker
 
         /// <summary>The frames around it whose cells of captured variables it depends on (Л2).</summary>
         public ImmutableArray<Frame> Frames { get; init; } = [];
-
-        /// <summary>The paths of the writes made through a path in it, at every depth of its calls (Н3, Н9).</summary>
-        public ImmutableArray<TracedValue> WritePaths { get; init; } = [];
     }
 
     /// <summary>

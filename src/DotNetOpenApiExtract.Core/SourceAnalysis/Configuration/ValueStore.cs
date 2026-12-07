@@ -59,26 +59,6 @@ internal sealed record DeferredMemberValue(TracedValue Owner, string Member) : T
     public override int GetHashCode() => ValueStore.PathHash(this);
 }
 
-/// <summary>
-/// A member read through a captured variable, taken at a call in a delegate and frozen by a write the delegate makes after
-/// the call: <paramref name="Value"/>, the member before that write, as the configuration leaves it. It holds only while
-/// <paramref name="Path"/> leads to <paramref name="Object"/>, the object the write was made in: the delegate runs after
-/// the configuration (ПР-7), and a variable on the path may hold another object by then — then the value is not computed
-/// at <paramref name="Place"/>, the write that froze it.
-/// </summary>
-/// <param name="Path">The read the call took.</param>
-/// <param name="Object">The object the path led to at the write.</param>
-/// <param name="Value">The member before the write, as the configuration leaves it.</param>
-/// <param name="Place">The write that froze it.</param>
-internal sealed record FrozenMemberValue(DeferredMemberValue Path, TrackedObject Object, TracedValue Value, SyntaxNode Place) : TracedValue
-{
-    /// <summary>Equal by the path, the object, the value and the place, compared without recursion and within a bound (Н1).</summary>
-    public bool Equals(FrozenMemberValue? other) => other is not null && ValueStore.PathEquals(this, other);
-
-    /// <inheritdoc/>
-    public override int GetHashCode() => ValueStore.PathHash(this);
-}
-
 /// <summary>A local variable a delegate captures: its value follows every write until the configuration ends.</summary>
 internal sealed class VariableCell(TracedValue value)
 {
@@ -87,12 +67,6 @@ internal sealed class VariableCell(TracedValue value)
 
     /// <summary>The key of the variable in the frame that declares it: its symbol, or its name when it does not bind.</summary>
     public object? Key { get; init; }
-
-    /// <summary>
-    /// For the value an argument passes at a call in a delegate (ПР-7): the delegate, whose writes after the call
-    /// this cell does not take; <see langword="null"/> for the variable itself.
-    /// </summary>
-    public AnonymousFunctionExpressionSyntax? Owner { get; init; }
 }
 
 /// <summary>
@@ -238,7 +212,7 @@ internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation
     /// <summary>The creation, or <see langword="null"/> for an object the tool knows the type holds without one.</summary>
     public BaseObjectCreationExpressionSyntax? Creation { get; } = creation;
 
-    /// <summary>The order of its creation in the walk: an object created later has a greater one.</summary>
+    /// <summary>The order of its creation in the walk: an object created later has a greater serial.</summary>
     public long Serial { get; init; }
 
     /// <summary>The current state. A write replaces it; a state already read stays as it was.</summary>
@@ -256,21 +230,6 @@ internal sealed class TrackedObject(BaseObjectCreationExpressionSyntax? creation
         Gone ??= failure;
         State = ObjectState.Empty.Escaped(Gone);
     }
-
-    /// <summary>The members a write through a path refused when the walk ended (Н7), with the refusal.</summary>
-    private Dictionary<string, FailedValue>? _refusedMembers;
-
-    /// <summary>The refusal of every member: the object went to code the tool does not read through a path that led elsewhere (Н7).</summary>
-    private FailedValue? _refused;
-
-    /// <summary>The write of <paramref name="member"/> a delegate made through a path is refused (Н7): a value read of it is not computed.</summary>
-    public void Refuse(string member, FailedValue failure) => (_refusedMembers ??= new(StringComparer.Ordinal)).TryAdd(member, failure);
-
-    /// <summary>Every member is refused (Н7): the object went where the walk does not follow it.</summary>
-    public void RefuseAll(FailedValue failure) => _refused ??= failure;
-
-    /// <summary>The refusal of <paramref name="member"/>, or <see langword="null"/>.</summary>
-    public FailedValue? RefusalOf(string member) => _refused ?? _refusedMembers?.GetValueOrDefault(member);
 }
 
 /// <summary>The rules of the values the walk follows (US-5), shared by the walk and the readers.</summary>
@@ -303,40 +262,27 @@ internal static class ValueStore
     public static bool IsTrackedType(ITypeSymbol? type) => type is INamedTypeSymbol { TypeKind: not TypeKind.Error } named && TrackedTypes.Contains(named.Name);
 
     /// <summary>Whether <paramref name="value"/> is one the store computes (an expression, an object, a failure, a captured variable).</summary>
-    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue or FrozenMemberValue;
+    public static bool IsStored(TracedValue? value) => value is ExpressionValue or ReferenceValue or FailedValue or CapturedValue or DeferredMemberValue;
 
     /// <summary>
     /// <paramref name="value"/> through the captured variables it names, their last value, and the members read
     /// through them, in the state the object is in.
     /// </summary>
-    public static TracedValue Deref(TracedValue value) => Deref(value, out _);
-
-    /// <summary>
-    /// <see cref="Deref(TracedValue)"/>, and whether the resolution stopped short of the value — at a cycle, or past its
-    /// steps (<paramref name="broken"/>): the value is then not computed, whatever the way leads to (Н10).
-    /// </summary>
-    public static TracedValue Deref(TracedValue value, out bool broken)
+    public static TracedValue Deref(TracedValue value)
     {
         var steps = 0;
-        broken = false;
+        var broken = false;
         return Resolve(value, ref steps, ref broken, [], null);
     }
 
     /// <summary>The most pairs of nodes one comparison of two values walks (ИНВ-5, Н1): past it, they are not equal.</summary>
     private const int EqualityBudget = 1024;
 
-    /// <summary>The most nodes of a value its hash reads, along the owner of a member and the value of a frozen member (Н1).</summary>
+    /// <summary>The most nodes of a value its hash reads, along the owner of a member (Н1).</summary>
     private const int HashDepth = 8;
 
-    /// <summary>The deepest value a frozen member holds (ИНВ-5, Н1): a deeper one is a value not computed at its write.</summary>
-    private const int MaxNesting = 64;
-
-    /// <summary>The most nodes the measure of the nesting of one value visits (Н1).</summary>
-    private const int NestingBudget = 1024;
-
     /// <summary>
-    /// Whether two values read through members are equal: the same members, the same objects and places, and leaves that
-    /// are equal. The comparison goes over a stack of its own, not the call stack, and walks at most
+    /// Whether two values read through members are equal: the same members and roots that are equal. The comparison goes over a stack of its own, not the call stack, and walks at most
     /// <see cref="EqualityBudget"/> pairs: past it, the values are not equal — every user of the equality takes
     /// «not equal» as the way that keeps nothing (a walk anew, a cell anew, a member written), never a wrong value (Н1).
     /// </summary>
@@ -359,15 +305,9 @@ internal static class ValueStore
                         return false;
                     pending.Push((deferred.Owner, otherDeferred.Owner));
                     break;
-                case FrozenMemberValue frozen:
-                    if (b is not FrozenMemberValue otherFrozen || !ReferenceEquals(frozen.Object, otherFrozen.Object) || !Equals(frozen.Place, otherFrozen.Place))
-                        return false;
-                    pending.Push((frozen.Path, otherFrozen.Path));
-                    pending.Push((frozen.Value, otherFrozen.Value));
-                    break;
                 default:
                     // A leaf: it holds no value read through a member, so its own equality does not come back here deeper.
-                    if (b is DeferredMemberValue or FrozenMemberValue || !a.Equals(b))
+                    if (b is DeferredMemberValue || !a.Equals(b))
                         return false;
                     break;
             }
@@ -377,7 +317,7 @@ internal static class ValueStore
 
     /// <summary>
     /// The hash of a value read through members: of its first <see cref="HashDepth"/> nodes along the owner of each
-    /// member and the value of each frozen member. Equal values have equal first nodes, so equal hashes (Н1).
+    /// member. Equal values have equal first nodes, so equal hashes (Н1).
     /// </summary>
     internal static int PathHash(TracedValue value)
     {
@@ -391,12 +331,6 @@ internal static class ValueStore
                     hash.Add(deferred.Member, StringComparer.Ordinal);
                     value = deferred.Owner;
                     continue;
-                case FrozenMemberValue frozen:
-                    hash.Add(2);
-                    hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(frozen.Object));
-                    hash.Add(frozen.Place);
-                    value = frozen.Value;
-                    continue;
                 default:
                     hash.Add(value);
                     return hash.ToHashCode();
@@ -405,49 +339,12 @@ internal static class ValueStore
         return hash.ToHashCode();
     }
 
-    /// <summary>
-    /// A frozen member: <paramref name="value"/> before the write at <paramref name="place"/> while
-    /// <paramref name="path"/> leads to <paramref name="tracked"/> — or, when that value is nested deeper than
-    /// <see cref="MaxNesting"/>, a value not computed at the write (ИНВ-5, Н1): a chain of calls each freezing the
-    /// value of the one before does not make a value of a depth the input sets.
-    /// </summary>
-    internal static TracedValue Frozen(DeferredMemberValue path, TrackedObject tracked, TracedValue value, SyntaxNode place) =>
-        NestedDeeper(value) || NestedDeeper(path)
-            ? new FailedValue(place, ValueFailureKind.NotStraight)
-            : new FrozenMemberValue(path, tracked, value, place);
-
-    /// <summary>Whether <paramref name="value"/> nests values read through members deeper than <see cref="MaxNesting"/>, or too many to measure.</summary>
-    private static bool NestedDeeper(TracedValue value)
-    {
-        var seen = new HashSet<TracedValue>(ReferenceEqualityComparer.Instance);
-        var pending = new Stack<(TracedValue Value, int Depth)>();
-        pending.Push((value, 0));
-        while (pending.TryPop(out var item))
-        {
-            if (item.Depth > MaxNesting || seen.Count >= NestingBudget)
-                return true;
-            if (!seen.Add(item.Value))
-                continue;
-            switch (item.Value)
-            {
-                case DeferredMemberValue deferred:
-                    pending.Push((deferred.Owner, item.Depth + 1));
-                    break;
-                case FrozenMemberValue frozen:
-                    pending.Push((frozen.Path, item.Depth + 1));
-                    pending.Push((frozen.Value, item.Depth + 1));
-                    break;
-            }
-        }
-        return false;
-    }
-
     /// <summary>The most steps the resolution of one value takes, its owners included (ИНВ-5, Л1).</summary>
     private const int ResolveBudget = 256;
 
     /// <summary>
     /// The resolution of <paramref name="value"/> with the steps of the whole resolution it is part of and the nodes on
-    /// its way — the cells, the frozen members, the members of objects — in <paramref name="path"/>. A node met again on
+    /// its way — the cells and the members of objects — in <paramref name="path"/>. A node met again on
     /// the way is a cycle, and the steps run out only on a graph as large: either gives a value not computed at the last
     /// place on the way (<paramref name="place"/>), never a deeper recursion (Л1).
     /// </summary>
@@ -483,23 +380,6 @@ internal static class ValueStore
                         var member = tracked.State.Member(deferred.Member);
                         place = member?.Place ?? place;
                         value = member?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
-                        continue;
-                    }
-
-                    case FrozenMemberValue frozen:
-                    {
-                        // By identity: a frozen value is never changed, so a cycle through it passes a cell or an object (Н1).
-                        if (path.Exists(p => ReferenceEquals(p, frozen)))
-                            return Broken(ref broken, place);
-                        path.Add(frozen);
-                        place = frozen.Place;
-                        var owner = Resolve(frozen.Path.Owner, ref steps, ref broken, path, place);
-                        if (broken)
-                            return owner;
-                        // A value of a write through a path the end of the walk refused is not computed (Н7).
-                        value = owner is ReferenceValue { Object: var tracked } && ReferenceEquals(tracked, frozen.Object)
-                            ? frozen.Object.RefusalOf(frozen.Path.Member) ?? frozen.Value
-                            : new FailedValue(frozen.Place, ValueFailureKind.NotStraight);
                         continue;
                     }
 
