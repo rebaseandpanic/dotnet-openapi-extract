@@ -71,8 +71,8 @@ internal sealed class VariableCell(TracedValue value)
 
 /// <summary>
 /// The state of a <see cref="TrackedObject"/> at one moment: the value of each member written, in the order of the
-/// first write; the entries of a dictionary; and, when the object went to code the tool does not read, where —
-/// every member not written after that is unknown. A state is never changed: a write makes a new one. Two states
+/// first write; the entries of a dictionary; and, when the object went where the walk does not follow it, where — then
+/// nothing of it is known, and no later write makes it known again (US-5 «уход»). A state is never changed: a write makes a new one. Two states
 /// are equal when they hold the same values written at the same places.
 /// </summary>
 internal sealed class ObjectState
@@ -95,7 +95,7 @@ internal sealed class ObjectState
     /// <summary>The entries of a dictionary, in the order of their first write.</summary>
     public ImmutableList<ObjectEntry> Entries { get; }
 
-    /// <summary>Where the object went to code the tool does not read: every member not written since is unknown.</summary>
+    /// <summary>Where the object went where the walk does not follow it: no member is known, now or after.</summary>
     public FailedValue? Failure { get; }
 
     /// <summary>Where the entries stopped being known: a change of the dictionary the tool does not follow.</summary>
@@ -144,12 +144,6 @@ internal sealed class ObjectState
 
     /// <summary>The state after the object went to code the tool does not read at <paramref name="failure"/>: nothing written so far is known.</summary>
     public ObjectState Escaped(FailedValue failure) => new([], [], failure, failure);
-
-    /// <summary>This state with every value of its members and entries passed through <paramref name="map"/>.</summary>
-    public ObjectState Map(Func<TracedValue, TracedValue> map) => new(
-        [.. Members.Select(m => m with { Value = map(m.Value) })],
-        [.. Entries.Select(e => e with { Key = map(e.Key), Value = map(e.Value) })],
-        Failure, EntriesFailure);
 
     /// <summary>
     /// The state after code that may or may not have run changed this one into <paramref name="after"/> (ПР-3):

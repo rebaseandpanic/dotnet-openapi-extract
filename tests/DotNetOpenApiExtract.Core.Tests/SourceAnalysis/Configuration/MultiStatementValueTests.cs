@@ -1948,7 +1948,7 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void ObjectThatHoldsItself_ReadThroughAMemberTheDelegateFroze_IsResolvedInFiniteTime()
+    public void ObjectThatHoldsItself_WrittenByTheDelegate_IsResolvedInFiniteTime()
     {
         // ИНВ-5: the read of the title goes through a member that holds the read itself; the walk ends, and the title,
         // whose way the tool does not resolve, is not computed (US-5 «отказ»): the title of the assembly, with the warning
@@ -1983,7 +1983,7 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void ChainOfCallsEachFreezingTheMemberTheCallBeforeWrote_IsWalkedInBoundedDepth_AndLeavesTheTitleUnknown()
+    public void ChainOfCallsEachPassingTheMemberTheCallBeforeWrote_IsWalkedInBoundedDepth_AndLeavesTheTitleUnknown()
     {
         // ИНВ-5: each call in the delegate passes the member the call before it wrote, so each value holds the one before
         // — 40000 deep. The walk ends without a stack as deep as the input, and the title, whose value the tool does not
@@ -2620,7 +2620,7 @@ public class MultiStatementValueTests
     public void WriteThroughAMemberPathDeeperThanTheWalkFollows_LeavesTheTitleUnknown(int depth)
     {
         // ПР-7, ИНВ-5: the delegate stores target at the end of a chain of holders and renames what it stored, deeper than
-        // the tool follows the value — 70 past the freeze, 130 past the resolution of the chain: the title is not computed
+        // the tool resolves the chain at 130 — 70 within it: the title is not computed
         // (US-5 «отказ») — the title of the assembly, with the warning of info — never the "Kept" the write replaced.
         var chain = string.Concat(Enumerable.Repeat(".Next!", depth));
         var nested = string.Concat(Enumerable.Repeat("new Box.OpenApiInfo { Next = ", depth)) + "new Box.OpenApiInfo()" + new string('}', depth);

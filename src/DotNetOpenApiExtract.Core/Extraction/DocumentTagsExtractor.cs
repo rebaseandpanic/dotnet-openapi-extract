@@ -1178,8 +1178,8 @@ public static class DocumentTagsExtractor
                     ReportNotComputed($"{owner}.{member.Name}", member.Value, failure, known.Flags);
                 else if (member.Value.UnwrittenFailure is { } escaped)
                 {
-                    // Only the fields of the nested object not written again after the call are unknown: their flags.
-                    // Every field written again — nothing is unknown, and nothing to warn of.
+                    // The nested object went where the walk does not follow it: none of its fields is known, and no
+                    // write after that makes one known again (US-5 «уход») — the warning names the flag of each.
                     var unknown = NotComputedFields([creation]).Where(f => f.StartsWith(member.Name + ".", StringComparison.Ordinal)).ToList();
                     if (unknown.Count > 0)
                         ReportNotComputed($"{owner}.{member.Name}", member.Value, escaped, [.. unknown.SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);
@@ -1225,8 +1225,8 @@ public static class DocumentTagsExtractor
                     ReportNotComputed(place, computed, failure, InfoFlags);
                 else if (computed.UnwrittenFailure is { } escaped)
                 {
-                    // Only the fields not written again after the call are unknown: the warning names their flags; with
-                    // every field written again, nothing is unknown.
+                    // The object went where the walk does not follow it: none of its fields is known, and no write after
+                    // that makes one known again (US-5 «уход») — the warning names the flag of each.
                     var unknown = NotComputedFields([computed]);
                     if (unknown.Count > 0)
                         ReportNotComputed(place, computed, escaped, [.. unknown.SelectMany(FlagsOfField).Distinct(StringComparer.Ordinal)]);

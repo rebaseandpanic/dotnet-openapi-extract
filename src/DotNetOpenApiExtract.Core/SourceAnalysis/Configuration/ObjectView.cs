@@ -66,8 +66,8 @@ internal sealed record ObjectView(ExpressionSyntax Expression, ObjectViewVersion
     public FailedValue? Failure => Final as FailedValue;
 
     /// <summary>
-    /// For an object that went to code the tool does not read: where. Every member <see cref="Members"/> does not
-    /// list is unknown from there; the ones it lists were written after.
+    /// For an object that went where the walk does not follow it: where. No member of it is known, and
+    /// <see cref="Members"/> lists none (US-5 «уход»).
     /// </summary>
     public FailedValue? UnwrittenFailure => Tracked?.State.Failure;
 
