@@ -1114,10 +1114,19 @@ internal sealed class ConfigurationWalker
 
         if (creation.Initializer != null)
         {
-            held.Clear();
+            // Each member or entry of the initializer holds its value there, an indexed entry its key too: what it holds
+            // goes there, at that member or entry.
             foreach (var expression in creation.Initializer.Expressions)
+            {
+                held.Clear();
+                if (expression is AssignmentExpressionSyntax { Left: ImplicitElementAccessSyntax indexed })
+                {
+                    foreach (var key in indexed.ArgumentList.Arguments)
+                        held.Add(Eval(key.Expression));
+                }
                 held.Add(Eval(expression is AssignmentExpressionSyntax member ? member.Right : expression));
-            Hide(held, creation);
+                Hide(held, expression);
+            }
         }
 
         var name = type is { TypeKind: not TypeKind.Error }

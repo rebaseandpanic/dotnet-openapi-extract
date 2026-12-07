@@ -1368,6 +1368,21 @@ public class MultiStatementValueTests
             """,
             "/components/securitySchemes/OAuth", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic
         },
+        {
+            "key of the indexed initializer of a collection the walk does not follow",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var index = new System.Collections.Concurrent.ConcurrentDictionary<OpenApiInfo, int>
+            {
+                [info] = 1 // MARK
+            };
+            foreach (var key in index.Keys)
+                key.Title = "Changed";
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]
