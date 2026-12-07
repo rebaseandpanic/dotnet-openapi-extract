@@ -1433,6 +1433,165 @@ public class MultiStatementValueTests
             form + ": " + TraceBuild.Seen(diagnostics));
     }
 
+    /// <summary>
+    /// A call of a method of the project, bound or read by its one fitting declaration (ПР-8): an object it passes into
+    /// <c>params</c>, or to a declaration without a body, goes where the walk does not follow it (US-5 «уход»). The
+    /// Program.cs, and the inputs of the extraction: with the PDB, without it (implicit usings not compiled), or without
+    /// the assembly of Swashbuckle's options.
+    /// </summary>
+    public static TheoryData<string, string, Inputs> EscapesAtACall => new()
+    {
+        {
+            "second element of params of an extension whose namespace is imported only implicitly",
+            """
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var receiver = new OpenApiInfo { Title = "Receiver", Version = "1" };
+            var first = new OpenApiInfo { Title = "First", Version = "1" };
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            receiver.ApplyTitles(first, info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            namespace System.Linq
+            {
+                public static class ReviewDocsExtensions
+                {
+                    public static void ApplyTitles(this OpenApiInfo receiver, params OpenApiInfo[] items)
+                    {
+                        items[0].Title = "First changed";
+                        items[1].Title = "Changed";
+                    }
+                }
+            }
+            """,
+            Inputs.WithoutPdb
+        },
+        {
+            "tail of params of a static method whose namespace is imported only implicitly",
+            """
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var first = new OpenApiInfo { Title = "First", Version = "1" };
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            ReviewTitles.Apply("Changed", first, info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            namespace System.Linq
+            {
+                public static class ReviewTitles
+                {
+                    public static void Apply(string title, params OpenApiInfo[] items)
+                    {
+                        foreach (var item in items)
+                            item.Title = title;
+                    }
+                }
+            }
+            """,
+            Inputs.WithoutPdb
+        },
+        {
+            "params of an extension on options whose assembly is missing",
+            ProgramHeader + """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.Rename(info); // MARK
+                c.SwaggerDoc("v1", info);
+            });
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Rename(this SwaggerGenOptions options, params OpenApiInfo[] items) =>
+                    items[0].Title = "Changed";
+            }
+            """,
+            Inputs.WithoutSwaggerGen
+        },
+        {
+            "argument of a method of the project without a body",
+            ProgramHeader + """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Native.Touch(info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Native
+            {
+                [System.Runtime.InteropServices.DllImport("docs")]
+                public static extern void Touch(OpenApiInfo info);
+            }
+            """,
+            Inputs.WithPdb
+        },
+    };
+
+    /// <summary>The inputs of an extraction of a Program.cs of a test.</summary>
+    public enum Inputs
+    {
+        WithPdb,
+        WithoutPdb,
+        WithoutSwaggerGen,
+    }
+
+    [Theory]
+    [MemberData(nameof(EscapesAtACall))]
+    public void ObjectPassedWhereTheCallDoesNotFollowIt_IsUnknown_WithTheWarningAtTheCall(string form, string program, Inputs inputs)
+    {
+        // US-5 «уход», on the bound path and on the path of ПР-8 alike: the title is the one the tool gives, with the warning
+        // of the info at the call.
+        var (document, diagnostics) = inputs switch
+        {
+            Inputs.WithoutPdb => TraceBuild.WithProgramWithoutPdb(SwaggerDll, program),
+            Inputs.WithoutSwaggerGen => WithProgramWithoutFile(SwaggerDll, program, "Swashbuckle.AspNetCore.SwaggerGen.dll"),
+            _ => TraceBuild.WithProgram(SwaggerDll, program),
+        };
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            form + ": " + TraceBuild.Seen(diagnostics));
+    }
+
+    /// <summary>
+    /// The fixture <paramref name="dll"/> built with its Program.cs replaced by <paramref name="program"/>, from a copy of its
+    /// output without <paramref name="fileName"/>: a reference of the compilation is missing.
+    /// </summary>
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) WithProgramWithoutFile(string dll, string program, string fileName)
+    {
+        using var root = BuildOutputVariants.SourceRootCopy(dll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), program);
+        using var output = BuildOutputVariants.CopyOf(dll).WithoutFile(fileName);
+        return ConfigFormsBuild.Build(output.AssemblyPath, root.Path);
+    }
+
+    [Theory]
+    [MemberData(nameof(MoreEscapes))]
+    public void ObjectThatEscapesThroughAnotherForm_IsUnknown_WithTheWarningOfItsAreaAtTheEscape(
+        string form, string body, string pointer, string? fallback, string code)
+    {
+        // US-5 «уход»: the field the escape touches is not from the source — the value of the tool, or absent — with the
+        // warning of its area at the escape.
+        var program = ProgramHeader + body;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        if (fallback == null)
+            TraceBuild.At(document, pointer).Should().BeNull(form + ": " + TraceBuild.Seen(diagnostics));
+        else
+            TraceBuild.Text(document, pointer).Should().Be(fallback, form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == code && d.SourceLocation == ProgramLine(program, "// MARK"),
+            form + ": " + TraceBuild.Seen(diagnostics));
+    }
+
     // =========================================================================
     // M080 · ОСТ-3-4: an early read is the one source of the unknown fields
     // =========================================================================

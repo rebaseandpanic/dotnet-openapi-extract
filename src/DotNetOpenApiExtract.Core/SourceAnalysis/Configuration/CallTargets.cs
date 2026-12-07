@@ -203,7 +203,8 @@ internal sealed class CallTargets
             .FirstOrDefault(HasBody);
     }
 
-    private static bool HasBody(SyntaxNode declaration) => declaration switch
+    /// <summary>Whether a method or local function declaration has a body the walk reads.</summary>
+    internal static bool HasBody(SyntaxNode declaration) => declaration switch
     {
         MethodDeclarationSyntax method => method.Body != null || method.ExpressionBody != null,
         LocalFunctionStatementSyntax function => function.Body != null || function.ExpressionBody != null,

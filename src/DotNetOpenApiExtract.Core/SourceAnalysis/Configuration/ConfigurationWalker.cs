@@ -1836,12 +1836,13 @@ internal sealed class ConfigurationWalker
         // The receiver of an instance method is its this, which the walk does not follow (US-5 «уход»).
         if (symbol is { IsStatic: false, IsExtensionMethod: false } || symbol == null && !target.ReceiverIsThis)
             Escape([receiver], invocation);
-        var arguments = symbol != null
-            ? ArgumentValues(invocation, symbol, receiver)
-            : SyntacticArgumentValues(invocation, receiver, target.ReceiverIsThis);
+        var arguments = ArgumentValues(invocation, symbol, receiver, target.ReceiverIsThis);
 
+        // A method of the project without a body the walk reads binds no parameter: every argument escapes.
+        if (target.Candidates.Count == 0)
+            arguments(null);
         foreach (var candidate in target.Candidates)
-            EnterDeclaration(invocation, link, candidate, arguments);
+            EnterDeclaration(invocation, link, candidate, arguments(candidate));
         // A call whose body is not proved may run another body: what it does to an object it receives is not known.
         if (!link.IsProved)
             EscapeArguments(invocation);
@@ -1907,37 +1908,54 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// The values of the arguments of <paramref name="invocation"/> by the position of the parameter of
-    /// <paramref name="method"/> they bind to: the receiver of an extension call for its <c>this</c>
-    /// parameter, a named argument by its name, the others in order; a parameter without an argument is not
-    /// traced. The arguments are evaluated here, in order.
+    /// The values of the arguments of a call of the project, evaluated here once, in order, bound to the parameters of each
+    /// declaration it may run (ПР-4, ПР-8): the receiver to the <c>this</c> parameter of an extension, a named argument by
+    /// its name, the others in order; a parameter without an argument is not traced. The parameters are those of
+    /// <paramref name="method"/> when the call binds, else those the declaration is written with. An argument that lands in
+    /// <c>params</c> or past every parameter goes into an array the walk does not follow, and so does every argument and
+    /// the receiver of a declaration without a body (US-5 «уход»).
     /// </summary>
-    private Func<int, TracedValue> ArgumentValues(InvocationExpressionSyntax invocation, IMethodSymbol method, TracedValue receiver)
+    private Func<SyntaxNode?, Func<int, TracedValue>> ArgumentValues(
+        InvocationExpressionSyntax invocation, IMethodSymbol? method, TracedValue receiver, bool receiverIsThis)
     {
-        var definition = method.ReducedFrom ?? method;
-        var reduced = method.ReducedFrom != null;
-        var values = new TracedValue[definition.Parameters.Length];
-        Array.Fill(values, TracedValue.Unknown);
-        if (reduced && values.Length > 0)
-            values[0] = receiver;
-
-        var arguments = invocation.ArgumentList.Arguments;
-        for (var i = 0; i < arguments.Count; i++)
+        var arguments = invocation.ArgumentList.Arguments.Select(a => (Argument: a, Value: ArgumentValue(a.Expression))).ToList();
+        var definition = method?.ReducedFrom ?? method;
+        return declaration =>
         {
-            var argument = arguments[i];
-            var value = ArgumentValue(argument.Expression);
-            var position = argument.NameColon is { } named
-                ? definition.Parameters.IndexOf(definition.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text)!)
-                : i + (reduced ? 1 : 0);
-            if (position >= 0 && position < values.Length && !definition.Parameters[position].IsParams)
-                values[position] = value;
-            else
-                // An argument of params goes into an array the walk does not follow (US-5 «уход»).
-                Escape([value], invocation);
-        }
+            var parameters = definition != null
+                ? definition.Parameters.Select(p => (p.Name, p.IsParams)).ToList()
+                : DeclaredParameters(declaration).Select(p => (Name: p.Identifier.Text, IsParams: p.Modifiers.Any(SyntaxKind.ParamsKeyword))).ToList();
+            var values = new TracedValue[parameters.Count];
+            Array.Fill(values, TracedValue.Unknown);
+            var offset = receiverIsThis ? 1 : 0;
+            if (offset == 1 && values.Length > 0)
+                values[0] = receiver;
+            if (declaration == null || !CallTargets.HasBody(declaration))
+                Escape([receiver, .. arguments.Select(a => a.Value)], invocation);
 
-        return position => position >= 0 && position < values.Length ? values[position] : TracedValue.Unknown;
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var (argument, value) = arguments[i];
+                var position = argument.NameColon is { } named
+                    ? parameters.FindIndex(p => p.Name == named.Name.Identifier.Text)
+                    : i + offset;
+                if (position >= 0 && position < values.Length && !parameters[position].IsParams)
+                    values[position] = value;
+                else
+                    Escape([value], invocation);
+            }
+
+            return position => position >= 0 && position < values.Length ? values[position] : TracedValue.Unknown;
+        };
     }
+
+    /// <summary>The parameters a method or local function declaration is written with.</summary>
+    private static SeparatedSyntaxList<ParameterSyntax> DeclaredParameters(SyntaxNode? declaration) => declaration switch
+    {
+        MethodDeclarationSyntax method => method.ParameterList.Parameters,
+        LocalFunctionStatementSyntax function => function.ParameterList.Parameters,
+        _ => default,
+    };
 
     /// <summary>
     /// The value an argument passes to a method of the project. A lambda is a delegate the walk does not read there: what it
@@ -1951,21 +1969,6 @@ internal sealed class ConfigurationWalker
             return TracedValue.Unknown;
         }
         return Held(argument, Eval(argument));
-    }
-
-    /// <summary>
-    /// The values of the arguments of a call that does not bind, by position in the declaration the
-    /// syntactic rule matched: the receiver for the <c>this</c> parameter of an extension, then the
-    /// arguments in order. The arguments are evaluated here, in order.
-    /// </summary>
-    private Func<int, TracedValue> SyntacticArgumentValues(InvocationExpressionSyntax invocation, TracedValue receiver, bool receiverIsThis)
-    {
-        var values = new List<TracedValue>();
-        if (receiverIsThis)
-            values.Add(receiver);
-        foreach (var argument in invocation.ArgumentList.Arguments)
-            values.Add(ArgumentValue(argument.Expression));
-        return position => position >= 0 && position < values.Count ? values[position] : TracedValue.Unknown;
     }
 
     /// <summary>
@@ -2046,16 +2049,8 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>The bound types of the parameters of a method or local function declaration, in order (null where they do not bind).</summary>
-    private IReadOnlyList<ITypeSymbol?> ParameterTypes(SyntaxNode declaration)
-    {
-        var parameters = declaration switch
-        {
-            MethodDeclarationSyntax method => method.ParameterList.Parameters,
-            LocalFunctionStatementSyntax function => function.ParameterList.Parameters,
-            _ => default,
-        };
-        return parameters.Select(p => (Model(p.SyntaxTree)?.GetDeclaredSymbol(p) as IParameterSymbol)?.Type).ToList();
-    }
+    private IReadOnlyList<ITypeSymbol?> ParameterTypes(SyntaxNode declaration) =>
+        DeclaredParameters(declaration).Select(p => (Model(p.SyntaxTree)?.GetDeclaredSymbol(p) as IParameterSymbol)?.Type).ToList();
 
     /// <summary>
     /// A delegate that is not read: what it sets is not known, so the registration gives one action per area
