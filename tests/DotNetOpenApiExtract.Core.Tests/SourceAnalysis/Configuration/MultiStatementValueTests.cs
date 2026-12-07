@@ -1320,6 +1320,18 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "coalescing assignment to an alias that holds the object",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            OpenApiInfo? alias = info;
+            alias ??= new OpenApiInfo { Title = "Other", Version = "2" }; // MARK
+            alias.Title = "Changed";
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]

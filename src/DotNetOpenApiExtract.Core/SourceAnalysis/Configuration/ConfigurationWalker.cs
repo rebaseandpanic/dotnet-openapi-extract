@@ -1039,8 +1039,9 @@ internal sealed class ConfigurationWalker
             });
             if (LocalKey(assignment.Left) is { } coalesced)
             {
-                // The local holds what it held or the value written, which the walk does not tell apart (US-5 «уход»).
-                Escape([written], assignment);
+                // The local holds what it held or the value written, which the walk does not tell apart: both are
+                // reachable through it, and both go where the walk does not follow them (US-5 «уход»).
+                Escape([_frame.Env.GetValueOrDefault(coalesced) ?? TracedValue.Unknown, written], assignment);
                 SetLocal(_frame, coalesced, ValueStore.IsStored(_frame.Env.GetValueOrDefault(coalesced))
                     ? new FailedValue(assignment, ValueFailureKind.ConditionalWrite)
                     : TracedValue.Unknown, assignment);
