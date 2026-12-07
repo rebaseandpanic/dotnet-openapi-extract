@@ -1293,6 +1293,22 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "registration by a group of a local function that writes what it captures",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            builder.Services.AddSwaggerGen(Configure);
+            info.Title = "After";
+            builder.Build().Run();
+
+            void Configure(SwaggerGenOptions options)
+            {
+                info.Title = "During"; // MARK
+                options.SwaggerDoc("v1", info);
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]

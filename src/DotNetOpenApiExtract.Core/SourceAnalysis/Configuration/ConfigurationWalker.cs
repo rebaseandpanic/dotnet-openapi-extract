@@ -82,9 +82,10 @@ internal sealed class ConfigurationWalker
     /// A delegate of a registration being read, the body it is read in, and the serial of the first object created in it: an
     /// object created before it is one it reaches only through what it captures.
     /// </summary>
-    private sealed class HostDelegate(AnonymousFunctionExpressionSyntax lambda, int frame, long objects)
+    private sealed class HostDelegate(SyntaxNode node, int frame, long objects)
     {
-        public AnonymousFunctionExpressionSyntax Lambda { get; } = lambda;
+        /// <summary>The lambda, or the declaration of the method a group of a registration names.</summary>
+        public SyntaxNode Lambda { get; } = node;
 
         public int Frame { get; } = frame;
 
@@ -1997,9 +1998,20 @@ internal sealed class ConfigurationWalker
                 {
                     var types = ParameterTypes(candidate);
                     var count = types.Count - offset;
-                    EnterDeclaration(value, link, candidate, position => position < offset
-                        ? groupReceiver
-                        : arguments(position - offset, count, position < types.Count ? types[position] : null));
+                    // The host runs the method when it creates the options, as it runs a lambda (ПР-7): a variable it
+                    // captures is read in its last value, and its writes into what it captures are not modeled (US-5
+                    // «уход»). Its body is the frame the call makes.
+                    _hostDelegates.Add(new HostDelegate(candidate, _frames.Count, _objectSerial));
+                    try
+                    {
+                        EnterDeclaration(value, link, candidate, position => position < offset
+                            ? groupReceiver
+                            : arguments(position - offset, count, position < types.Count ? types[position] : null));
+                    }
+                    finally
+                    {
+                        _hostDelegates.RemoveAt(_hostDelegates.Count - 1);
+                    }
                 }
                 return;
             }
