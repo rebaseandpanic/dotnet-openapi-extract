@@ -31,20 +31,23 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// conditional, its link being the node of the choice.
 /// </para>
 /// <para>
-/// A body is read once per key — its node, the values of its parameters and captures, the states of the
-/// objects they reach, whether the configuration has ended, whether it runs under a foreign registration —
-/// and its summary is replayed at every call with that key: its traced body, the states it leaves the
-/// objects it was given in, the members it writes, the objects it hands out as fresh copies of their states
-/// as it left them. A summary also serves a call with other objects in the same states when the body changes
-/// only what it was given and no action of it shows those objects. A summary that stopped at a body above it
-/// on the path holds where those bodies are on the path again, and is never replayed under a path that holds
-/// a body it entered.
+/// An object of several statements (US-5) is computed while the only ways to it are locals and members of other
+/// such objects in code the walk reads. The first event that gives it another way — a holder the walk does not
+/// follow, code it does not read, a delegate it does not read, a return, <c>ref</c>/<c>out</c>, a choice, a
+/// write of a delegate of a registration — makes it and all it reaches gone for good, with the place of that
+/// event: no later write makes it known again.
 /// </para>
 /// <para>
-/// Each body is walked a bounded number of times, and its replays hand out a bounded number of objects
-/// (ИНВ-5): a call past the bound is not read. It takes nothing of another call: a call that receives
-/// configuration is a registration whose writes are not seen, and the objects it receives go to code the
-/// tool does not read at the call.
+/// A body whose arguments and captures reach such an object is walked anew at every call. A body that reaches
+/// none is read once per key: its node, the values of its parameters and captures, whether the configuration
+/// has ended, whether it runs under a foreign registration; and its traced body is replayed at every call
+/// with that key. A summary that stopped at a body above it on the path holds where those bodies are on the
+/// path again, and is never replayed under a path that holds a body it entered.
+/// </para>
+/// <para>
+/// Each body is walked a bounded number of times (ИНВ-5): a call past the bound is not read. It takes nothing
+/// of another call: a call that receives configuration is a registration whose writes are not seen, and the
+/// objects it receives are gone at the call.
 /// </para>
 /// </remarks>
 internal sealed class ConfigurationWalker
@@ -250,42 +253,36 @@ internal sealed class ConfigurationWalker
         // A body called under a registration proved to configure other options makes no write (ПР-5), and its summary
         // says so: the same body called on the host's path is another summary.
         var foreign = InForeign || callLink is { Failure: not null, Foreign: true };
-        var reached = ValueStore.Reached(bound.Concat(captured)).ToImmutableArray();
+        // A body whose arguments and captures reach an object of several statements is walked anew at every call: what it
+        // does depends on the state of the object and on what the object holds (US-5 «через метод»). Only a body that
+        // reaches none is kept as a summary of its key.
+        var fresh = ValueStore.Reached(bound.Concat(captured)).Any();
         // The run of a registration of a document the options or the document it receives come from is part of its key
         // (И3): an action of the body takes the name of that run, and a summary read under another run would give it
-        // the name of that one — also when a member or an entry of an object it reaches holds them (Л2).
-        var runs = RunsOf(bound.Concat(captured).Concat(reached.SelectMany(o => ValuesOf(o.State))));
-        var key = new SummaryKey(body, bound, captured, _configurationEnded, [.. Fingerprint(reached), .. runs]) { Foreign = foreign };
-        var shape = ShapeKey.Of(body, bound, captured, _configurationEnded, foreign, reached, runs);
-        // The summary of the same objects, or of objects in the same states that the body reads only through its
-        // arguments and captures (И1): a replay maps the objects of that summary onto these.
+        // the name of that one.
+        var key = new SummaryKey(body, bound, captured, _configurationEnded, RunsOf(bound.Concat(captured))) { Foreign = foreign };
         // A summary holds where the bodies it entered are not on the path, and the bodies its walk found on the path —
         // whose calls it did not follow — are on it again: the walk would enter and stop at the same bodies.
-        var replay = (_summaries.TryGetValue(key, out var summary) || _shapes.TryGetValue(shape, out summary))
+        Summary? summary = null;
+        var replay = !fresh && _summaries.TryGetValue(key, out summary)
             && !summary.Entered.Any(_stack.Contains) && summary.Cut.All(_stack.Contains)
             // The cells of the frames around it the summary depends on are the cells a walk here would take (Л2).
             && summary.Frames.All(_frames.Contains);
-        // A replay that hands out fresh objects makes as many as the summary hands: their count is part of the cost of
-        // the body (Ж2), so the objects replays make are bounded as the walks are.
-        var copies = replay && !summary!.HandedShown ? summary.Handed.Count : 0;
-        if (replay ? _copies.GetValueOrDefault(body) + copies > CopyBudget : _walks.GetValueOrDefault(body) >= WalkBudget)
+        if (!replay && _walks.GetValueOrDefault(body) >= WalkBudget)
         {
-            // ИНВ-5: the body was walked in as many distinct states, or its replays handed out as many objects, as the
-            // walk follows for one body.
+            // ИНВ-5: the body was walked as many times as the walk follows one body.
             NotFollowed(call, callLink, bound, captured, captures);
             return;
         }
 
         if (replay)
         {
-            _copies[body] = _copies.GetValueOrDefault(body) + copies;
             _frame.Cut.UnionWith(summary!.Cut);
-            Replay(summary, call, reached);
         }
         else
         {
             _walks[body] = _walks.GetValueOrDefault(body) + 1;
-            summary = Summarize(key, parameters, shape, reached);
+            summary = Summarize(key, parameters, fresh);
         }
 
         foreach (var entered in summary!.Entered)
@@ -296,7 +293,7 @@ internal sealed class ConfigurationWalker
             _configurationEnded = true;
     }
 
-    private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters, ShapeKey shape, ImmutableArray<TrackedObject> reached)
+    private Summary Summarize(SummaryKey key, SeparatedSyntaxList<ParameterSyntax> parameters, bool fresh)
     {
         var caller = _frame;
         var callerLinks = _links;
@@ -311,9 +308,7 @@ internal sealed class ConfigurationWalker
         var frame = new Frame(key.Body, _stack.Count, _frameSerial++);
         // The cells the key gives the walk: the same cells at every call with this key.
         // Fewer of them than there are only takes the identity of fewer cells as proved (Н1).
-        var keyCells = HoldingsOf(key.Arguments.Concat(key.Captured).Concat(reached.SelectMany(o => ValuesOf(o.State)))).Cells;
-        var before = Snapshot();
-        var createdBefore = _objects.Count;
+        var keyCells = HoldingsOf(key.Arguments.Concat(key.Captured)).Cells;
         _stack.Add(key.Body);
         _frames.Add(frame);
         _frame = frame;
@@ -343,37 +338,11 @@ internal sealed class ConfigurationWalker
         var cuts = frame.Cut.Where(_stack.Contains).ToImmutableHashSet();
         caller.Cut.UnionWith(cuts);
 
-        // The effect of the body on the objects created before it: the state each one it changed is left in. With
-        // the state those objects had in the key, a replay gives them the same states.
-        var effects = before.Where(b => !ReferenceEquals(b.Object.State, b.State)).Select(b => (b.Object, b.Object.State)).ToImmutableArray();
-        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended, effects);
-        // The objects the body creates and hands to an object of its caller: a replay hands fresh copies of them, as a
-        // walk creates new ones (US-5) — unless an action of the body itself shows one of them, which a replay shares
-        // with the first walk: then a replay hands a value not computed instead.
-        var created = new HashSet<TrackedObject>(_objects.Skip(createdBefore), ReferenceEqualityComparer.Instance);
-        var handed = created.Count == 0
-            ? []
-            : ValueStore.Reached(effects.SelectMany(e => e.State.Members.Select(m => m.Value).Concat(e.State.Entries.Select(x => x.Value))))
-                .Where(created.Contains).ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-        // The writes of members of the objects it was given — a write of the same value included — are the caller's
-        // writes too, and a replay makes them again (ПР-7): a delegate that wrote a member reads it as it wrote it.
-        var memberWrites = frame.MemberWrites.Where(w => !created.Contains(w.Object)).ToImmutableArray();
-        caller.MemberWrites.UnionWith(memberWrites);
-        // The states the handed objects have as the body leaves them (Ж3): a write of the caller after the call does not
-        // reach a later copy.
-        summary = summary with
-        {
-            MemberWrites = memberWrites,
-            Handed = handed,
-            HandedStates = [.. handed.Select(o => (o, o.State))],
-            HandedShown = handed.Count > 0 && Shows(summary.Body, handed, new(ReferenceEqualityComparer.Instance)),
-            Cut = cuts,
-        };
+        var summary = new Summary(new TracedBody(key.Body, frame.Entries), frame.Entered.ToImmutableHashSet(), ended) { Cut = cuts };
         // The cells it holds, at every depth of its calls, that are not variables of a frame its walk made (Л2, Н2): a
         // variable of such a frame is written only while its frame runs. The cells the key of a call in it proved are
         // proved for that call only: this body holds them too, and its caller proves them again with its own key.
-        var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action))
-                .Concat(effects.Concat(summary.HandedStates).SelectMany(e => ValuesOf(e.State))));
+        var holdings = HoldingsOf(summary.Body.Entries.OfType<ActionEntry>().SelectMany(e => ViewValues(e.Action)));
         var held = holdings.Cells
             .Union(summary.Body.Entries.OfType<CallEntry>().SelectMany(c => _freeCells.GetValueOrDefault(c.Body, [])))
             .Where(c => !(_cellFrames.TryGetValue(c, out var home) && home.Serial >= frame.Serial))
@@ -386,7 +355,7 @@ internal sealed class ConfigurationWalker
         // replay of it nor of a body that calls it (Н1).
         if (!holdings.Complete || summary.Body.Entries.OfType<CallEntry>().Any(c => _partlyGathered.Contains(c.Body)))
             _partlyGathered.Add(summary.Body);
-        var replayable = !_partlyGathered.Contains(summary.Body) && free.All(_cellFrames.ContainsKey)
+        var replayable = !fresh && !_partlyGathered.Contains(summary.Body) && free.All(_cellFrames.ContainsKey)
             // A call past the bound in it read the values held where the walk does not follow them, which grow: the next
             // call may find more (П2).
             && !frame.NotFollowedInside;
@@ -395,135 +364,15 @@ internal sealed class ConfigurationWalker
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
         // path again.
         if (replayable && !CapturesOf(key.Body).Writes)
-        {
-            _summaries[key] = summary with { Objects = reached };
-            // The summary holds for other objects in the same states when the body changes only objects its arguments
-            // and captures reach, and no action of it shows one of them: the views of its actions are shared by
-            // every replay, and an object they show is the object of the first walk.
-            var given = reached.ToImmutableHashSet<TrackedObject>(ReferenceEqualityComparer.Instance);
-            if (effects.All(e => given.Contains(e.Object))
-                && !Shows(summary.Body, given, new(ReferenceEqualityComparer.Instance)))
-                _shapes[shape] = summary with { Objects = reached };
-        }
+            _summaries[key] = summary;
         return summary;
     }
 
-    /// <summary>The most bodies of one method the walk reads in distinct states before it stops following its calls (ИНВ-5).</summary>
+    /// <summary>The most times the walk reads one body before it stops following its calls (ИНВ-5).</summary>
     private const int WalkBudget = 256;
 
     /// <summary>How many times each body was walked.</summary>
     private readonly Dictionary<SyntaxNode, int> _walks = [];
-
-    /// <summary>The most objects the replays of one body hand out (ИНВ-5, Ж2): a replay past it is a call not followed.</summary>
-    private const int CopyBudget = 4096;
-
-    /// <summary>How many objects the replays of each body handed out.</summary>
-    private readonly Dictionary<SyntaxNode, int> _copies = [];
-
-    /// <summary>
-    /// A replay of <paramref name="summary"/> at <paramref name="call"/>: the writes the body makes into the objects it
-    /// was given, as a walk would make them (US-5). An object the body creates and hands out is a fresh copy at each
-    /// replay — or, when an action of the body shows it, a value not computed at the call.
-    /// </summary>
-    private void Replay(Summary summary, SyntaxNode call, ImmutableArray<TrackedObject> reached)
-    {
-        // The objects of the summary's walk, in the order the key reached them, are these objects in the same order.
-        var objects = new Dictionary<TrackedObject, TrackedObject>(ReferenceEqualityComparer.Instance);
-        for (var i = 0; i < summary.Objects.Length; i++)
-        {
-            if (!ReferenceEquals(summary.Objects[i], reached[i]))
-                objects[summary.Objects[i]] = reached[i];
-        }
-
-        FailedValue? failed = summary.HandedShown ? new FailedValue(call, ValueFailureKind.Escaped) : null;
-        if (summary.Handed.Count > 0 && failed == null)
-        {
-            foreach (var original in summary.Handed)
-                objects[original] = new TrackedObject(original.Creation) { Serial = _objectSerial++ };
-        }
-
-        // A captured variable or a member read through one leads through a cell of the first walk, which a replay does not
-        // make anew: when that way reaches an object the replay maps onto another, the value is not computed at the call (И2).
-        bool Stale(TracedValue value) =>
-            ValueStore.Reached(Edges(value)).Any(o => objects.ContainsKey(o) || summary.Handed.Contains(o));
-        TracedValue Map(TracedValue value) => value switch
-        {
-            ReferenceValue { Object: var o } when failed != null && summary.Handed.Contains(o) => failed,
-            ReferenceValue { Object: var o } when objects.TryGetValue(o, out var mapped) => new ReferenceValue(mapped),
-            CapturedValue or DeferredMemberValue when Stale(value) => new FailedValue(call, ValueFailureKind.Escaped),
-            _ => value,
-        };
-
-        if (failed == null)
-        {
-            foreach (var (original, state) in summary.HandedStates)
-            {
-                var copy = objects[original];
-                copy.State = state.Map(Map);
-                _objects.Add(copy);
-            }
-        }
-
-        var writes = summary.MemberWrites.ToLookup<(TrackedObject Object, string Member), TrackedObject, string>(w => w.Object, w => w.Member, ReferenceEqualityComparer.Instance);
-        foreach (var (tracked, state) in summary.Effects)
-            Write(objects.GetValueOrDefault(tracked, tracked), objects.Count > 0 || failed != null ? state.Map(Map) : state, [.. writes[tracked]]);
-        // A write that left a member as it was changed no state, and is made again all the same.
-        var changed = summary.Effects.Select(e => e.Object).ToHashSet(ReferenceEqualityComparer.Instance);
-        foreach (var group in writes.Where(g => !changed.Contains(g.Key)))
-        {
-            var tracked = objects.GetValueOrDefault(group.Key, group.Key);
-            Write(tracked, tracked.State, [.. group]);
-        }
-    }
-
-    /// <summary>
-    /// <paramref name="value"/> and every value it reads through: the value of a captured variable, the owner of a member
-    /// read through one, down to the object.
-    /// </summary>
-    private static IEnumerable<TracedValue> Edges(TracedValue value)
-    {
-        for (var depth = 0; depth < 64; depth++)
-        {
-            yield return value;
-            switch (value)
-            {
-                case CapturedValue captured:
-                    value = captured.Cell.Value;
-                    break;
-                case DeferredMemberValue deferred:
-                    value = deferred.Owner;
-                    break;
-                default:
-                    yield break;
-            }
-        }
-    }
-
-    /// <summary>The summaries that hold for any objects in the states of their key (И1).</summary>
-    private readonly Dictionary<ShapeKey, Summary> _shapes = [];
-
-    /// <summary>
-    /// Whether a view of an action of <paramref name="body"/>, at any depth of its calls, reaches one of
-    /// <paramref name="objects"/> — through its members, or through a cell or a member read through one on its way: a
-    /// replay shares that way with the first walk (Н2). A view that holds more than can be gathered may reach any.
-    /// </summary>
-    private static bool Shows(TracedBody body, IReadOnlySet<TrackedObject> objects, HashSet<TracedBody> seen)
-    {
-        if (!seen.Add(body))
-            return false;
-        foreach (var entry in body.Entries)
-        {
-            switch (entry)
-            {
-                case ActionEntry { Action: var action }
-                    when HoldingsOf(ViewValues(action)) is var holdings && (!holdings.Complete || holdings.Objects.Any(objects.Contains)):
-                    return true;
-                case CallEntry { Body: var nested } when Shows(nested, objects, seen):
-                    return true;
-            }
-        }
-        return false;
-    }
 
     /// <summary>
     /// A call of a body the walk no longer reads (ИНВ-5, Ж1): what the body could do is not known, and nothing of another
@@ -2767,31 +2616,13 @@ internal sealed class ConfigurationWalker
     /// Gives <paramref name="tracked"/> the state <paramref name="state"/>: a write, unless the configuration has
     /// ended (the document reads the options as the configuration leaves them).
     /// </summary>
-    private void Write(TrackedObject tracked, ObjectState state, IReadOnlyCollection<string>? written = null)
+    private void Write(TrackedObject tracked, ObjectState state)
     {
         // A registration proved to configure other options does not run on the host's (ПР-5): its writes are not made. An
         // object gone where the walk does not follow it stays unknown (US-5 «уход»).
         if (_configurationEnded || InForeign || tracked.Gone != null)
             return;
-        // The writes a body makes, kept by its summary: a replay makes them again, value equal or not (ПР-7).
-        foreach (var name in WrittenNames(tracked.State, state, written))
-            _frame.MemberWrites.Add((tracked, name));
         tracked.State = state;
-    }
-
-    /// <summary>
-    /// The members a write from <paramref name="before"/> to <paramref name="after"/> writes: those it names
-    /// (<paramref name="written"/>, a write of the same value included) and those whose value changed.
-    /// </summary>
-    private static List<string> WrittenNames(ObjectState before, ObjectState after, IReadOnlyCollection<string>? written)
-    {
-        var failed = !Equals(before.Failure, after.Failure);
-        var names = before.Members.Select(m => m.Name).Concat(after.Members.Select(m => m.Name)).Distinct(StringComparer.Ordinal)
-            .Where(name => failed || !Equals(before.Member(name), after.Member(name)))
-            .ToList();
-        if (written != null)
-            names.AddRange(written.Except(names, StringComparer.Ordinal));
-        return names;
     }
 
     /// <summary>
@@ -2828,7 +2659,7 @@ internal sealed class ConfigurationWalker
             ? Held(assignment.Right, value)
             : new FailedValue(assignment, ValueFailureKind.NotStraight);
         if (!WrittenByTheDelegate(path, tracked, [value], assignment))
-            Write(tracked, tracked.State.With(name, held, assignment, assignment.Right), [name]);
+            Write(tracked, tracked.State.With(name, held, assignment, assignment.Right));
     }
 
     /// <summary>
@@ -3052,16 +2883,13 @@ internal sealed class ConfigurationWalker
     private const int HoldingsBudget = 4096;
 
     /// <summary>
-    /// What values hold, at any depth: the cells of captured variables they read through, and the objects they reach —
-    /// through the cells, the owners of members read through them, and the members and
-    /// entries of the objects they reach. <see cref="Complete"/> is <see langword="false"/> when the values hold more than
+    /// The cells of captured variables values read through, at any depth: through the cells, the owners of members read
+    /// through them, and the members and entries of the objects they reach. <see cref="Complete"/> is <see langword="false"/> when the values hold more than
     /// the gathering visits: whoever needs all of them then takes the way that keeps nothing (Н1).
     /// </summary>
     private sealed class Holdings
     {
         public HashSet<VariableCell> Cells { get; } = new(ReferenceEqualityComparer.Instance);
-
-        public HashSet<TrackedObject> Objects { get; } = new(ReferenceEqualityComparer.Instance);
 
         public bool Complete { get; set; } = true;
     }
@@ -3091,7 +2919,6 @@ internal sealed class ConfigurationWalker
                     pending.Push(deferred.Owner);
                     break;
                 case ReferenceValue { Object: var tracked } when expanded.Add(tracked):
-                    holdings.Objects.Add(tracked);
                     foreach (var held in ValuesOf(tracked.State))
                         pending.Push(held);
                     break;
@@ -3119,10 +2946,6 @@ internal sealed class ConfigurationWalker
 
         public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_views);
     }
-
-    /// <summary>The fingerprint of the state values can read: each object they reach, with the state it has.</summary>
-    private static ImmutableArray<object> Fingerprint(ImmutableArray<TrackedObject> reached) =>
-        [.. reached.SelectMany(o => new object[] { o, o.State })];
 
     // =========================================================================
     // Symbols and values
@@ -3225,9 +3048,6 @@ internal sealed class ConfigurationWalker
         /// <summary>The bodies on the path whose calls this body, or a body it called, did not follow.</summary>
         public HashSet<SyntaxNode> Cut { get; } = [];
 
-        /// <summary>The members of objects this body, or a body it called, wrote.</summary>
-        public HashSet<(TrackedObject Object, string Member)> MemberWrites { get; } = [];
-
         /// <summary>The latest write of each local: where its value came from.</summary>
         public Dictionary<object, SyntaxNode> LastWrite { get; } = new(KeyComparer.Instance);
 
@@ -3239,27 +3059,11 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// A summary of a body: its trace, the bodies it entered, whether it ends the configuration, and its effect on
-    /// the objects created before it — the state it leaves each one it changed in (US-5).
+    /// A summary of a body that reaches no object of several statements: its trace, the bodies it entered, and whether it
+    /// ends the configuration.
     /// </summary>
-    private sealed record Summary(
-        TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration, ImmutableArray<(TrackedObject Object, ObjectState State)> Effects)
+    private sealed record Summary(TracedBody Body, ImmutableHashSet<SyntaxNode> Entered, bool EndsConfiguration)
     {
-        /// <summary>The objects the body creates and hands to an object of its caller.</summary>
-        public ImmutableHashSet<TrackedObject> Handed { get; init; } = [];
-
-        /// <summary>The members of objects the body was given that it writes, a write of the same value included.</summary>
-        public ImmutableArray<(TrackedObject Object, string Member)> MemberWrites { get; init; } = [];
-
-        /// <summary>Each of <see cref="Handed"/> in the state the body leaves it in: what a replay copies.</summary>
-        public ImmutableArray<(TrackedObject Object, ObjectState State)> HandedStates { get; init; } = [];
-
-        /// <summary>Whether an action of the body shows one of <see cref="Handed"/>.</summary>
-        public bool HandedShown { get; init; }
-
-        /// <summary>The objects the arguments and captures of the walk reached, in the order of its key.</summary>
-        public ImmutableArray<TrackedObject> Objects { get; init; } = [];
-
         /// <summary>The bodies above it on the path whose calls the walk did not follow.</summary>
         public ImmutableHashSet<SyntaxNode> Cut { get; init; } = [];
 
@@ -3269,10 +3073,9 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// The key of a summary: the body, the values of its parameters, the values of the locals it captures
-    /// from the body that declares it (a local function), whether the configuration has ended, and the
-    /// fingerprint of the state it can read — every object those values reach, by identity, with the state it has,
-    /// compared by value: a body that writes the same values again finds its summary (US-5, ИНВ-5) — and the runs of the
-    /// registrations of documents its options come from (И3).
+    /// from the body that declares it (a local function), whether the configuration has ended, and the runs of the
+    /// registrations of documents its options come from (И3). None of those values reaches an object of several
+    /// statements: a body that reaches one is walked anew at every call (US-5).
     /// </summary>
     private sealed record SummaryKey(
         SyntaxNode Body, ImmutableArray<TracedValue> Arguments, ImmutableArray<TracedValue> Captured, bool ConfigurationEnded, ImmutableArray<object> State)
@@ -3299,80 +3102,6 @@ internal sealed class ConfigurationWalker
                 hash.Add(part);
             return hash.ToHashCode();
         }
-    }
-
-    /// <summary>
-    /// A key of a call that does not tell objects apart: each object its arguments and captures reach is its position in
-    /// the order they reach it, and its state holds the positions of the objects it holds. Two calls have the same
-    /// shape when they pass objects in the same states, linked the same way.
-    /// </summary>
-    private sealed class ShapeKey : IEquatable<ShapeKey>
-    {
-        private static readonly List<TrackedObject> Positions = [];
-
-        private readonly SyntaxNode _body;
-        private readonly bool _ended;
-        private readonly bool _foreign;
-        private readonly ImmutableArray<object> _parts;
-        private readonly int _hash;
-
-        private ShapeKey(SyntaxNode body, bool ended, bool foreign, ImmutableArray<object> parts)
-        {
-            _body = body;
-            _ended = ended;
-            _foreign = foreign;
-            _parts = parts;
-            var hash = new HashCode();
-            hash.Add(body);
-            hash.Add(ended);
-            hash.Add(foreign);
-            foreach (var part in parts)
-                hash.Add(part);
-            _hash = hash.ToHashCode();
-        }
-
-        public static ShapeKey Of(
-            SyntaxNode body, ImmutableArray<TracedValue> bound, ImmutableArray<TracedValue> captured, bool ended, bool foreign, ImmutableArray<TrackedObject> reached,
-            ImmutableArray<object> runs)
-        {
-            var position = new Dictionary<TrackedObject, TrackedObject>(ReferenceEqualityComparer.Instance);
-            lock (Positions)
-            {
-                for (var i = 0; i < reached.Length; i++)
-                {
-                    if (Positions.Count == i)
-                        Positions.Add(new TrackedObject(null));
-                    position[reached[i]] = Positions[i];
-                }
-            }
-
-            TracedValue Map(TracedValue value) =>
-                value is ReferenceValue { Object: var o } && position.TryGetValue(o, out var at) ? new ReferenceValue(at) : value;
-
-            var parts = ImmutableArray.CreateBuilder<object>();
-            parts.Add(bound.Length);
-            foreach (var value in bound)
-                parts.Add(Map(value));
-            parts.Add(captured.Length);
-            foreach (var value in captured)
-                parts.Add(Map(value));
-            foreach (var tracked in reached)
-            {
-                parts.Add(tracked.Creation ?? (object)tracked);
-                parts.Add(tracked.State.Map(Map));
-            }
-            foreach (var run in runs)
-                parts.Add(run);
-            return new ShapeKey(body, ended, foreign, parts.ToImmutable());
-        }
-
-        public bool Equals(ShapeKey? other) =>
-            other != null && _hash == other._hash && _body == other._body && _ended == other._ended && _foreign == other._foreign
-            && _parts.SequenceEqual(other._parts);
-
-        public override bool Equals(object? obj) => Equals(obj as ShapeKey);
-
-        public override int GetHashCode() => _hash;
     }
 
     /// <summary>The locals a local function captures from the bodies around it, and whether it writes one of them.</summary>
