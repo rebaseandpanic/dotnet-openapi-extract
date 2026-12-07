@@ -115,9 +115,10 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// The variables whose every later value goes where the walk does not follow it (US-5 «уход»): captured by a delegate
-    /// the walk does not read, or the root of a way a delegate of a registration wrote or handed away through.
+    /// the walk does not read, or the root of a way a delegate of a registration wrote or handed away through — each with
+    /// the first such event, where every later value goes.
     /// </summary>
-    private readonly HashSet<object> _escapingVariables = new(KeyComparer.Instance);
+    private readonly Dictionary<object, FailedValue> _escapingVariables = new(KeyComparer.Instance);
 
     /// <summary>
     /// The variables a delegate of a registration wrote from the code around it (US-5 «уход»): the delegate runs after the
@@ -453,7 +454,7 @@ internal sealed class ConfigurationWalker
         // every later value of a variable it captures: it may keep a delegate over it.
         Escape(bound.Concat(captured), call);
         foreach (var symbol in captures.Symbols)
-            _escapingVariables.Add(symbol);
+            _escapingVariables.TryAdd(symbol, new FailedValue(call, ValueFailureKind.Escaped));
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
         if (!captures.Writes || _configurationEnded || InForeign)
             return;
@@ -2389,8 +2390,8 @@ internal sealed class ConfigurationWalker
         if (InForeign && _foreignScope is { } scope && !InForeignScope(frame, key, scope))
             return;
         // A value given to a variable whose values escape goes where the walk does not follow it (US-5 «уход»).
-        if (_escapingVariables.Contains(key))
-            Escape([value], place ?? frame.Body);
+        if (_escapingVariables.TryGetValue(key, out var escaping))
+            Escape([value], escaping.Place);
         // A delegate of a registration that writes a variable it captures runs after the configuration, and its writes
         // are not modeled: the variable is not known from that write on, whatever is written to it later, and what the
         // delegate gave it goes where the walk does not follow it (US-5 «уход», ПР-7).
@@ -2733,14 +2734,16 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// A write the walk cannot place: of a member or an entry of an object it does not follow there, or of one gone where it
-    /// does not follow it. What it writes is held where the walk does not follow it (Н6, US-5 «уход»). A way of members
-    /// read through a captured variable that the walk does not resolve leads to an object of what its start reaches: each
-    /// of them goes there too.
+    /// does not follow it. What it writes is held where the walk does not follow it (Н6, US-5 «уход»). A captured variable,
+    /// or a way of members read through one, that the walk does not resolve to an object leads, when the delegate runs, to
+    /// an object of what its start reaches then: each of them goes there too, and so does every later value of the
+    /// variable.
     /// </summary>
     private void UnplacedWrite(TracedValue path, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
     {
         Hide(written, place);
-        if (path is DeferredMemberValue)
+        // A write through a captured variable that holds no object now writes the one it holds when the delegate runs.
+        if (path is CapturedValue or DeferredMemberValue)
             Escape([StartOf(path)], place);
     }
 
@@ -2797,7 +2800,7 @@ internal sealed class ConfigurationWalker
             {
                 case CapturedValue { Cell: var cell }:
                     if (cell.Key != null)
-                        _escapingVariables.Add(cell.Key);
+                        _escapingVariables.TryAdd(cell.Key, failure ??= new FailedValue(place, ValueFailureKind.Escaped));
                     pending.Push(cell.Value);
                     break;
                 case DeferredMemberValue:
@@ -2830,7 +2833,7 @@ internal sealed class ConfigurationWalker
             : [];
         foreach (var symbol in symbols)
         {
-            _escapingVariables.Add(symbol);
+            _escapingVariables.TryAdd(symbol, new FailedValue(place, ValueFailureKind.Escaped));
             Escape([CapturedLocal(symbol)], place);
         }
     }

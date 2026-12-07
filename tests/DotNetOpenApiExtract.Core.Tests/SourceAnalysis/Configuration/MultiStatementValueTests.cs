@@ -1309,6 +1309,17 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "write of a delegate through a captured variable that holds null at the registration",
+            """
+            OpenApiInfo info = null!;
+            builder.Services.AddSwaggerGen(c => info.Title = "FromDelegate"); // MARK
+            info = new OpenApiInfo { Title = "FromConfiguration", Version = "1" };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]
