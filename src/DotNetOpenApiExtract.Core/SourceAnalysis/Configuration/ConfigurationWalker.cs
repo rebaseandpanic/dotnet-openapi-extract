@@ -1163,9 +1163,11 @@ internal sealed class ConfigurationWalker
         }
 
         // A member of an object a delegate reads through a captured variable is read as the configuration leaves
-        // the object (ПР-7); any other member of an object the walk follows, as its last write gave it (US-5).
+        // the object (ПР-7) — also when the way does not lead to an object now, or is deeper than its resolution: the read
+        // keeps the way, and a write through it reaches all the start of the way reaches (US-5 «уход»). Any other member
+        // of an object the walk follows is read as its last write gave it (US-5).
         var resolved = ValueStore.Deref(receiver);
-        if (receiver is CapturedValue or DeferredMemberValue && resolved is ReferenceValue)
+        if (receiver is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
             return new DeferredMemberValue(receiver, name);
         if (resolved is ReferenceValue { Object: var owner })
         {
@@ -2484,7 +2486,7 @@ internal sealed class ConfigurationWalker
             {
                 var owner = ValueOfPath(member.Expression);
                 var resolved = ValueStore.Deref(owner);
-                if (owner is CapturedValue or DeferredMemberValue && resolved is ReferenceValue)
+                if (owner is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
                     return new DeferredMemberValue(owner, member.Name.Identifier.Text);
                 if (resolved is ReferenceValue { Object: var tracked })
                     return tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
@@ -2494,6 +2496,12 @@ internal sealed class ConfigurationWalker
                 return TracedValue.Unknown;
         }
     }
+
+    /// <summary>
+    /// Whether a way through a captured variable that resolves to <paramref name="resolved"/> now may lead to an object
+    /// when a delegate runs: an object, a value not computed, nothing known yet — not the value of an expression.
+    /// </summary>
+    private static bool IsWayOfMembers(TracedValue resolved) => resolved is ReferenceValue or FailedValue or UnknownValue;
 
     /// <summary>The value a way of members read through starts at: the owner of the first member on it.</summary>
     private static TracedValue StartOf(TracedValue value)
