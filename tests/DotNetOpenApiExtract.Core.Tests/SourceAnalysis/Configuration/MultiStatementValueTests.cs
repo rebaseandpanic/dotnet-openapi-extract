@@ -166,18 +166,19 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void CapturedVariablePassedToAMethodInTheDelegate_IsItsValueAtTheCall()
+    public void CapturedVariableTheDelegateWrites_IsUnknown_AtTheWriteOfTheDelegate()
     {
-        // ПР-7: the host runs the delegate after the configuration; the method gets the variable as it is at its
-        // call, before the delegate writes it again.
-        var (document, diagnostics) = BuildModernApi("""
+        // US-5 «уход», ПР-7: the delegate runs after the configuration, and its write of the variable it captures is not
+        // modeled — the policy the method gets is not computed: the default, with the warning of json at the write.
+        const string body = """
             var policy = JsonNamingPolicy.CamelCase;
             builder.Services.AddControllers().AddJsonOptions(o =>
             {
                 Json.Apply(o, policy);
-                policy = JsonNamingPolicy.SnakeCaseLower;
+                policy = JsonNamingPolicy.SnakeCaseLower; // MARK
             });
-            """, """
+            """;
+        var (document, diagnostics) = BuildModernApi(body, """
             static class Json
             {
                 public static void Apply(Microsoft.AspNetCore.Mvc.JsonOptions o, JsonNamingPolicy policy) =>
@@ -188,7 +189,8 @@ public class MultiStatementValueTests
         var name = PropertyName(document, "OrderSummaryHttp");
         name.Should().NotContain("_");
         char.IsLower(name[0]).Should().BeTrue(name);
-        diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.JsonOptionsNonLiteralSetting
+            && d.SourceLocation == ProgramLine(JsonHeader + body, "// MARK"), TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
@@ -252,22 +254,13 @@ public class MultiStatementValueTests
         diagnostics.Where(d => AreaCodes.Contains(d.Code)).Should().BeEmpty(TraceBuild.Seen(diagnostics));
     }
 
-    public static TheoryData<string, string> MemberPassedToAMethodInTheDelegate => new()
-    {
-        // what the delegate does around the call, the name the scheme gets: the value at the call
-        { "Schemes.Define(c, info.Version!);\n    info.Version = \"After\";", "Between" },
-        { "info.Version = \"Inside\";\n    Schemes.Define(c, info.Version!);", "Inside" },
-        { "Schemes.Define(c, info.Version!);", "Between" },
-    };
-
-    [Theory]
-    [MemberData(nameof(MemberPassedToAMethodInTheDelegate))]
-    public void MemberOfACapturedObjectPassedToAMethod_IsItsValueAtTheCall(string inDelegate, string expected)
+    [Fact]
+    public void MemberOfACapturedObjectPassedToAMethod_IsItsValueAsTheConfigurationLeavesIt()
     {
         // ПР-7, US-5 «через метод»: the delegate runs after the configuration, so the write the configuration makes
-        // after the registration comes first; a write of the delegate before the call is seen, one after it is not.
+        // after the registration comes first; the method is walked in that state.
         var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\", Version = \"Before\" };\n"
-            + "builder.Services.AddSwaggerGen(c =>\n{\n    " + inDelegate + "\n});\n"
+            + "builder.Services.AddSwaggerGen(c =>\n{\n    Schemes.Define(c, info.Version!);\n});\n"
             + "info.Version = \"Between\";\nbuilder.Build().Run();\n" + """
             static class Schemes
             {
@@ -278,22 +271,24 @@ public class MultiStatementValueTests
 
         var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.SchemeNames(document).Should().Equal(expected);
+        TraceBuild.SchemeNames(document).Should().Equal("Between");
     }
 
-    public static TheoryData<string, string> MemberPassedToAMethodUnderACondition => new()
+    public static TheoryData<string, string> MemberPassedToAMethodNotComputed => new()
     {
         // what the delegate does around the call, what the configuration does after the registration
         { "if (flag) info.Version = \"Conditional\";\n    Schemes.Define(c, info.Version!);", "info.Version = \"Between\";" },
         { "Schemes.Define(c, info.Version!);\n    info.Version = \"After\";", "if (flag) info.Version = \"Between\";" },
+        { "Schemes.Define(c, info.Version!);\n    info.Version = \"After\";", "info.Version = \"Between\";" },
+        { "info.Version = \"Inside\";\n    Schemes.Define(c, info.Version!);", "info.Version = \"Between\";" },
     };
 
     [Theory]
-    [MemberData(nameof(MemberPassedToAMethodUnderACondition))]
-    public void MemberPassedToAMethodWrittenUnderACondition_IsNotGuessed(string inDelegate, string afterRegistration)
+    [MemberData(nameof(MemberPassedToAMethodNotComputed))]
+    public void MemberPassedToAMethodWrittenByTheDelegate_IsNotGuessed(string inDelegate, string afterRegistration)
     {
-        // ПР-3, ПР-7, US-5: the value at the call depends on a condition — the scheme it names is not defined, and the
-        // area warns of it.
+        // US-5 «уход», ПР-7: the delegate writes the object it captures — a write that is not modeled, under a condition
+        // or not, before the call or after it: the scheme the member names is not defined, and the area warns of it.
         var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\", Version = \"Before\" };\n"
             + "builder.Services.AddSwaggerGen(c =>\n{\n    " + inDelegate + "\n});\n"
             + afterRegistration + "\nbuilder.Build().Run();\n" + """
@@ -320,11 +315,7 @@ public class MultiStatementValueTests
             Docs.Reset(info);
             Docs.Set(info);
             info.Version = "Early";
-            builder.Services.AddSwaggerGen(c =>
-            {
-                Schemes.Define(c, info.Version!);
-                info.Version = "After";
-            });
+            builder.Services.AddSwaggerGen(c => Schemes.Define(c, info.Version!));
             Docs.Reset(info);
             Docs.Set(info);
             builder.Build().Run();
@@ -372,11 +363,10 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void MemberReadThroughAVariableGivenAnotherObjectLater_IsNotTheValueOfTheObjectTheDelegateWrites()
+    public void MemberReadThroughAVariableGivenAnotherObjectLater_IsTheValueOfThatObject()
     {
         // ПР-7: the delegate runs after the configuration, when b holds the new object: the call reads "New", never the
-        // "Old" of the object the delegate writes after it. The tool does not prove which object the delegate's write and
-        // the read share (US-5 «отказ»): the name is not computed, and the definition is left out with its warning.
+        // "Old" of the object the delegate writes after it — that write makes only a's object gone (US-5 «уход»).
         var program = ProgramHeader + """
             var a = new OpenApiInfo { Title = "T", Version = "Old" };
             var b = a;
@@ -398,8 +388,7 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.SchemeNames(document).Should().BeEmpty();
-        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
+        TraceBuild.SchemeNames(document).Should().Equal(["New"], TraceBuild.Seen(diagnostics));
     }
 
     private const string WriteBeforeTheReadThroughAnAlias = """
@@ -421,28 +410,28 @@ public class MultiStatementValueTests
         """;
 
     [Fact]
-    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableGivenAnotherObjectLater_IsNotComputed()
+    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableGivenAnotherObjectLater_IsTheMemberOfThatObject()
     {
         // ПР-7: the delegate runs after the configuration, when b holds the new object: the call reads "New", not the
-        // "Written" the delegate gave the object a holds. The tool does not prove which object the read reaches then
-        // (US-5 «отказ»): the name is not computed, and the definition is left out with its warning.
+        // "Written" the delegate gave the object a holds, which is gone (US-5 «уход»).
         var program = ProgramHeader + WriteBeforeTheReadThroughAnAlias.Replace("AFTER", "b = new OpenApiInfo { Title = \"T\", Version = \"New\" };");
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.SchemeNames(document).Should().Equal(["New"], TraceBuild.Seen(diagnostics));
+    }
+
+    [Fact]
+    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableStillOnTheObject_IsNotComputed()
+    {
+        // US-5 «уход», ПР-7: b still holds the object the delegate wrote before the call, and the write of the delegate is
+        // not modeled: the name is not computed, and the definition is left out with its warning — never "Old".
+        var program = ProgramHeader + WriteBeforeTheReadThroughAnAlias.Replace("AFTER", "");
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
         TraceBuild.SchemeNames(document).Should().BeEmpty();
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
-    }
-
-    [Fact]
-    public void MemberTheDelegateWroteBeforeTheCall_ReadThroughAVariableStillOnTheObject_IsItsWrite()
-    {
-        // ПР-7: b still holds the object the delegate wrote before the call: the call reads "Written".
-        var program = ProgramHeader + WriteBeforeTheReadThroughAnAlias.Replace("AFTER", "");
-
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
-
-        TraceBuild.SchemeNames(document).Should().Equal("Written");
     }
 
     /// <summary>
@@ -462,8 +451,8 @@ public class MultiStatementValueTests
         AFTER
         builder.Build().Run();
 
-        static void Put(Box.OpenApiInfo item, OpenApiInfo info) => item.Value = info;
-        static void Rename(OpenApiInfo info) => info.Title = "Changed"; // MARK
+        static void Put(Box.OpenApiInfo item, OpenApiInfo info) => item.Value = info; // MARK
+        static void Rename(OpenApiInfo info) => info.Title = "Changed";
 
         static class Box
         {
@@ -474,39 +463,28 @@ public class MultiStatementValueTests
         }
         """;
 
-    [Fact]
-    public void WriteOfTheDelegateThroughAVariableGivenAnotherObjectLater_IsNotComputed()
+    [Theory]
+    [InlineData("alias = new Box.OpenApiInfo { Value = new OpenApiInfo { Title = \"Other\" } };")]
+    [InlineData("")]
+    public void ObjectTheDelegateStoresInAnObjectItCaptures_IsNotComputed_AtThatWrite(string after)
     {
-        // ПР-7: the delegate runs after the configuration, when alias holds the other holder: Rename renames another
-        // object than target. The tool does not follow which, and the title it wrote is not computed (US-5 «отказ»): the
-        // title of the assembly, with the warning of info at the write.
-        var program = ProgramHeader + RenameThroughAnAlias.Replace(
-            "AFTER", "alias = new Box.OpenApiInfo { Value = new OpenApiInfo { Title = \"Other\" } };");
+        // US-5 «уход», ПР-7: Put, called by the delegate, stores target in the holder the delegate captures — a write of the
+        // delegate, which is not modeled, whether alias holds another holder when the delegate runs or not: the title is
+        // not computed — the title of the assembly, with the warning of info at the write of Put — never "Kept".
+        var program = ProgramHeader + RenameThroughAnAlias.Replace("AFTER", after);
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
             TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
-    public void WriteOfTheDelegateThroughAVariableStillOnTheObject_IsItsWrite()
+    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsNotComputed()
     {
-        // ПР-7: alias still holds the holder of target when the delegate runs: Rename renames target.
-        var program = ProgramHeader + RenameThroughAnAlias.Replace("AFTER", "");
-
-        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
-
-        TraceBuild.Text(document, "/info/title").Should().Be("Changed");
-        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
-    }
-
-    [Fact]
-    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_IsItsWriteAtTheCall()
-    {
-        // ПР-7: the delegate runs after the configuration; its write before the call is the value the call sees, though
-        // the configuration wrote the same value before.
+        // US-5 «уход», ПР-7: the delegate writes the object it captures, though with the value the configuration wrote
+        // before: the write is not modeled, and the name is not computed — the definition is left out with its warning.
         var program = ProgramHeader + "var info = new OpenApiInfo { Title = \"T\" };\nDocs.Set(info);\n" + """
             builder.Services.AddSwaggerGen(c =>
             {
@@ -523,17 +501,17 @@ public class MultiStatementValueTests
             }
             """;
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.SchemeNames(document).Should().Equal("FromDelegate");
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
-    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_InACallItRepeats_IsItsWriteAtTheCall()
+    public void MemberTheDelegateWritesWithTheValueItAlreadyHas_InACallItRepeats_IsNotComputed()
     {
-        // ПР-7: the delegate runs after the configuration, at each of its two registrations; each time its write before
-        // the call is the value the call sees — also the second time, when its call of the method is the same call in the
-        // same state as the first time (a replay), and writes the value the license already has.
+        // US-5 «уход», ПР-7: the delegate, read at each of its two registrations, writes the license it captures with the
+        // value it already has: the write is not modeled, and the name is not computed either time.
         var program = ProgramHeader + """
             var info = new OpenApiInfo { Title = "T", License = new OpenApiLicense { Name = "Initial" } };
             Docs.Set(info.License);
@@ -555,9 +533,10 @@ public class MultiStatementValueTests
             }
             """;
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.SchemeNames(document).Should().Equal("FromDelegate");
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName, TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
@@ -1081,22 +1060,20 @@ public class MultiStatementValueTests
         warning.Subjects[1].Should().StartWith("(");
     }
 
-    public static TheoryData<string, string?, string?> SchemesWrittenAgainAfterUnreadCode => new()
+    public static TheoryData<string> SchemesWrittenAgainAfterUnreadCode => new()
     {
-        // what is written again after the scheme went to code the tool does not read, the name in the document (none:
-        // the scheme is omitted), the code at the call
-        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\"; scheme.Deprecated = false;", "X-New", ExtractionDiagnosticCodes.SecuritySchemeFieldNotStatic },
-        { "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\";", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic },
-        { "scheme.Name = \"X-New\";", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic },
+        // what is written again after the scheme went to code the tool does not read
+        "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\"; scheme.Deprecated = false;",
+        "scheme.Type = SecuritySchemeType.ApiKey; scheme.In = ParameterLocation.Header; scheme.Name = \"X-New\";",
+        "scheme.Name = \"X-New\";",
     };
 
     [Theory]
     [MemberData(nameof(SchemesWrittenAgainAfterUnreadCode))]
-    public void SchemeWrittenAgainAfterUnreadCode_KeepsTheMembersWrittenAfter_AndOnlyTheOthersAreUnknown(string again, string? name, string? code)
+    public void SchemeWrittenAgainAfterUnreadCode_StaysOut_WithTheWarningAtTheUnreadCode(string again)
     {
-        // US-5 «отказ»: the members written after the call are computed; a member the scheme needs that is not written
-        // again keeps it out — Deprecated among them, which must be static as when it is written — and a descriptive one
-        // is left out with its warning.
+        // US-5 «уход»: the scheme went to code the tool does not read; the writes after it do not make it known again —
+        // the scheme is left out, with the warning of security at the call.
         var program = InSwaggerGen($$"""
             var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Old" };
             ArgumentNullException.ThrowIfNull(scheme); // MARK
@@ -1106,23 +1083,18 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        if (name == null)
-            TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
-        else
-        {
-            TraceBuild.Text(document, "/components/securitySchemes/S/name").Should().Be(name);
-            TraceBuild.Text(document, "/components/securitySchemes/S/in").Should().Be("header");
-        }
-        diagnostics.Where(d => d.Code == code).Select(d => d.SourceLocation).Should().Contain(ProgramLine(program, "// MARK"), TraceBuild.Seen(diagnostics));
+        TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
+        diagnostics.Where(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic).Select(d => d.SourceLocation)
+            .Should().Contain(ProgramLine(program, "// MARK"), TraceBuild.Seen(diagnostics));
     }
 
     [Theory]
-    [InlineData("scheme.Deprecated = false;", false)]
-    [InlineData("scheme.OAuth2MetadataUrl = null; scheme.Deprecated = false;", true)]
-    public void OAuthSchemeWrittenAgainAfterUnreadCode_NeedsItsMetadataAddressWrittenAgain(string metadata, bool written)
+    [InlineData("scheme.Deprecated = false;")]
+    [InlineData("scheme.OAuth2MetadataUrl = null; scheme.Deprecated = false;")]
+    public void OAuthSchemeWrittenAgainAfterUnreadCode_StaysOut_WithTheWarningAtTheUnreadCode(string metadata)
     {
-        // US-5 «отказ»: the metadata address is a value the scheme needs; after unread code only a write of it again
-        // makes it known. No flag sets it, so the warning names none.
+        // US-5 «уход»: after unread code no write makes the scheme known again, its metadata address included. No flag
+        // sets it, so the warning names none.
         var program = InSwaggerGen($$"""
             var scheme = new OpenApiSecurityScheme { Type = SecuritySchemeType.OAuth2 };
             ArgumentNullException.ThrowIfNull(scheme); // MARK
@@ -1134,11 +1106,6 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        if (written)
-        {
-            TraceBuild.Text(document, "/components/securitySchemes/S/type").Should().Be("oauth2");
-            return;
-        }
         TraceBuild.At(document, "/components/securitySchemes/S").Should().BeNull();
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.SecuritySchemeNotStatic).Subject;
         warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
@@ -1146,9 +1113,10 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void InfoWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfTheFieldsStillUnknown()
+    public void InfoWrittenAgainAfterUnreadCode_StaysUnknown_AndTheWarningNamesTheFlagOfEveryField()
     {
-        // US-5 «отказ»: the title written again is computed; the warning names the flags of the other fields only.
+        // US-5 «уход»: the title written again after the unread code is not known either — the title of the assembly, and
+        // the warning at the unread code names the flags of the title and the version.
         var program = InSwaggerGen("""
             var info = new OpenApiInfo { Title = "Before", Version = "1" };
             ArgumentNullException.ThrowIfNull(info); // MARK
@@ -1158,50 +1126,39 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/title").Should().Be("Again");
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
         warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
-        warning.Subjects.Should().Contain("--version").And.NotContain("--title");
+        warning.Subjects.Should().Contain("--version").And.Contain("--title");
     }
 
-    [Fact]
-    public void ContactWrittenAgainInFullAfterUnreadCode_IsKnown_WithNoWarning()
+    public static TheoryData<string> ContactsWrittenAgainAfterUnreadCode => new()
     {
-        // US-5: every field the extractor reads of the contact is written again after the unread code — none is unknown.
-        var program = InSwaggerGen("""
-            var contact = new OpenApiContact { Name = "Before" };
-            ArgumentNullException.ThrowIfNull(contact);
-            contact.Name = "Again";
-            contact.Email = "team@example.com";
-            contact.Url = new Uri("https://example.com/team");
-            c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1", Contact = contact });
-            """);
+        // every field the extractor reads of the contact written again, or only the name
+        "contact.Name = \"Again\";\ncontact.Email = \"team@example.com\";\ncontact.Url = new Uri(\"https://example.com/team\");",
+        "contact.Name = \"Again\";",
+    };
 
-        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
-
-        TraceBuild.Text(document, "/info/contact/name").Should().Be("Again");
-        TraceBuild.Text(document, "/info/contact/email").Should().Be("team@example.com");
-        TraceBuild.Text(document, "/info/contact/url").Should().Be("https://example.com/team");
-        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
-    }
-
-    [Fact]
-    public void ContactWrittenAgainAfterUnreadCode_NamesOnlyTheFlagsOfItsFieldsStillUnknown()
+    [Theory]
+    [MemberData(nameof(ContactsWrittenAgainAfterUnreadCode))]
+    public void ContactWrittenAgainAfterUnreadCode_StaysUnknown_WithTheWarningAtTheUnreadCode(string again)
     {
-        // US-5 «отказ»: the name written again is computed; the warning names the email and url flags only.
+        // US-5 «уход»: no field written again after the unread code is known — the name is the one the tool gives, and the
+        // warning at the unread code names the flag of the name too.
         var program = InSwaggerGen("""
             var contact = new OpenApiContact { Name = "Before" };
             ArgumentNullException.ThrowIfNull(contact); // MARK
-            contact.Name = "Again";
+            """ + "\n" + again + "\n" + """
             c.SwaggerDoc("v1", new OpenApiInfo { Title = "T", Version = "1", Contact = contact });
             """);
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/contact/name").Should().Be("Again");
+        // The name the tool gives a contact without one: the name of the assembly.
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
         var warning = diagnostics.Should().ContainSingle(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic).Subject;
         warning.SourceLocation.Should().Be(ProgramLine(program, "// MARK"));
-        warning.Subjects.Should().Contain("--contact-email").And.Contain("--contact-url").And.NotContain("--contact-name");
+        warning.Subjects.Should().Contain("--contact-name");
     }
 
     [Fact]
@@ -1291,9 +1248,11 @@ public class MultiStatementValueTests
     // =========================================================================
 
     [Fact]
-    public void GraphOfRepeatedCallsWritingIntoItsObject_IsWalkedInFiniteTime_WithTheValueOfTheWrite()
+    public void GraphOfRepeatedCallsWritingIntoItsObject_IsWalkedInFiniteTime_AndLeavesTheObjectUnknown()
     {
-        // Each level calls the next one twice with the same object, the leaf writes into it: 2^40 paths, one write.
+        // ИНВ-5, US-5 «через метод»: each level calls the next one twice with the same object, the leaf writes into it —
+        // 2^40 paths. Every call is walked anew, so a level reaches the bound of walks of one body, and the call past it
+        // makes the object gone: the version of the tool, with the warning of info at a call in the graph.
         const int depth = 40;
         var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
@@ -1303,15 +1262,17 @@ public class MultiStatementValueTests
             Graph.L0(info);
             """, "static class Graph\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info) => info.Version = \"deep\";\n}}\n");
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/version").Should().Be("deep");
+        TraceBuild.Text(document, "/info/version").Should().Be("v1");
+        WarnsOfInfoBelow(program, diagnostics, "static class Graph");
     }
 
     [Fact]
-    public void GraphOfRepeatedCallsOnACapturedObject_IsWalkedInFiniteTime_WithTheValueOfTheWrite()
+    public void GraphOfRepeatedCallsOnACapturedObject_IsWalkedInFiniteTime_AndLeavesTheObjectUnknown()
     {
-        // ИНВ-5 with the object captured from outside the delegate: the value passed down is the same at every level.
+        // ИНВ-5, US-5 «уход»: the object captured from outside the delegate is written by the leaf, a method the delegate
+        // calls — a write that is not modeled: the version of the tool, with the warning of info in the graph.
         const int depth = 40;
         var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
@@ -1325,16 +1286,18 @@ public class MultiStatementValueTests
             builder.Build().Run();
             """ + "\nstatic class Graph\n{\n" + levels + $"\n    public static void L{depth}(OpenApiInfo info) => info.Version = \"deep\";\n}}\n";
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/version").Should().Be("deep");
+        TraceBuild.Text(document, "/info/version").Should().Be("v1");
+        WarnsOfInfoBelow(program, diagnostics, "static class Graph");
     }
 
     [Fact]
-    public void GraphReadingTheSameCapturedMemberAtEachLevel_IsWalkedInFiniteTime_WithItsValueAtTheCall()
+    public void GraphReadingTheSameCapturedMemberAtEachLevel_IsWalkedInFiniteTime_AndDefinesNoSchemeOfAGuessedName()
     {
-        // ИНВ-5, ПР-7: each level passes the member of the object captured from outside the delegate, read anew; no
-        // write of the delegate comes between the reads, so each is the same value — the one the configuration leaves.
+        // ИНВ-5, US-5 «через метод»: each level captures the object and passes its member twice — 2^40 paths. Every call is
+        // walked anew, so a level reaches the bound of walks of one body, and the call past it makes the object gone: the
+        // name is not computed, no scheme is defined, and security warns of it.
         const int depth = 40;
         var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"    void L{i}(string name) {{ L{i + 1}(info.Version!); L{i + 1}(info.Version!); }}"));
@@ -1343,16 +1306,19 @@ public class MultiStatementValueTests
             + $"    void L{depth}(string name) => c.AddSecurityDefinition(name, new OpenApiSecurityScheme {{ Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = \"X-Key\" }});\n"
             + "    L0(info.Version!);\n});\ninfo.Version = \"Between\";\nbuilder.Build().Run();\n";
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.SchemeNames(document).Should().Equal("Between");
+        TraceBuild.SchemeNames(document).Should().BeEmpty();
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.SecurityDefinitionNonLiteralName
+            || d.Code == ExtractionDiagnosticCodes.DocumentConfigurationNotApplied && d.Feature == "security", TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
-    public void LocalFunctionsJoiningInDiamondsWithACycle_AreReadInFiniteTime_WithTheCapturedValue()
+    public void LocalFunctionsJoiningInDiamondsWithACycle_AreReadInFiniteTime_AndLeaveTheObjectUnknown()
     {
-        // ИНВ-5: forty diamonds of local functions and a conditional call back to the first; the captures of each
-        // function are found once, and the captured title reaches the document.
+        // ИНВ-5, US-5 «через метод»: forty diamonds of local functions and a conditional call back to the first; every
+        // function captures the info through the call back, so every call is walked anew, and the call past the bound of
+        // walks makes the info gone: the title of the assembly, with the warning of info.
         const int depth = 40;
         var diamonds = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"void D{i}() {{ E{i}(); F{i}(); }}\nvoid E{i}() => D{i + 1}();\nvoid F{i}() => D{i + 1}();"));
@@ -1360,16 +1326,18 @@ public class MultiStatementValueTests
             + "void A() { info.Title = title; D0(); }\n" + diamonds + $"\nvoid D{depth}() {{ if (flag) A(); }}\n"
             + "A();\nc.SwaggerDoc(\"v1\", info);");
 
-        var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/title").Should().Be("Captured");
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi");
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
-    public void LocalFunctionsWritingOnlyTheirOwnLocals_AreSummarized_AndTheGraphGivesTheExactValue()
+    public void LocalFunctionsReachingTheObjectThroughTheirCaptures_AreWalkedInFiniteTime_AndLeaveItUnknown()
     {
-        // ИНВ-5, US-5: a local function a level calls writes a local of that level, not a variable the level captures —
-        // each level is summarized as any other, and the graph of forty levels gives the write of its leaf.
+        // ИНВ-5, US-5 «через метод»: every level reaches the info through the leaf it calls, so every call is walked anew;
+        // the graph of forty levels reaches the bound of walks of one body, and the call past it makes the info gone: the
+        // version of the tool, with the warning of info.
         const int depth = 40;
         var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"void L{i}() {{ var n = 0; void Bump() => n = 1; Bump(); L{i + 1}(); L{i + 1}(); }}"));
@@ -1378,8 +1346,8 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/version").Should().Be("deep");
-        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+        TraceBuild.Text(document, "/info/version").Should().Be("v1");
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
     }
 
     public static TheoryData<string, string> LocalFunctionChains => new()
@@ -1425,7 +1393,7 @@ public class MultiStatementValueTests
         var program = ProgramHeader + "var title = \"Host\";\nvar info = new OpenApiInfo { Title = \"Host\", Version = \"1\" };\n"
             + "void SetTitle() => title = \"Foreign\";\n"
             + "var foreign = new ServiceCollection();\n" + registration + "\n"
-            + "builder.Services.AddSwaggerGen(c => { info.Version = title; c.SwaggerDoc(\"v1\", info); });\nbuilder.Build().Run();\n"
+            + "builder.Services.AddSwaggerGen(c => c.SwaggerDoc(\"v1\", new OpenApiInfo { Title = info.Title, Version = title }));\nbuilder.Build().Run();\n"
             + "static class Foreign { public static void Set(OpenApiInfo info) => info.Title = \"Foreign\"; }\n";
 
         var (document, _) = TraceBuild.WithProgram(SwaggerDll, program);
@@ -1479,9 +1447,10 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void GraphOfRepeatedCallsCreatingAnObject_IsWalkedInFiniteTime_WithTheCreatedObject()
+    public void GraphOfRepeatedCallsCreatingAnObject_IsWalkedInFiniteTime_AndLeavesTheObjectUnknown()
     {
-        // ИНВ-5 and US-5: every call of the leaf creates its own contact; the calls in the same states are one walk.
+        // ИНВ-5, US-5 «через метод»: every call of the leaf creates its own contact, and every call is walked anew; the call
+        // past the bound of walks of one body makes the info gone: the contact name of the tool, with the warning of info in the graph.
         const int depth = 40;
         var levels = string.Join("\n", Enumerable.Range(0, depth).Select(i =>
             $"    public static void L{i}(OpenApiInfo info) {{ L{i + 1}(info); L{i + 1}(info); }}"));
@@ -1493,16 +1462,16 @@ public class MultiStatementValueTests
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh");
-        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic);
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi");
+        WarnsOfInfoBelow(program, diagnostics, "static class Graph");
     }
 
     [Fact]
-    public void MethodCalledInMoreStatesThanTheWalkFollows_LeavesTheObjectUnknown_AtTheLastCallNotFollowed()
+    public void MethodCalledMoreTimesThanTheWalkFollows_LeavesTheObjectUnknown_AtTheFirstCallNotFollowed()
     {
-        // ИНВ-5: one body is walked in a bounded number of distinct states; a call past the bound is not read, and the
-        // object it receives is unknown from it (US-5 «отказ»): the warning of its area is at the last such call.
-        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Docs.Set(info, \"w{i}\");{(i == 299 ? " // MARK" : "")}"));
+        // ИНВ-5: one body is walked a bounded number of times; a call past the bound is not read, and the object it receives
+        // is gone from it for good (US-5 «уход»): the warning of its area is at the first such call.
+        var calls = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Docs.Set(info, \"w{i}\");{(i == 256 ? " // MARK" : "")}"));
         var program = InSwaggerGen("var info = new OpenApiInfo { Title = \"T\", Version = \"1\" };\n" + calls + "\nc.SwaggerDoc(\"v1\", info);",
             "static class Docs { public static void Set(OpenApiInfo info, string version) => info.Version = version; }\n");
 
@@ -1544,11 +1513,11 @@ public class MultiStatementValueTests
     }
 
     [Fact]
-    public void MethodCalledAgainInTheSameState_ThatHandsItsObjectThroughACapturedVariable_GivesTheObjectOfTheLastDelegate()
+    public void ObjectADelegateOfTheHostGivesAContact_IsNotComputed_AtTheWriteOfTheDelegate()
     {
-        // US-5, ПР-7: the second call creates its own contact "Fresh" and registers a delegate that gives it to info; the
-        // delegates run after the configuration, in order, and the last one gives "Fresh" — never the first contact, edited
-        // since to "Edited".
+        // US-5 «уход», ПР-7: each call of Make registers a delegate of the host that gives info a contact — a write of a
+        // delegate into the object it captures, which is not modeled: info is not computed, with the warning of info at
+        // that write — never "Edited".
         var program = ProgramHeader + """
             var info = new OpenApiInfo { Title = "T", Version = "1" };
             var host = builder.Host;
@@ -1557,7 +1526,7 @@ public class MultiStatementValueTests
             var first = info.Contact!;
             first.Name = "Edited";
             Docs.Reset(info);
-            Docs.Make(host, info); // MARK
+            Docs.Make(host, info);
             builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
             builder.Build().Run();
             static class Docs
@@ -1566,15 +1535,16 @@ public class MultiStatementValueTests
                 public static void Make(ConfigureHostBuilder host, OpenApiInfo info)
                 {
                     var contact = new OpenApiContact { Name = "Fresh" };
-                    host.ConfigureServices((_, _) => info.Contact = contact);
+                    host.ConfigureServices((_, _) => info.Contact = contact); // MARK
                 }
             }
             """;
 
         var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
-        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh", TraceBuild.Seen(diagnostics));
-        diagnostics.Where(d => d.SourceLocation == ProgramLine(program, "// MARK")).Should().BeEmpty(TraceBuild.Seen(diagnostics));
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("ConditionalFormsApi", TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            TraceBuild.Seen(diagnostics));
     }
 
     [Fact]
@@ -2724,6 +2694,16 @@ public class MultiStatementValueTests
             OnDiagnostic   = onDiagnostic,
         });
         return (JsonNode.Parse(document.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_1, CancellationToken.None).GetAwaiter().GetResult())!, diagnostics);
+    }
+
+    /// <summary>A warning of info stands at a line of Program.cs below the line that holds <paramref name="marker"/>.</summary>
+    private static void WarnsOfInfoBelow(string program, IReadOnlyList<ExtractionDiagnostic> diagnostics, string marker)
+    {
+        var below = int.Parse(ProgramLine(program, marker)["Program.cs:".Length..], System.Globalization.CultureInfo.InvariantCulture);
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation != null
+                && d.SourceLocation.StartsWith("Program.cs:", StringComparison.Ordinal)
+                && int.Parse(d.SourceLocation.Substring("Program.cs:".Length), System.Globalization.CultureInfo.InvariantCulture) > below,
+            TraceBuild.Seen(diagnostics));
     }
 
     /// <summary>The name of the one property of the schema <paramref name="schema"/>.</summary>
