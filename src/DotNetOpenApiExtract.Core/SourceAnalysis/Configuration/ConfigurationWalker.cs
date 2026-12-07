@@ -113,19 +113,6 @@ internal sealed class ConfigurationWalker
     /// <summary>The number of objects the walk has created: the serial of the next one.</summary>
     private long _objectSerial;
 
-    /// <summary>
-    /// The variables whose every later value goes where the walk does not follow it (US-5 «уход»): captured by a delegate
-    /// the walk does not read, or the root of a way a delegate of a registration wrote or handed away through — each with
-    /// the first such event, where every later value goes.
-    /// </summary>
-    private readonly Dictionary<object, FailedValue> _escapingVariables = new(KeyComparer.Instance);
-
-    /// <summary>
-    /// The variables a delegate of a registration wrote from the code around it (US-5 «уход»): the delegate runs after the
-    /// configuration, and its writes are not modeled — every value of the variable from that write on is not known.
-    /// </summary>
-    private readonly Dictionary<object, FailedValue> _writtenByDelegates = new(KeyComparer.Instance);
-
     /// <summary>The traced bodies whose cells were not all gathered (Н1): neither they nor a body that calls them is replayed.</summary>
     private readonly HashSet<TracedBody> _partlyGathered = new(ReferenceEqualityComparer.Instance);
 
@@ -454,21 +441,15 @@ internal sealed class ConfigurationWalker
         // every later value of a variable it captures: it may keep a delegate over it.
         Escape(bound.Concat(captured), call);
         foreach (var symbol in captures.Symbols)
-            _escapingVariables.TryAdd(symbol, new FailedValue(call, ValueFailureKind.Escaped));
+            MarkEscaping(symbol, new FailedValue(call, ValueFailureKind.Escaped));
         // A registration proved to configure other options writes nothing of the host's (ПР-5).
         if (!captures.Writes || _configurationEnded || InForeign)
             return;
         // Only a variable it writes: one it reads keeps its value.
         foreach (var symbol in captures.Written)
         {
-            for (var i = _frames.Count - 1; i >= 0; i--)
-            {
-                if (_frames[i].Env.ContainsKey(symbol))
-                {
-                    SetLocal(_frames[i], symbol, new FailedValue(call, ValueFailureKind.NotStraight), call);
-                    break;
-                }
-            }
+            if (OwnerOf(symbol) is { } owner)
+                SetLocal(owner, symbol, new FailedValue(call, ValueFailureKind.NotStraight), call);
         }
     }
 
@@ -1047,7 +1028,11 @@ internal sealed class ConfigurationWalker
                     Hide([right], assignment);
                 return right;
             });
-            if (LocalKey(assignment.Left) is { } coalesced)
+            // A local function that may give a variable of the body around it a value: what it held and what it may be given
+            // go where the walk does not follow them there (US-5 «уход»).
+            if (ForgetCaptured(assignment.Left, assignment))
+                Escape([written], assignment);
+            else if (LocalKey(assignment.Left) is { } coalesced)
             {
                 // The local holds what it held or the value written, which the walk does not tell apart: both are
                 // reachable through it, and both go where the walk does not follow them (US-5 «уход»).
@@ -1155,14 +1140,8 @@ internal sealed class ConfigurationWalker
             return new ReceiverValue(ReceiverKind.ApplicationBuilder, Origin.Host, Provenance.Through(identifier, null));
 
         // A local function reads the locals of the body it is declared in.
-        if (symbol is ILocalSymbol or IParameterSymbol)
-        {
-            for (var i = _frames.Count - 2; i >= 0; i--)
-            {
-                if (_frames[i].Env.TryGetValue(symbol, out var captured))
-                    return CapturedByDelegate(_frames[i], symbol, symbol, captured);
-            }
-        }
+        if (symbol is ILocalSymbol or IParameterSymbol && OwnerOf(symbol) is { } owner)
+            return CapturedByDelegate(owner, symbol, symbol, owner.Env[symbol]);
 
         return Typed(TracedValue.Unknown, TypeOf(symbol), identifier);
     }
@@ -1256,21 +1235,15 @@ internal sealed class ConfigurationWalker
         if (target is not IdentifierNameSyntax identifier
             || Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier).Symbol is not { } symbol
             || symbol is not (ILocalSymbol or IParameterSymbol)
-            || _frame.Env.ContainsKey(symbol))
+            || _frame.Env.ContainsKey(symbol)
+            || OwnerOf(symbol) is not { } owner)
             return false;
-        for (var i = _frames.Count - 2; i >= 0; i--)
-        {
-            if (_frames[i].Env.ContainsKey(symbol))
-            {
-                // What it held may still be what it holds, through a way the walk does not follow (US-5 «уход»).
-                Escape([_frames[i].Env[symbol]], place ?? identifier);
-                SetLocal(_frames[i], symbol, ValueStore.IsStored(_frames[i].Env[symbol])
-                    ? new FailedValue(place ?? identifier, ValueFailureKind.NotStraight)
-                    : Typed(TracedValue.Unknown, TypeOf(symbol), identifier), place ?? identifier);
-                return true;
-            }
-        }
-        return false;
+        // What it held may still be what it holds, through a way the walk does not follow (US-5 «уход»).
+        Escape([owner.Env[symbol]], place ?? identifier);
+        SetLocal(owner, symbol, ValueStore.IsStored(owner.Env[symbol])
+            ? new FailedValue(place ?? identifier, ValueFailureKind.NotStraight)
+            : Typed(TracedValue.Unknown, TypeOf(symbol), identifier), place ?? identifier);
+        return true;
     }
 
     private TracedValue EvalCall(InvocationExpressionSyntax invocation)
@@ -2405,14 +2378,14 @@ internal sealed class ConfigurationWalker
         if (InForeign && _foreignScope is { } scope && !InForeignScope(frame, key, scope))
             return;
         // A value given to a variable whose values escape goes where the walk does not follow it (US-5 «уход»).
-        if (_escapingVariables.TryGetValue(key, out var escaping))
+        if (frame.Escaping.TryGetValue(key, out var escaping))
             Escape([value], escaping.Place);
         // A delegate of a registration that writes a variable it captures runs after the configuration, and its writes
         // are not modeled: the variable is not known from that write on, whatever is written to it later, and what the
         // delegate gave it goes where the walk does not follow it (US-5 «уход», ПР-7).
-        if (!_writtenByDelegates.ContainsKey(key) && place != null && CapturedByTheDelegate(frame, key))
-            _writtenByDelegates[key] = new FailedValue(place, ValueFailureKind.NotStraight);
-        if (_writtenByDelegates.TryGetValue(key, out var written))
+        if (!frame.WrittenByDelegates.ContainsKey(key) && place != null && CapturedByTheDelegate(frame, key))
+            frame.WrittenByDelegates[key] = new FailedValue(place, ValueFailureKind.NotStraight);
+        if (frame.WrittenByDelegates.TryGetValue(key, out var written))
         {
             Escape([value], written.Place);
             value = written;
@@ -2484,7 +2457,10 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private TracedValue CapturedByDelegate(Frame frame, object key, ISymbol? symbol, TracedValue value)
     {
-        if (_hostDelegates.Count == 0 || value is CapturedValue || !ValueStore.IsStored(value) || symbol is not (ILocalSymbol or IParameterSymbol))
+        // A variable of the store is captured whatever it holds now — nothing known, null, an omitted optional argument:
+        // the delegate reads, and writes through, the value it holds when it runs.
+        if (_hostDelegates.Count == 0 || value is CapturedValue || symbol is not (ILocalSymbol or IParameterSymbol)
+            || !ValueStore.IsStored(value) && !ValueStore.IsTrackedType(TypeOf(symbol)))
             return value;
         // Only a variable of the body the delegate is read in, or of one around it, is captured: a parameter or a
         // local of a method the delegate calls is that method's own.
@@ -2814,8 +2790,8 @@ internal sealed class ConfigurationWalker
             switch (value)
             {
                 case CapturedValue { Cell: var cell }:
-                    if (cell.Key != null)
-                        _escapingVariables.TryAdd(cell.Key, failure ??= new FailedValue(place, ValueFailureKind.Escaped));
+                    if (cell.Key != null && _cellFrames.TryGetValue(cell, out var home))
+                        MarkEscaping(home, cell.Key, failure ??= new FailedValue(place, ValueFailureKind.Escaped));
                     pending.Push(cell.Value);
                     break;
                 case DeferredMemberValue:
@@ -2848,9 +2824,31 @@ internal sealed class ConfigurationWalker
             : [];
         foreach (var symbol in symbols)
         {
-            _escapingVariables.TryAdd(symbol, new FailedValue(place, ValueFailureKind.Escaped));
+            MarkEscaping(symbol, new FailedValue(place, ValueFailureKind.Escaped));
             Escape([CapturedLocal(symbol)], place);
         }
+    }
+
+    /// <summary>
+    /// Every later value of the variable <paramref name="symbol"/>, in the frame that holds it on the path now, goes where
+    /// the walk does not follow it at <paramref name="failure"/> (US-5 «уход»).
+    /// </summary>
+    private void MarkEscaping(ISymbol symbol, FailedValue failure)
+    {
+        if (OwnerOf(symbol) is { } owner)
+            MarkEscaping(owner, symbol, failure);
+    }
+
+    /// <summary>
+    /// Every later value of the variable <paramref name="key"/> of <paramref name="frame"/> goes where the walk does not
+    /// follow it, from the first such event on (US-5 «уход»). Like an escape, it is not made from code that runs only for
+    /// other options or after the configuration (ПР-5, ПР-7).
+    /// </summary>
+    private void MarkEscaping(Frame frame, object key, FailedValue failure)
+    {
+        if (_configurationEnded || InForeign)
+            return;
+        frame.Escaping.TryAdd(key, failure);
     }
 
     /// <summary>The lambda an argument is: written there, or the one value of a local delegate variable.</summary>
@@ -3114,6 +3112,21 @@ internal sealed class ConfigurationWalker
 
         /// <summary>Whether a call past the bound stands in it, or in a body it called (П2): it is not kept as a summary.</summary>
         public bool NotFollowedInside { get; set; }
+
+        /// <summary>
+        /// The variables of this frame whose every later value goes where the walk does not follow it (US-5 «уход»):
+        /// captured by a delegate the walk does not read, or the root of a way a delegate of a registration wrote or handed
+        /// away through — each with the first such event, where every later value goes. Another call of the same body has a
+        /// frame, and variables, of its own.
+        /// </summary>
+        public Dictionary<object, FailedValue> Escaping { get; } = new(KeyComparer.Instance);
+
+        /// <summary>
+        /// The variables of this frame a delegate of a registration wrote from the code around it (US-5 «уход»): the
+        /// delegate runs after the configuration, and its writes are not modeled — every value of the variable from that
+        /// write on is not known.
+        /// </summary>
+        public Dictionary<object, FailedValue> WrittenByDelegates { get; } = new(KeyComparer.Instance);
     }
 
     /// <summary>
@@ -3310,14 +3323,21 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>The value a captured local has in the bodies on the path, nearest first.</summary>
-    private TracedValue CapturedLocal(ISymbol symbol)
+    private TracedValue CapturedLocal(ISymbol symbol) =>
+        OwnerOf(symbol)?.Env[symbol] ?? TracedValue.Unknown;
+
+    /// <summary>
+    /// The frame that holds the variable <paramref name="key"/> on the path, nearest first: the body that declares it, which
+    /// every read and write of it goes through — from that body, a delegate in it, or a local function it calls.
+    /// </summary>
+    private Frame? OwnerOf(object key)
     {
         for (var i = _frames.Count - 1; i >= 0; i--)
         {
-            if (_frames[i].Env.TryGetValue(symbol, out var value))
-                return value;
+            if (_frames[i].Env.ContainsKey(key))
+                return _frames[i];
         }
-        return TracedValue.Unknown;
+        return null;
     }
 
     /// <summary>Keys of locals and parameters: by symbol when bound, by name otherwise.</summary>

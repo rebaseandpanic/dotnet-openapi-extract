@@ -1412,26 +1412,91 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "write of a delegate through an omitted optional parameter of a helper",
+            """
+            Configure(builder.Services);
+            builder.Build().Run();
+
+            static void Configure(IServiceCollection services, OpenApiInfo? info = null)
+            {
+                services.AddSwaggerGen(_ => info!.Title = "During"); // MARK
+                info = new OpenApiInfo { Title = "Before", Version = "1" };
+                services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "write of a delegate through an optional parameter of a local function left to its default",
+            """
+            Register();
+            builder.Build().Run();
+
+            void Register(OpenApiInfo info = null!)
+            {
+                builder.Services.AddSwaggerGen(c => info.Title = "FromDelegate"); // MARK
+                info = new OpenApiInfo { Title = "FromConfiguration", Version = "1" };
+                builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "coalescing assignment in a local function to an alias it captures",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            OpenApiInfo? alias = info;
+            EnsureTitle();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            void EnsureTitle()
+            {
+                alias ??= new OpenApiInfo { Title = "Other", Version = "2" }; // MARK
+                alias.Title = "Changed";
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "write of a delegate through an optional parameter skipped by a named argument",
+            """
+            Configure(services: builder.Services, title: "Before");
+            builder.Build().Run();
+
+            static void Configure(IServiceCollection services, OpenApiInfo? info = null, string title = "")
+            {
+                services.AddSwaggerGen(_ => info!.Title = "During"); // MARK
+                info = new OpenApiInfo { Title = title, Version = "1" };
+                services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "coalescing assignment in a local function of a local function to an alias they capture",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            OpenApiInfo? alias = info;
+            Outer();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            void Outer()
+            {
+                Inner();
+
+                void Inner()
+                {
+                    alias ??= new OpenApiInfo { Title = "Other", Version = "2" }; // MARK
+                    alias.Title = "Changed";
+                }
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
-
-    [Theory]
-    [MemberData(nameof(MoreEscapes))]
-    public void ObjectThatEscapesThroughAnotherForm_IsUnknown_WithTheWarningOfItsAreaAtTheEscape(
-        string form, string body, string pointer, string? fallback, string code)
-    {
-        // US-5 «уход»: the field the escape touches is not from the source — the value of the tool, or absent — with the
-        // warning of its area at the escape.
-        var program = ProgramHeader + body;
-
-        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
-
-        if (fallback == null)
-            TraceBuild.At(document, pointer).Should().BeNull(form + ": " + TraceBuild.Seen(diagnostics));
-        else
-            TraceBuild.Text(document, pointer).Should().Be(fallback, form + ": " + TraceBuild.Seen(diagnostics));
-        diagnostics.Should().Contain(d => d.Code == code && d.SourceLocation == ProgramLine(program, "// MARK"),
-            form + ": " + TraceBuild.Seen(diagnostics));
-    }
 
     /// <summary>
     /// A call of a method of the project, bound or read by its one fitting declaration (ПР-8): an object it passes into
@@ -1559,6 +1624,93 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", form + ": " + TraceBuild.Seen(diagnostics));
         diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
             form + ": " + TraceBuild.Seen(diagnostics));
+    }
+
+    /// <summary>
+    /// Forms where every object stays where the walk follows it: the configuration after the header, the pointer of a field,
+    /// and the value the source gives it — with no warning of the info.
+    /// </summary>
+    public static TheoryData<string, string, string, string> KeptForms => new()
+    {
+        {
+            "a call of the same method for other options leaves no mark on the variable of the call for the host's",
+            """
+            var foreign = new ServiceCollection();
+            Register(builder.Services, foreign, "First");
+            Register(foreign, builder.Services, "Second");
+            builder.Build().Run();
+
+            static void Register(IServiceCollection writeTo, IServiceCollection publishTo, string title)
+            {
+                OpenApiInfo? info = null;
+                writeTo.AddSwaggerGen(_ => info!.Title = "During");
+                info = new OpenApiInfo { Title = title, Version = "1" };
+                publishTo.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "Second"
+        },
+        {
+            "a delegate handed to unread code under a registration for other options leaves no mark on what it captures",
+            """
+            var foreign = new ServiceCollection();
+            var info = new OpenApiInfo { Title = "First", Version = "1" };
+            foreign.AddSwaggerGen(c => GC.KeepAlive((Func<OpenApiInfo>)(() => info)));
+            info = new OpenApiInfo { Title = "Kept", Version = "1" };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/title", "Kept"
+        },
+        {
+            "a variable a delegate of the host wrote in one call of the method is another variable in the next call",
+            """
+            var foreign = new ServiceCollection();
+            Register(builder.Services, foreign, "First");
+            Register(foreign, builder.Services, "Second");
+            builder.Build().Run();
+
+            static void Register(IServiceCollection writeTo, IServiceCollection publishTo, string title)
+            {
+                OpenApiInfo? info = null;
+                writeTo.AddSwaggerGen(_ => info = new OpenApiInfo { Title = "During", Version = "1" });
+                info = new OpenApiInfo { Title = title, Version = "1" };
+                publishTo.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "Second"
+        },
+        {
+            "a variable a delegate of the host handed to unread code in one call of the method is another variable in the next call",
+            """
+            var foreign = new ServiceCollection();
+            Register(builder.Services, foreign, "First");
+            Register(foreign, builder.Services, "Second");
+            builder.Build().Run();
+
+            static void Register(IServiceCollection keepIn, IServiceCollection publishTo, string title)
+            {
+                OpenApiInfo? info = null;
+                keepIn.AddSwaggerGen(_ => GC.KeepAlive(info));
+                info = new OpenApiInfo { Title = title, Version = "1" };
+                publishTo.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            }
+            """,
+            "/info/title", "Second"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(KeptForms))]
+    public void ObjectThatStaysWhereTheWalkFollowsIt_KeepsTheValueOfTheSource(string form, string body, string pointer, string expected)
+    {
+        // US-5: no escape, so the value written in the source, and no warning of the info.
+        var program = ProgramHeader + body;
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, pointer).Should().Be(expected, form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, form + ": " + TraceBuild.Seen(diagnostics));
     }
 
     /// <summary>
