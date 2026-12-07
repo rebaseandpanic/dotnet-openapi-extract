@@ -148,6 +148,32 @@ public class MultiStatementValueTests
         TraceBuild.Text(document, "/info/description").Should().Be("Caller");
     }
 
+    [Fact]
+    public void MethodCalledWithTwoObjectsOfOneShape_GivesEachItsOwnValue()
+    {
+        // US-5 «через метод» (changelog 2026-12-07): the body is walked anew at each call, so each object gets its own
+        // contact; the write into b's contact after the calls leaves a's as Make wrote it.
+        var program = InSwaggerGen("""
+            var a = new OpenApiInfo { Title = "T", Version = "1" };
+            var b = new OpenApiInfo { Title = "T", Version = "1" };
+            Docs.Make(a);
+            Docs.Make(b);
+            b.Contact!.Name = "Second";
+            c.SwaggerDoc("v1", a);
+            c.AddSecurityDefinition(b.Contact.Name, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            """, """
+            static class Docs
+            {
+                public static void Make(OpenApiInfo info) => info.Contact = new OpenApiContact { Name = "Fresh" };
+            }
+            """);
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/contact/name").Should().Be("Fresh", TraceBuild.Seen(diagnostics));
+        TraceBuild.SchemeNames(document).Should().Equal("Second");
+    }
+
     // =========================================================================
     // M077 · US-5 «захват», ПР-7
     // =========================================================================
@@ -1174,6 +1200,75 @@ public class MultiStatementValueTests
         var (_, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
 
         diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, TraceBuild.Seen(diagnostics));
+    }
+
+    // =========================================================================
+    // M116 · US-5 «уход»
+    // =========================================================================
+
+    /// <summary>
+    /// The forms of an escape (US-5 «уход»): the statements that make info gone, the line of the escape marked, and the
+    /// declarations after the configuration they need.
+    /// </summary>
+    public static TheoryData<string, string, string> Escapes => new()
+    {
+        {
+            "element of a collection",
+            "var list = new List<OpenApiInfo> { info }; // MARK\nlist.ForEach(i => i.Title = \"X\");", ""
+        },
+        { "element of an array", "var array = new[] { info }; // MARK\narray[0].Title = \"X\";", "" },
+        { "member of an anonymous object", "var box = new { Value = info }; // MARK\nbox.Value.Title = \"X\";", "" },
+        {
+            "property of a class of the project that is not an object of several statements",
+            "var holder = new Holder { Info = info }; // MARK\nholder.Info.Title = \"X\";",
+            "sealed class Holder { public OpenApiInfo Info { get; set; } = null!; }"
+        },
+        {
+            "static member",
+            "Store.Info = info; // MARK\nStore.Info.Title = \"X\";",
+            "static class Store { public static OpenApiInfo Info { get; set; } = null!; }"
+        },
+        { "argument of a call outside the project", "System.Text.Json.JsonSerializer.Serialize(info); // MARK", "" },
+        { "receiver of a call outside the project", "_ = info.ToString(); // MARK", "" },
+        { "capture of a delegate the walk does not read", "Action touch = () => info.Title = \"X\";\ntouch(); // MARK", "" },
+        { "write of a delegate of a registration", "builder.Services.AddSwaggerGen(o => info.Title = \"X\"); // MARK", "" },
+        {
+            "call of a method past the bound of the walk",
+            string.Concat(Enumerable.Range(0, 256).Select(i => $"Docs.Touch(info, \"w{i}\");\n")) + "Docs.Touch(info, \"last\"); // MARK",
+            "static class Docs { public static void Touch(OpenApiInfo info, string version) => info.Version = version; }"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Escapes))]
+    public void ObjectThatEscapes_IsUnknownForGood_WithTheWarningOfInfoAtTheEscape_AndAnotherObjectStaysComputed(string form, string escape, string after)
+    {
+        // US-5 «уход»: from the escape on, nothing of info comes from the source — the title is the one of the assembly,
+        // though written again after the escape — with the warning of info at the escape. control, reached only through
+        // locals, stays computed, also after a call that receives an object of its own.
+        var program = ProgramHeader + """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var control = new OpenApiInfo { Title = "Control", Version = "1" };
+
+            """ + escape + """
+
+            info.Title = "Again";
+            Console.WriteLine(new { Environment = "Dev" });
+            builder.Services.AddSwaggerGen(c =>
+            {
+                c.SwaggerDoc("v1", info);
+                c.AddSecurityDefinition(control.Title!, new OpenApiSecurityScheme { Type = SecuritySchemeType.ApiKey, In = ParameterLocation.Header, Name = "X-Key" });
+            });
+            builder.Build().Run();
+
+            """ + after + "\n";
+
+        var (document, diagnostics) = TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", form);
+        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+            form + ": " + TraceBuild.Seen(diagnostics));
+        TraceBuild.SchemeNames(document).Should().Equal(["Control"], form);
     }
 
     // =========================================================================
