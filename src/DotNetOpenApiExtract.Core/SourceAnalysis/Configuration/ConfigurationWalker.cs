@@ -1183,6 +1183,9 @@ internal sealed class ConfigurationWalker
         var resolved = ValueStore.Deref(receiver);
         if (receiver is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
             return new DeferredMemberValue(receiver, name);
+        // A member of a value that may be one of several objects may be in any of them.
+        if (resolved is FailedValue { Possible.IsEmpty: false } uncertain)
+            return uncertain;
         if (resolved is ReferenceValue { Object: var owner })
         {
             var state = owner.State;
@@ -2508,6 +2511,9 @@ internal sealed class ConfigurationWalker
                 var resolved = ValueStore.Deref(owner);
                 if (owner is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
                     return new DeferredMemberValue(owner, member.Name.Identifier.Text);
+                // A member of a value that may be one of several objects may be in any of them.
+                if (resolved is FailedValue { Possible.IsEmpty: false } uncertain)
+                    return uncertain;
                 if (resolved is ReferenceValue { Object: var tracked })
                     return tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
                 return TracedValue.Unknown;
@@ -2746,9 +2752,12 @@ internal sealed class ConfigurationWalker
     private void UnplacedWrite(TracedValue path, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
     {
         Hide(written, place);
-        // A write through a captured variable that holds no object now writes the one it holds when the delegate runs.
+        // A write through a captured variable that holds no object now writes the one it holds when the delegate runs; one
+        // through a value that may be one of several objects writes one of them.
         if (path is CapturedValue or DeferredMemberValue)
             Escape([StartOf(path)], place);
+        else if (path is FailedValue)
+            Escape([path], place);
     }
 
     /// <summary>
@@ -2817,6 +2826,11 @@ internal sealed class ConfigurationWalker
                         pending.Push(StartOf(value));
                     break;
                 }
+                // A value not computed that may be one of the objects the walk follows: what reaches it reaches each of them.
+                case FailedValue { Possible: var possible }:
+                    foreach (var candidate in possible)
+                        pending.Push(candidate);
+                    break;
                 case ReferenceValue { Object: var tracked } when seen.Add(tracked):
                     foreach (var held in ValuesOf(tracked.State))
                         pending.Push(held);
@@ -2914,8 +2928,8 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// Every object <paramref name="before"/> holds that code which may not have run changed: its writes are conditional
-    /// (ПР-3, ПР-7). A member or an entry it changed holds a value the walk does not know: an object it holds on either
-    /// path is reachable through it, and goes where the walk does not follow it at that write (US-5 «уход»).
+    /// (ПР-3, ПР-7). A member or an entry it changed holds a value the walk does not know, which may be the object it held
+    /// on either path (US-5).
     /// </summary>
     private void Conditionalize(List<(TrackedObject Object, ObjectState State)> before)
     {
@@ -2930,19 +2944,15 @@ internal sealed class ConfigurationWalker
                 Escape(ValuesOf(state), tracked.Gone.Place);
                 continue;
             }
-            var after = tracked.State;
-            foreach (var member in after.Members)
-            {
-                if (state.Member(member.Name) is not { } previous || !Equals(previous.Value, member.Value))
-                    Escape([state.Member(member.Name)?.Value ?? TracedValue.Unknown, member.Value], member.Place);
-            }
-            foreach (var entry in after.Entries.Where(e => !state.Entries.Contains(e)))
-            {
-                var replaced = state.Entries.Where(e => entry.KeyText == null || e.KeyText == null || e.KeyText == entry.KeyText);
-                Escape([entry.Key, entry.Value, .. replaced.SelectMany(e => new[] { e.Key, e.Value })], entry.Place);
-            }
-            if (tracked.Gone == null)
-                tracked.State = state.Conditionally(tracked.State);
+            // A member or an entry the code changed is one of the values it held on either path, which stay where the walk
+            // follows them while it holds them. What neither path keeps where the walk follows it — the entries of a key not
+            // known — goes where it does not (US-5 «уход»).
+            var merged = state.Conditionally(tracked.State);
+            var kept = ValueStore.Possible(ValuesOf(merged));
+            var lost = ValuesOf(state).Concat(ValuesOf(tracked.State))
+                .Where(v => !ValueStore.Possible([v]).All(kept.Contains)).ToList();
+            Escape(lost, merged.EntriesFailure?.Place ?? _frame.Body);
+            tracked.State = merged;
         }
     }
 

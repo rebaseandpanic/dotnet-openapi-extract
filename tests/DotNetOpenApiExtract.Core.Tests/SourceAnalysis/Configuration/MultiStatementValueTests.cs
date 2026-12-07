@@ -1344,8 +1344,37 @@ public class MultiStatementValueTests
             var contact = new OpenApiContact { Name = "Before" };
             var holder = new OpenApiInfo { Contact = contact };
             if (flag)
-                holder.Contact = new OpenApiContact { Name = "Other" }; // MARK
-            holder.Contact!.Name = "Changed";
+                holder.Contact = new OpenApiContact { Name = "Other" };
+            holder.Contact!.Name = "Changed"; // MARK
+            var info = new OpenApiInfo { Title = "T", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "member given another object under a condition, then written through an alias of it",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            if (flag)
+                holder.Contact = new OpenApiContact { Name = "Other" };
+            var current = holder.Contact;
+            current!.Name = "Changed"; // MARK
+            var info = new OpenApiInfo { Title = "T", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "member given another object under a condition, then its owner handed to unread code",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            if (flag)
+                holder.Contact = new OpenApiContact { Name = "Other" };
+            GC.KeepAlive(holder); // MARK
             var info = new OpenApiInfo { Title = "T", Version = "1", Contact = contact };
             builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
             builder.Build().Run();
@@ -1768,6 +1797,44 @@ public class MultiStatementValueTests
     /// </summary>
     public static TheoryData<string, string, string, string> KeptForms => new()
     {
+        {
+            "a contact shared by two infos, replaced under a condition in the other one",
+            """
+            var contact = new OpenApiContact { Name = "Team" };
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            var other = new OpenApiInfo { Contact = contact };
+            if (flag)
+                other.Contact = new OpenApiContact { Name = "Other" };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "Team"
+        },
+        {
+            "a contact shared by two infos, given another one by a coalescing assignment in the other one",
+            """
+            var contact = new OpenApiContact { Name = "Team" };
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            var other = new OpenApiInfo { Contact = contact };
+            other.Contact ??= new OpenApiContact { Name = "Other" };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "Team"
+        },
+        {
+            "a contact shared by two infos, replaced in a loop in the other one",
+            """
+            var contact = new OpenApiContact { Name = "Team" };
+            var info = new OpenApiInfo { Title = "API", Version = "1", Contact = contact };
+            var other = new OpenApiInfo { Contact = contact };
+            foreach (var name in args)
+                other.Contact = new OpenApiContact { Name = name };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "Team"
+        },
         {
             "a call of the same method for other options leaves no mark on the variable of the call for the host's",
             """
