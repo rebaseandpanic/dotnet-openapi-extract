@@ -998,18 +998,31 @@ internal sealed class ConfigurationWalker
     }
 
     /// <summary>
-    /// Whether <paramref name="expression"/> leaves its operands where they are: a comparison the compiler proves built in, a
-    /// test of the type or of a pattern that declares no variable. Any other form the walk does not trace may keep an
+    /// Whether <paramref name="expression"/> leaves its operands where they are: a comparison the compiler proves built in,
+    /// its operands reaching it with no conversion that runs code, a test of the type or of a pattern that declares no variable. Any other form the walk does not trace may keep an
     /// operand: an operator of the project or of another assembly runs code on it.
     /// </summary>
     private bool KeepsItsOperands(ExpressionSyntax expression) => expression switch
     {
         BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.EqualsExpression) || binary.IsKind(SyntaxKind.NotEqualsExpression) =>
-            Model(binary.SyntaxTree)?.GetSymbolInfo(binary).Symbol is IMethodSymbol { MethodKind: MethodKind.BuiltinOperator },
+            Model(binary.SyntaxTree) is { } model
+            && model.GetSymbolInfo(binary).Symbol is IMethodSymbol { MethodKind: MethodKind.BuiltinOperator }
+            && ReachesTheOperatorAsItIs(model, binary.Left) && ReachesTheOperatorAsItIs(model, binary.Right),
         BinaryExpressionSyntax binary => binary.IsKind(SyntaxKind.IsExpression),
         IsPatternExpressionSyntax pattern => !pattern.Pattern.DescendantNodesAndSelf().OfType<SingleVariableDesignationSyntax>().Any(),
         _ => false,
     };
+
+    /// <summary>
+    /// Whether the operand <paramref name="operand"/> reaches a built-in comparison as it is: converted by identity, by a
+    /// reference conversion or as the null literal — no conversion of the project or of another assembly runs on it.
+    /// </summary>
+    private static bool ReachesTheOperatorAsItIs(SemanticModel model, ExpressionSyntax operand)
+    {
+        var conversion = model.GetConversion(operand);
+        return conversion.Exists && !conversion.IsUserDefined
+               && (conversion.IsIdentity || conversion.IsReference || conversion.IsNullLiteral);
+    }
 
     private TracedValue EvalAssignment(AssignmentExpressionSyntax assignment)
     {
