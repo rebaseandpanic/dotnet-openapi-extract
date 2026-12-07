@@ -2887,13 +2887,30 @@ internal sealed class ConfigurationWalker
     /// <summary>The state of every object the walk follows, before code that may not run.</summary>
     private List<(TrackedObject Object, ObjectState State)> Snapshot() => _objects.Select(o => (o, o.State)).ToList();
 
-    /// <summary>Every object <paramref name="before"/> holds that code which may not have run changed: its writes are conditional (ПР-3, ПР-7).</summary>
-    private static void Conditionalize(List<(TrackedObject Object, ObjectState State)> before)
+    /// <summary>
+    /// Every object <paramref name="before"/> holds that code which may not have run changed: its writes are conditional
+    /// (ПР-3, ПР-7). A member or an entry it changed holds a value the walk does not know: an object it holds on either
+    /// path is reachable through it, and goes where the walk does not follow it at that write (US-5 «уход»).
+    /// </summary>
+    private void Conditionalize(List<(TrackedObject Object, ObjectState State)> before)
     {
         foreach (var (tracked, state) in before)
         {
             // An object gone where the walk does not follow it stays so on every path (US-5 «уход»).
-            if (tracked.Gone == null && !ReferenceEquals(tracked.State, state))
+            if (tracked.Gone != null || ReferenceEquals(tracked.State, state))
+                continue;
+            var after = tracked.State;
+            foreach (var member in after.Members)
+            {
+                if (state.Member(member.Name) is not { } previous || !Equals(previous.Value, member.Value))
+                    Escape([state.Member(member.Name)?.Value ?? TracedValue.Unknown, member.Value], member.Place);
+            }
+            foreach (var entry in after.Entries.Where(e => !state.Entries.Contains(e)))
+            {
+                var replaced = state.Entries.Where(e => entry.KeyText == null || e.KeyText == null || e.KeyText == entry.KeyText);
+                Escape([entry.Key, entry.Value, .. replaced.SelectMany(e => new[] { e.Key, e.Value })], entry.Place);
+            }
+            if (tracked.Gone == null)
                 tracked.State = state.Conditionally(tracked.State);
         }
     }

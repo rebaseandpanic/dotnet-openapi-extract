@@ -1332,6 +1332,20 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "member given another object under a condition, then written through",
+            """
+            var contact = new OpenApiContact { Name = "Before" };
+            var holder = new OpenApiInfo { Contact = contact };
+            if (flag)
+                holder.Contact = new OpenApiContact { Name = "Other" }; // MARK
+            holder.Contact!.Name = "Changed";
+            var info = new OpenApiInfo { Title = "T", Version = "1", Contact = contact };
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     [Theory]
