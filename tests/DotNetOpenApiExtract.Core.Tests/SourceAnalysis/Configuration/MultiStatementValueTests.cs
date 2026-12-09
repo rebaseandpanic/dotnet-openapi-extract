@@ -1887,6 +1887,106 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "explicit user-defined conversion before a built-in equality",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            _ = (int)probe == 0; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo Inner { get; init; } = null!;
+
+                    public static explicit operator int(OpenApiInfo probe)
+                    {
+                        probe.Inner.Title = "Changed";
+                        return 0;
+                    }
+                }
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "explicit user-defined conversion under another cast before a built-in inequality",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            _ = (long)(int)probe != 1L; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo Inner { get; init; } = null!;
+
+                    public static explicit operator int(OpenApiInfo probe)
+                    {
+                        probe.Inner.Title = "Changed";
+                        return 0;
+                    }
+                }
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "implicit user-defined conversion inside an explicit cast before a built-in equality",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            _ = (long)probe == 0L; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo Inner { get; init; } = null!;
+
+                    public static implicit operator int(OpenApiInfo probe)
+                    {
+                        probe.Inner.Title = "Changed";
+                        return 0;
+                    }
+                }
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "explicit user-defined conversion given to a local",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            var number = (int)probe; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Probe
+            {
+                public sealed class OpenApiInfo
+                {
+                    public Microsoft.OpenApi.OpenApiInfo Inner { get; init; } = null!;
+
+                    public static explicit operator int(OpenApiInfo probe)
+                    {
+                        probe.Inner.Title = "Changed";
+                        return 0;
+                    }
+                }
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     /// <summary>

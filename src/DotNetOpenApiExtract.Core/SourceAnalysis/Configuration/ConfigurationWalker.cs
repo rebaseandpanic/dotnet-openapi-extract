@@ -894,6 +894,32 @@ internal sealed class ConfigurationWalker
 
     private TracedValue Eval(ExpressionSyntax expression)
     {
+        var value = EvalExpression(expression);
+        // A conversion of the project or of another assembly — the cast written here, or one the compiler applies to the
+        // value where it stands — runs code on the value: an object it reaches goes where the walk does not follow it
+        // (US-5 «уход»).
+        if (RunsAConversion(expression))
+            Escape([value], expression);
+        return value;
+    }
+
+    /// <summary>
+    /// Whether a user-defined conversion runs on the value of <paramref name="expression"/>: the conversion of a cast, or the
+    /// conversion the compiler applies to the expression where it stands.
+    /// </summary>
+    private bool RunsAConversion(ExpressionSyntax expression)
+    {
+        if (Model(expression.SyntaxTree) is not { } model)
+            return false;
+        if (model.GetConversion(expression).IsUserDefined)
+            return true;
+        return expression is CastExpressionSyntax cast
+               && model.GetTypeInfo(cast.Type).Type is { TypeKind: not TypeKind.Error } type
+               && model.ClassifyConversion(cast.Expression, type, isExplicitInSource: true).IsUserDefined;
+    }
+
+    private TracedValue EvalExpression(ExpressionSyntax expression)
+    {
         switch (expression)
         {
             case ParenthesizedExpressionSyntax paren:
@@ -1062,7 +1088,8 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// Whether the operand <paramref name="operand"/> reaches a built-in comparison as it is: converted by identity, by a
-    /// reference conversion or as the null literal — no conversion of the project or of another assembly runs on it.
+    /// reference conversion or as the null literal. A user-defined conversion anywhere in it sends what it reaches away
+    /// where it runs (<see cref="Eval"/>).
     /// </summary>
     private static bool ReachesTheOperatorAsItIs(SemanticModel model, ExpressionSyntax operand)
     {
