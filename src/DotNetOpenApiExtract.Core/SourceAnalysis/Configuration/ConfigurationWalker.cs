@@ -347,7 +347,9 @@ internal sealed class ConfigurationWalker
         var replayable = !fresh && !_partlyGathered.Contains(summary.Body) && free.All(_cellFrames.ContainsKey)
             // A call past the bound in it read the values held where the walk does not follow them, which grow: the next
             // call may find more (П2).
-            && !frame.NotFollowedInside;
+            && !frame.NotFollowedInside
+            // A replay does not mark a variable of the frames around it again: the next call has frames of its own.
+            && !frame.MarksAFrameAround;
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
@@ -2449,7 +2451,10 @@ internal sealed class ConfigurationWalker
         // are not modeled: the variable is not known from that write on, whatever is written to it later, and what the
         // delegate gave it goes where the walk does not follow it (US-5 «уход», ПР-7).
         if (!frame.WrittenByDelegates.ContainsKey(key) && place != null && CapturedByTheDelegate(frame, key))
+        {
             frame.WrittenByDelegates[key] = new FailedValue(place, ValueFailureKind.NotStraight);
+            MarkedFrom(frame);
+        }
         if (frame.WrittenByDelegates.TryGetValue(key, out var written))
         {
             Escape([value], written.Place);
@@ -2914,6 +2919,17 @@ internal sealed class ConfigurationWalker
         if (_configurationEnded || InForeign)
             return;
         frame.Escaping.TryAdd(key, failure);
+        MarkedFrom(frame);
+    }
+
+    /// <summary>
+    /// A variable of <paramref name="frame"/> is marked from the body being walked: no body inside that frame on the path
+    /// is kept as a summary, since a replay of it would not mark the variable of another call (US-5 «уход»).
+    /// </summary>
+    private void MarkedFrom(Frame frame)
+    {
+        foreach (var inner in _frames.Where(f => f.Serial > frame.Serial))
+            inner.MarksAFrameAround = true;
     }
 
     /// <summary>The lambda an argument is: written there, or the one value of a local delegate variable.</summary>
@@ -3183,6 +3199,12 @@ internal sealed class ConfigurationWalker
 
         /// <summary>Whether a call past the bound stands in it, or in a body it called (П2): it is not kept as a summary.</summary>
         public bool NotFollowedInside { get; set; }
+
+        /// <summary>
+        /// Whether it, or a body it called, marked a variable of a frame around it as escaping or written by a delegate
+        /// (US-5 «уход»): it is not kept as a summary.
+        /// </summary>
+        public bool MarksAFrameAround { get; set; }
 
         /// <summary>
         /// The variables of this frame whose every later value goes where the walk does not follow it (US-5 «уход»):

@@ -1819,6 +1819,74 @@ public class MultiStatementValueTests
             """,
             "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "variable of the caller a local function hands to unread code, in a method called twice",
+            """
+            var callbacks = new List<Action>();
+            Register(new ServiceCollection(), callbacks);
+            Register(builder.Services, callbacks);
+            foreach (var callback in callbacks)
+                callback();
+            builder.Build().Run();
+
+            static void Register(IServiceCollection services, List<Action> callbacks)
+            {
+                OpenApiInfo? info = null;
+                Queue();
+                info = new OpenApiInfo { Title = "Before", Version = "1" };
+                services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+
+                void Queue() => callbacks.Add(() => info!.Title = "Changed"); // MARK
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "variable of the caller a local function hands to unread code through another local function, in a method called twice",
+            """
+            var callbacks = new List<Action>();
+            Register(new ServiceCollection(), callbacks);
+            Register(builder.Services, callbacks);
+            foreach (var callback in callbacks)
+                callback();
+            builder.Build().Run();
+
+            static void Register(IServiceCollection services, List<Action> callbacks)
+            {
+                OpenApiInfo? info = null;
+                Queue();
+                info = new OpenApiInfo { Title = "Before", Version = "1" };
+                services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+
+                void Queue() => Later(() => info!.Title = "Changed"); // MARK
+                void Later(Action action) => callbacks.Add(action);
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "variable of the caller a local function hands to unread code as the group of another local function, in a method called twice",
+            """
+            var callbacks = new List<Action>();
+            Register(new ServiceCollection(), callbacks);
+            Register(builder.Services, callbacks);
+            foreach (var callback in callbacks)
+                callback();
+            builder.Build().Run();
+
+            static void Register(IServiceCollection services, List<Action> callbacks)
+            {
+                OpenApiInfo? info = null;
+                Queue();
+                info = new OpenApiInfo { Title = "Before", Version = "1" };
+                services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+
+                void Queue() => callbacks.Add(Touch); // MARK
+                void Touch() => info!.Title = "Changed";
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     /// <summary>
