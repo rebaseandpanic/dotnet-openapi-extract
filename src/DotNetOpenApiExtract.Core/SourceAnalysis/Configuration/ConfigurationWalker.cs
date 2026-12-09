@@ -789,15 +789,64 @@ internal sealed class ConfigurationWalker
         foreach (var variable in declaration.Variables)
         {
             var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
+            var key = KeyOf(symbol, variable.Identifier.Text);
+            var single = variable.Initializer is { } written && _targets.SingleValueOf(variable, symbol) != null
+                ? ObjectView.Strip(written.Value)
+                : null;
             // A lambda that is the one value of its local is read where the local is registered (ПР-4); anywhere else the
-            // local goes, it is a delegate the walk does not read (US-5 «уход»).
-            var value = variable.Initializer is not { } initializer
-                ? TracedValue.Unknown
-                : ObjectView.Strip(initializer.Value) is AnonymousFunctionExpressionSyntax && _targets.SingleValueOf(variable, symbol) != null
-                    ? TracedValue.Unknown
-                    : Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable);
-            SetLocal(_frame, KeyOf(symbol, variable.Identifier.Text), value, variable);
+            // local goes, it is a delegate the walk does not read (US-5 «уход»). A method group that is its one value is read
+            // there too, on the receiver the group was created on here.
+            TracedValue value;
+            if (variable.Initializer is not { } initializer || single is AnonymousFunctionExpressionSyntax)
+                value = TracedValue.Unknown;
+            else if (single is MemberAccessExpressionSyntax group && IsGroup(group))
+            {
+                _frame.GroupReceivers[key] = GroupReceiver(group);
+                value = TracedValue.Unknown;
+            }
+            else
+                value = Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable);
+            SetLocal(_frame, key, value, variable);
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="member"/> names a method group: bound to a method, or — on the path of ПР-8 — a name on an
+    /// object of the document metadata that binds to nothing where it is neither called, read through nor written: every
+    /// property of such an object binds, so it is a method the compilation of the walk does not see, an extension of a
+    /// namespace imported only implicitly among them.
+    /// </summary>
+    private bool IsGroup(MemberAccessExpressionSyntax member)
+    {
+        if (Model(member.SyntaxTree) is not { } model)
+            return false;
+        var info = model.GetSymbolInfo(member);
+        if ((info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is { } symbol)
+            return symbol is IMethodSymbol;
+        if (!ValueStore.IsTrackedType(model.GetTypeInfo(member.Expression).Type))
+            return false;
+        return member.Parent switch
+        {
+            InvocationExpressionSyntax call => call.Expression != member,
+            MemberAccessExpressionSyntax outer => outer.Expression != member,
+            ConditionalAccessExpressionSyntax access => access.Expression != member,
+            AssignmentExpressionSyntax assignment => assignment.Right == member,
+            _ => true,
+        };
+    }
+
+    /// <summary>
+    /// The receiver of the method group <paramref name="group"/>, evaluated here, where the delegate is created: a delegate
+    /// over an instance method, or over one the walk does not bind, holds it and runs code the walk does not read on it
+    /// there (US-5 «уход»).
+    /// </summary>
+    private TracedValue GroupReceiver(MemberAccessExpressionSyntax group)
+    {
+        var receiver = Eval(group.Expression);
+        if (Model(group.SyntaxTree)?.GetSymbolInfo(group) is not { } info
+            || (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is not IMethodSymbol { IsStatic: true })
+            Escape([receiver], group);
+        return receiver;
     }
 
     /// <summary>
@@ -877,16 +926,12 @@ internal sealed class ConfigurationWalker
             case InvocationExpressionSyntax invocation:
                 return EvalInvocation(invocation);
 
+            case MemberAccessExpressionSyntax member when IsGroup(member):
+                GroupReceiver(member);
+                return TracedValue.Unknown;
+
             case MemberAccessExpressionSyntax member:
-            {
-                var receiver = Eval(member.Expression);
-                // A group of an instance method as a value: the delegate holds its receiver, and runs code the walk does
-                // not read on that receiver (US-5 «уход»).
-                if (Model(member.SyntaxTree)?.GetSymbolInfo(member) is { } group
-                    && (group.Symbol ?? group.CandidateSymbols.FirstOrDefault()) is IMethodSymbol { IsStatic: false })
-                    Escape([receiver], member);
-                return EvalMemberAccess(member, receiver);
-            }
+                return EvalMemberAccess(member, Eval(member.Expression));
 
             case MemberBindingExpressionSyntax binding:
                 return EvalMember(binding, binding.Name.Identifier.Text, _conditionalReceiver);
@@ -1604,7 +1649,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? groupReceiver = null)
     {
         var value = ObjectView.Strip(argument);
         if (IsChoice(value) != null)
@@ -1629,7 +1674,7 @@ internal sealed class ConfigurationWalker
             return;
         }
 
-        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity);
+        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity, groupReceiver);
     }
 
     /// <summary>Walks the body of <paramref name="lambda"/> with its first parameter bound to <paramref name="options"/>.</summary>
@@ -1964,7 +2009,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadOtherDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax value, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? heldReceiver = null)
     {
         var model = Model(value.SyntaxTree);
         var info = model?.GetSymbolInfo(value);
@@ -1980,7 +2025,14 @@ internal sealed class ConfigurationWalker
                 _readingVariables.Add(variable.Identifier.Text);
                 try
                 {
-                    ReadDelegate(registration, name, single, arguments, receiver, options, arity);
+                    // A group the variable holds runs on the receiver it was created on, not on what its receiver
+                    // expression gives now (ПР-7): the receiver the declaration took, which went where the walk does not
+                    // follow it there (US-5 «уход»), or, written otherwise, a receiver that is not known from there.
+                    var key = KeyOf(bound, variable.Identifier.Text);
+                    var held = ObjectView.Strip(single) is MemberAccessExpressionSyntax
+                        ? OwnerOf(key)?.GroupReceivers.GetValueOrDefault(key) ?? new FailedValue(single, ValueFailureKind.Escaped)
+                        : null;
+                    ReadDelegate(registration, name, single, arguments, receiver, options, arity, held);
                 }
                 finally
                 {
@@ -1996,7 +2048,7 @@ internal sealed class ConfigurationWalker
         if (value is IdentifierNameSyntax or MemberAccessExpressionSyntax)
         {
             var group = bound as IMethodSymbol ?? (info?.CandidateSymbols is [IMethodSymbol only] ? only : null);
-            var groupReceiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
+            var groupReceiver = value is MemberAccessExpressionSyntax member ? heldReceiver ?? Eval(member.Expression) : TracedValue.Unknown;
             var target = arity.Select(count => (Count: count, Target: _targets.OfGroup(value, bound as IMethodSymbol, groupReceiver, parameters: count)))
                 .FirstOrDefault(t => t.Target != null);
             if (target.Target is { } found)
@@ -3146,6 +3198,12 @@ internal sealed class ConfigurationWalker
         /// write on is not known.
         /// </summary>
         public Dictionary<object, FailedValue> WrittenByDelegates { get; } = new(KeyComparer.Instance);
+
+        /// <summary>
+        /// The receiver each delegate variable of this frame whose one value is a method group on a receiver took where the
+        /// group was created: the delegate runs on it (ПР-7).
+        /// </summary>
+        public Dictionary<object, TracedValue> GroupReceivers { get; } = new(KeyComparer.Instance);
     }
 
     /// <summary>

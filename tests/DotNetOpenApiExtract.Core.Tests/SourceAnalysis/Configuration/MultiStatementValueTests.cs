@@ -1800,6 +1800,25 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "group on a member given another object under a condition, in a delegate variable a registration reads after the member changes",
+            """
+            var holder = new OpenApiInfo { Contact = new OpenApiContact { Name = "Before" } };
+            if (flag)
+                holder.Contact = new OpenApiContact { Name = "Other" }; // MARK
+            Action<SwaggerGenOptions> setup = holder.Contact!.Publish;
+            holder.Contact = new OpenApiContact { Name = "Never" };
+            builder.Services.AddSwaggerGen(setup);
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Publish(this OpenApiContact contact, SwaggerGenOptions options) =>
+                    options.SwaggerDoc("v1", new OpenApiInfo { Title = "API", Version = "1", Contact = contact });
+            }
+            """,
+            "/info/contact/name", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     /// <summary>
@@ -1901,6 +1920,32 @@ public class MultiStatementValueTests
             }
             """,
             Inputs.WithPdb
+        },
+        {
+            "group of an extension whose namespace is imported only implicitly, in a delegate variable handed to unread code",
+            """
+            using System;
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Action<string> rename = info.Rename; // MARK
+            Array.ForEach(new[] { "Changed" }, rename);
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            namespace System.Linq
+            {
+                public static class ReviewDocsExtensions
+                {
+                    public static void Rename(this OpenApiInfo info, string title) => info.Title = title;
+                }
+            }
+            """,
+            Inputs.WithoutPdb
         },
     };
 
