@@ -2231,6 +2231,59 @@ public class MultiStatementValueTests
     }
 
     /// <summary>
+    /// A call of a method of the project that writes the object it is given, bound or read by its one fitting declaration
+    /// (ПР-8): the Program.cs, and the inputs of the extraction.
+    /// </summary>
+    public static TheoryData<string, string, Inputs> KeptAtACall => new()
+    {
+        {
+            "argument named with a verbatim identifier, bound",
+            EscapedNameProgram,
+            Inputs.WithPdb
+        },
+        {
+            "argument named with a verbatim identifier, read by its declaration",
+            EscapedNameProgram,
+            Inputs.WithoutPdb
+        },
+    };
+
+    private const string EscapedNameProgram = """
+        using Microsoft.AspNetCore.Builder;
+        using Microsoft.Extensions.DependencyInjection;
+        using Microsoft.OpenApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var receiver = new OpenApiInfo { Title = "Receiver", Version = "1" };
+        var info = new OpenApiInfo { Title = "Before", Version = "1" };
+        receiver.ApplyTitle(@info: info);
+        builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+        builder.Build().Run();
+
+        namespace System.Linq
+        {
+            public static class ReviewDocsExtensions
+            {
+                public static void ApplyTitle(this OpenApiInfo receiver, OpenApiInfo info) => info.Title = "Changed";
+            }
+        }
+        """;
+
+    [Theory]
+    [MemberData(nameof(KeptAtACall))]
+    public void ObjectACallOfTheProjectWrites_HasTheValueTheCallGivesIt(string form, string program, Inputs inputs)
+    {
+        // US-5 «через метод», on the bound path and on the path of ПР-8 alike: the write of the method is read, with no
+        // warning of the info.
+        var (document, diagnostics) = inputs == Inputs.WithoutPdb
+            ? TraceBuild.WithProgramWithoutPdb(SwaggerDll, program)
+            : TraceBuild.WithProgram(SwaggerDll, program);
+
+        TraceBuild.Text(document, "/info/title").Should().Be("Changed", form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().NotContain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic, form + ": " + TraceBuild.Seen(diagnostics));
+    }
+
+    /// <summary>
     /// The fixture <paramref name="dll"/> built with its Program.cs replaced by <paramref name="program"/>, from a copy of its
     /// output without <paramref name="fileName"/>: a reference of the compilation is missing.
     /// </summary>

@@ -1984,7 +1984,7 @@ internal sealed class ConfigurationWalker
         {
             var parameters = definition != null
                 ? definition.Parameters.Select(p => (p.Name, p.IsParams)).ToList()
-                : DeclaredParameters(declaration).Select(p => (Name: p.Identifier.Text, IsParams: p.Modifiers.Any(SyntaxKind.ParamsKeyword))).ToList();
+                : DeclaredParameters(declaration).Select(p => (Name: p.Identifier.ValueText, IsParams: p.Modifiers.Any(SyntaxKind.ParamsKeyword))).ToList();
             var values = new TracedValue[parameters.Count];
             Array.Fill(values, TracedValue.Unknown);
             var offset = receiverIsThis ? 1 : 0;
@@ -1997,7 +1997,7 @@ internal sealed class ConfigurationWalker
             {
                 var (argument, value) = arguments[i];
                 var position = argument.NameColon is { } named
-                    ? parameters.FindIndex(p => p.Name == named.Name.Identifier.Text)
+                    ? parameters.FindIndex(p => p.Name == named.Name.Identifier.ValueText)
                     : i + offset;
                 if (position >= 0 && position < values.Length && !parameters[position].IsParams)
                     values[position] = value;
@@ -3179,7 +3179,7 @@ internal sealed class ConfigurationWalker
         if (method == null)
             return null;
         if (argument.NameColon is { } named)
-            return method.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.Text);
+            return method.Parameters.FirstOrDefault(p => p.Name == named.Name.Identifier.ValueText);
         return index < method.Parameters.Length ? method.Parameters[index] : method.Parameters.LastOrDefault(p => p.IsParams);
     }
 
