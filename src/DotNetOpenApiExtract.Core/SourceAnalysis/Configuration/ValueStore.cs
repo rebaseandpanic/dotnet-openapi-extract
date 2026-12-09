@@ -31,23 +31,7 @@ internal sealed record ReferenceValue(TrackedObject Object) : TracedValue;
 /// <summary>A value the walk does not compute, and where it stopped computing it.</summary>
 /// <param name="Place">The node that made it unknown: the write, the call, the reassignment.</param>
 /// <param name="Kind">Why.</param>
-internal sealed record FailedValue(SyntaxNode Place, ValueFailureKind Kind) : TracedValue
-{
-    /// <summary>
-    /// The objects the value may be or hold, when the walk does not tell them apart — a member written under a condition
-    /// holds the one it held or the one written; a delegate holds the receiver of its group (US-5). They stay where the
-    /// walk follows them while the value stays where it is; whatever reaches the value, or writes through it, reaches each
-    /// of them.
-    /// </summary>
-    public ImmutableArray<TracedValue> Possible { get; init; } = [];
-
-    /// <summary>Equal by the place, the reason and the objects it may be.</summary>
-    public bool Equals(FailedValue? other) =>
-        other is not null && Place == other.Place && Kind == other.Kind && Possible.SequenceEqual(other.Possible);
-
-    /// <inheritdoc/>
-    public override int GetHashCode() => HashCode.Combine(Place, Kind);
-}
+internal sealed record FailedValue(SyntaxNode Place, ValueFailureKind Kind) : TracedValue;
 
 /// <summary>
 /// A variable a delegate of a registration reads from the code around it: the host runs the delegate when it
@@ -169,16 +153,9 @@ internal sealed class ObjectState
     {
         if (ReferenceEquals(this, after))
             return this;
-        // A member the condition wrote is unknown at its write, and may be the object it held or the one written.
         var members = after.Members.Select(m => Member(m.Name) is { } before && Equals(before.Value, m.Value)
             ? m
-            : m with
-            {
-                Value = new FailedValue(m.Place, ValueFailureKind.ConditionalWrite)
-                {
-                    Possible = ValueStore.Possible([Member(m.Name)?.Value, m.Value]),
-                },
-            }).ToImmutableList();
+            : m with { Value = new FailedValue(m.Place, ValueFailureKind.ConditionalWrite) }).ToImmutableList();
         // A member written before and not after an escape inside the condition: it may be what it was or unknown.
         if (after.Failure != null && Failure == null)
             members = [];
@@ -191,16 +168,7 @@ internal sealed class ObjectState
             if (Entries.Contains(entry))
                 entries.Add(entry);
             else if (entry.KeyText != null)
-            {
-                var replaced = Entries.Where(e => string.Equals(e.KeyText, entry.KeyText, StringComparison.Ordinal)).Select(e => e.Value);
-                entries.Add(entry with
-                {
-                    Value = new FailedValue(entry.Place, ValueFailureKind.ConditionalWrite)
-                    {
-                        Possible = ValueStore.Possible([.. replaced, entry.Value]),
-                    },
-                });
-            }
+                entries.Add(entry with { Value = new FailedValue(entry.Place, ValueFailureKind.ConditionalWrite) });
             else
             {
                 entriesFailure = new FailedValue(entry.Place, ValueFailureKind.ConditionalWrite);
@@ -427,24 +395,8 @@ internal static class ValueStore
     }
 
     /// <summary>
-    /// The values among <paramref name="values"/> that may lead to an object the walk follows — through the objects a value
-    /// not computed may be — each once, in their order.
-    /// </summary>
-    public static ImmutableArray<TracedValue> Possible(IEnumerable<TracedValue?> values)
-    {
-        var possible = ImmutableArray.CreateBuilder<TracedValue>();
-        foreach (var value in values)
-        {
-            var candidates = value is FailedValue failed ? failed.Possible : value is ReferenceValue or CapturedValue or DeferredMemberValue ? [value] : [];
-            foreach (var candidate in candidates.Where(c => !possible.Contains(c)))
-                possible.Add(candidate);
-        }
-        return possible.ToImmutable();
-    }
-
-    /// <summary>
-    /// The objects <paramref name="values"/> reach through their members and the keys and values of their entries, and
-    /// through the objects a value not computed may be, each once, in a fixed order (Н6).
+    /// The objects <paramref name="values"/> reach through their members and the keys and values of their entries, each
+    /// once, in a fixed order (Н6).
     /// </summary>
     public static IEnumerable<TrackedObject> Reached(IEnumerable<TracedValue> values)
     {
@@ -452,14 +404,7 @@ internal static class ValueStore
         var pending = new Stack<TracedValue>(values.Reverse());
         while (pending.Count > 0)
         {
-            var value = Deref(pending.Pop());
-            if (value is FailedValue { Possible: var possible })
-            {
-                foreach (var candidate in possible.Reverse())
-                    pending.Push(candidate);
-                continue;
-            }
-            if (value is not ReferenceValue { Object: var tracked } || !seen.Add(tracked))
+            if (Deref(pending.Pop()) is not ReferenceValue { Object: var tracked } || !seen.Add(tracked))
                 continue;
             yield return tracked;
             foreach (var member in tracked.State.Members.Reverse())

@@ -789,36 +789,15 @@ internal sealed class ConfigurationWalker
         foreach (var variable in declaration.Variables)
         {
             var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
-            // A lambda or a method group that is the one value of its local is read where the local is registered (ПР-4);
-            // anywhere else the local goes, it is a delegate the walk does not read (US-5 «уход»). The local holds the
-            // receiver of the group, created here.
+            // A lambda that is the one value of its local is read where the local is registered (ПР-4); anywhere else the
+            // local goes, it is a delegate the walk does not read (US-5 «уход»).
             var value = variable.Initializer is not { } initializer
                 ? TracedValue.Unknown
-                : ObjectView.Strip(initializer.Value) is var single
-                  && (single is AnonymousFunctionExpressionSyntax || IsMethodGroup(single)) && _targets.SingleValueOf(variable, symbol) != null
-                    ? HeldDelegate(single, variable)
+                : ObjectView.Strip(initializer.Value) is AnonymousFunctionExpressionSyntax && _targets.SingleValueOf(variable, symbol) != null
+                    ? TracedValue.Unknown
                     : Stored(initializer.Value, Typed(Eval(initializer.Value), symbol?.Type, variable), variable);
             SetLocal(_frame, KeyOf(symbol, variable.Identifier.Text), value, variable);
         }
-    }
-
-    /// <summary>Whether <paramref name="expression"/> names a method group: <c>M</c>, <c>x.M</c>.</summary>
-    private bool IsMethodGroup(ExpressionSyntax expression) =>
-        expression is IdentifierNameSyntax or MemberAccessExpressionSyntax
-        && Model(expression.SyntaxTree)?.GetSymbolInfo(expression) is { } info
-        && (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is IMethodSymbol;
-
-    /// <summary>
-    /// What a delegate variable holds when <paramref name="single"/>, a lambda or a method group, is its one value: nothing
-    /// the walk computes, but the receiver of a group, evaluated at <paramref name="place"/>, which the delegate holds —
-    /// whatever reaches the variable reaches it (US-5 «уход»).
-    /// </summary>
-    private TracedValue HeldDelegate(ExpressionSyntax single, SyntaxNode place)
-    {
-        if (single is not MemberAccessExpressionSyntax group)
-            return TracedValue.Unknown;
-        var held = ValueStore.Possible([Eval(group.Expression)]);
-        return held.IsEmpty ? TracedValue.Unknown : new FailedValue(place, ValueFailureKind.NotStraight) { Possible = held };
     }
 
     /// <summary>
@@ -1204,9 +1183,6 @@ internal sealed class ConfigurationWalker
         var resolved = ValueStore.Deref(receiver);
         if (receiver is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
             return new DeferredMemberValue(receiver, name);
-        // A member of a value that may be one of several objects may be in any of them.
-        if (resolved is FailedValue { Possible.IsEmpty: false } uncertain)
-            return uncertain;
         if (resolved is ReferenceValue { Object: var owner })
         {
             var state = owner.State;
@@ -1628,7 +1604,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax argument, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? heldReceiver = null)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
     {
         var value = ObjectView.Strip(argument);
         if (IsChoice(value) != null)
@@ -1653,7 +1629,7 @@ internal sealed class ConfigurationWalker
             return;
         }
 
-        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity, heldReceiver);
+        ReadOtherDelegate(registration, name, value, arguments, receiver, options, arity);
     }
 
     /// <summary>Walks the body of <paramref name="lambda"/> with its first parameter bound to <paramref name="options"/>.</summary>
@@ -1988,7 +1964,7 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void ReadOtherDelegate(
         InvocationExpressionSyntax registration, string name, ExpressionSyntax value, DelegateArguments arguments,
-        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity, TracedValue? heldReceiver = null)
+        TracedValue receiver, OptionsRef? options, IReadOnlyList<int> arity)
     {
         var model = Model(value.SyntaxTree);
         var info = model?.GetSymbolInfo(value);
@@ -2004,9 +1980,7 @@ internal sealed class ConfigurationWalker
                 _readingVariables.Add(variable.Identifier.Text);
                 try
                 {
-                    // A group held in the variable is read with the receiver it was created on.
-                    var held = ValueStore.Deref(Lookup(variable)) is FailedValue { Possible: [var only] } ? only : null;
-                    ReadDelegate(registration, name, single, arguments, receiver, options, arity, held);
+                    ReadDelegate(registration, name, single, arguments, receiver, options, arity);
                 }
                 finally
                 {
@@ -2022,7 +1996,7 @@ internal sealed class ConfigurationWalker
         if (value is IdentifierNameSyntax or MemberAccessExpressionSyntax)
         {
             var group = bound as IMethodSymbol ?? (info?.CandidateSymbols is [IMethodSymbol only] ? only : null);
-            var groupReceiver = value is MemberAccessExpressionSyntax member ? heldReceiver ?? Eval(member.Expression) : TracedValue.Unknown;
+            var groupReceiver = value is MemberAccessExpressionSyntax member ? Eval(member.Expression) : TracedValue.Unknown;
             var target = arity.Select(count => (Count: count, Target: _targets.OfGroup(value, bound as IMethodSymbol, groupReceiver, parameters: count)))
                 .FirstOrDefault(t => t.Target != null);
             if (target.Target is { } found)
@@ -2534,9 +2508,6 @@ internal sealed class ConfigurationWalker
                 var resolved = ValueStore.Deref(owner);
                 if (owner is CapturedValue or DeferredMemberValue && IsWayOfMembers(resolved))
                     return new DeferredMemberValue(owner, member.Name.Identifier.Text);
-                // A member of a value that may be one of several objects may be in any of them.
-                if (resolved is FailedValue { Possible.IsEmpty: false } uncertain)
-                    return uncertain;
                 if (resolved is ReferenceValue { Object: var tracked })
                     return tracked.State.Member(member.Name.Identifier.Text)?.Value ?? (TracedValue?)tracked.State.Failure ?? TracedValue.Unknown;
                 return TracedValue.Unknown;
@@ -2775,12 +2746,9 @@ internal sealed class ConfigurationWalker
     private void UnplacedWrite(TracedValue path, IReadOnlyCollection<TracedValue> written, SyntaxNode place)
     {
         Hide(written, place);
-        // A write through a captured variable that holds no object now writes the one it holds when the delegate runs; one
-        // through a value that may be one of several objects writes one of them.
+        // A write through a captured variable that holds no object now writes the one it holds when the delegate runs.
         if (path is CapturedValue or DeferredMemberValue)
             Escape([StartOf(path)], place);
-        else if (path is FailedValue)
-            Escape([path], place);
     }
 
     /// <summary>
@@ -2849,11 +2817,6 @@ internal sealed class ConfigurationWalker
                         pending.Push(StartOf(value));
                     break;
                 }
-                // A value not computed that may be one of the objects the walk follows: what reaches it reaches each of them.
-                case FailedValue { Possible: var possible }:
-                    foreach (var candidate in possible)
-                        pending.Push(candidate);
-                    break;
                 case ReferenceValue { Object: var tracked } when seen.Add(tracked):
                     foreach (var held in ValuesOf(tracked.State))
                         pending.Push(held);
@@ -2869,16 +2832,6 @@ internal sealed class ConfigurationWalker
     /// </summary>
     private void EscapeDelegate(ExpressionSyntax expression, SyntaxNode place)
     {
-        // A delegate variable whose one value is a method group: the receiver it holds, and what a local function it names
-        // captures.
-        if (ObjectView.Strip(expression) is IdentifierNameSyntax variable
-            && Model(variable.SyntaxTree)?.GetSymbolInfo(variable).Symbol is ILocalSymbol local
-            && _targets.SingleValue(variable, local) is { } single && IsMethodGroup(ObjectView.Strip(single)))
-        {
-            Escape([ValueOfPath(variable)], place);
-            EscapeDelegate(ObjectView.Strip(single), place);
-            return;
-        }
         IReadOnlyList<ISymbol> symbols = DelegateOf(expression) is { } lambda ? CapturedBy(lambda)
             : LocalFunctionOf(expression) is { } function ? CapturesOf(function).Symbols
             : [];
@@ -2961,8 +2914,8 @@ internal sealed class ConfigurationWalker
 
     /// <summary>
     /// Every object <paramref name="before"/> holds that code which may not have run changed: its writes are conditional
-    /// (ПР-3, ПР-7). A member or an entry it changed holds a value the walk does not know, which may be the object it held
-    /// on either path (US-5).
+    /// (ПР-3, ПР-7). A member or an entry it changed holds a value the walk does not know: an object it holds on either
+    /// path is reachable through it, and goes where the walk does not follow it at that write (US-5 «уход»).
     /// </summary>
     private void Conditionalize(List<(TrackedObject Object, ObjectState State)> before)
     {
@@ -2977,15 +2930,19 @@ internal sealed class ConfigurationWalker
                 Escape(ValuesOf(state), tracked.Gone.Place);
                 continue;
             }
-            // A member or an entry the code changed is one of the values it held on either path, which stay where the walk
-            // follows them while it holds them. What neither path keeps where the walk follows it — the entries of a key not
-            // known — goes where it does not (US-5 «уход»).
-            var merged = state.Conditionally(tracked.State);
-            var kept = ValueStore.Possible(ValuesOf(merged));
-            var lost = ValuesOf(state).Concat(ValuesOf(tracked.State))
-                .Where(v => !ValueStore.Possible([v]).All(kept.Contains)).ToList();
-            Escape(lost, merged.EntriesFailure?.Place ?? _frame.Body);
-            tracked.State = merged;
+            var after = tracked.State;
+            foreach (var member in after.Members)
+            {
+                if (state.Member(member.Name) is not { } previous || !Equals(previous.Value, member.Value))
+                    Escape([state.Member(member.Name)?.Value ?? TracedValue.Unknown, member.Value], member.Place);
+            }
+            foreach (var entry in after.Entries.Where(e => !state.Entries.Contains(e)))
+            {
+                var replaced = state.Entries.Where(e => entry.KeyText == null || e.KeyText == null || e.KeyText == entry.KeyText);
+                Escape([entry.Key, entry.Value, .. replaced.SelectMany(e => new[] { e.Key, e.Value })], entry.Place);
+            }
+            if (tracked.Gone == null)
+                tracked.State = state.Conditionally(tracked.State);
         }
     }
 
