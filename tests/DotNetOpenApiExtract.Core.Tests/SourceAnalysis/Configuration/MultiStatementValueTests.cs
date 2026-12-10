@@ -1995,7 +1995,7 @@ public class MultiStatementValueTests
     /// Program.cs, and the inputs of the extraction: with the PDB, without it (implicit usings not compiled), or without
     /// the assembly of Swashbuckle's options.
     /// </summary>
-    public static TheoryData<string, string, Inputs> EscapesAtACall => new()
+    public static TheoryData<string, string, Inputs, string, string?, string> EscapesAtACall => new()
     {
         {
             "second element of params of an extension whose namespace is imported only implicitly",
@@ -2024,7 +2024,8 @@ public class MultiStatementValueTests
                 }
             }
             """,
-            Inputs.WithoutPdb
+            Inputs.WithoutPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
         {
             "tail of params of a static method whose namespace is imported only implicitly",
@@ -2052,7 +2053,8 @@ public class MultiStatementValueTests
                 }
             }
             """,
-            Inputs.WithoutPdb
+            Inputs.WithoutPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
         {
             "params of an extension on options whose assembly is missing",
@@ -2071,7 +2073,8 @@ public class MultiStatementValueTests
                     items[0].Title = "Changed";
             }
             """,
-            Inputs.WithoutSwaggerGen
+            Inputs.WithoutSwaggerGen,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
         {
             "argument of a method of the project without a body",
@@ -2087,7 +2090,8 @@ public class MultiStatementValueTests
                 public static extern void Touch(OpenApiInfo info);
             }
             """,
-            Inputs.WithPdb
+            Inputs.WithPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
         {
             "group of an extension whose namespace is imported only implicitly, in a delegate variable handed to unread code",
@@ -2113,7 +2117,70 @@ public class MultiStatementValueTests
                 }
             }
             """,
-            Inputs.WithoutPdb
+            Inputs.WithoutPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "group of a generic local function named with its type argument, in a delegate variable",
+            """
+            using System;
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Action change = Rename<string>; // MARK
+            change();
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            void Rename<T>() => info.Title = "Changed";
+            """,
+            Inputs.WithPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "group of a generic local function named with its type argument, handed to unread code",
+            """
+            using System;
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Array.ForEach(new[] { 0 }, Rename<int>); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            void Rename<T>(T _) => info.Title = "Changed";
+            """,
+            Inputs.WithPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "group of a generic extension on the object named with its type argument, in a delegate variable",
+            """
+            using System;
+            using Microsoft.AspNetCore.Builder;
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            Action<string> rename = info.Rename<string>; // MARK
+            Array.ForEach(new[] { "Changed" }, rename);
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Rename<T>(this OpenApiInfo info, T title) => info.Title = title?.ToString();
+            }
+            """,
+            Inputs.WithPdb,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
     };
 
@@ -2127,7 +2194,8 @@ public class MultiStatementValueTests
 
     [Theory]
     [MemberData(nameof(EscapesAtACall))]
-    public void ObjectPassedWhereTheCallDoesNotFollowIt_IsUnknown_WithTheWarningAtTheCall(string form, string program, Inputs inputs)
+    public void ObjectPassedWhereTheCallDoesNotFollowIt_IsUnknown_WithTheWarningAtTheCall(
+        string form, string program, Inputs inputs, string pointer, string? fallback, string code)
     {
         // US-5 «уход», on the bound path and on the path of ПР-8 alike: the title is the one the tool gives, with the warning
         // of the info at the call.
@@ -2138,8 +2206,11 @@ public class MultiStatementValueTests
             _ => TraceBuild.WithProgram(SwaggerDll, program),
         };
 
-        TraceBuild.Text(document, "/info/title").Should().Be("ConditionalFormsApi", form + ": " + TraceBuild.Seen(diagnostics));
-        diagnostics.Should().Contain(d => d.Code == ExtractionDiagnosticCodes.DocumentMetadataNotStatic && d.SourceLocation == ProgramLine(program, "// MARK"),
+        if (fallback == null)
+            TraceBuild.At(document, pointer).Should().BeNull(form + ": " + TraceBuild.Seen(diagnostics));
+        else
+            TraceBuild.Text(document, pointer).Should().Be(fallback, form + ": " + TraceBuild.Seen(diagnostics));
+        diagnostics.Should().Contain(d => d.Code == code && d.SourceLocation == ProgramLine(program, "// MARK"),
             form + ": " + TraceBuild.Seen(diagnostics));
     }
 

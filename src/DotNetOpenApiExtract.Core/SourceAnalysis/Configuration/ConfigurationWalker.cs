@@ -940,14 +940,14 @@ internal sealed class ConfigurationWalker
                 EscapeDelegate(lambda, lambda);
                 return TracedValue.Unknown;
 
-            case IdentifierNameSyntax identifier:
+            case SimpleNameSyntax name:
             {
-                var value = Lookup(identifier);
-                // A local function or a delegate variable named as a value: what it captures goes where the walk does not
-                // follow it (US-5 «уход»).
-                if (Model(identifier.SyntaxTree)?.GetSymbolInfo(identifier) is { } info
+                var value = name is IdentifierNameSyntax identifier ? Lookup(identifier) : TracedValue.Unknown;
+                // A local function — named alone or with its type arguments — or a delegate variable named as a value: what
+                // it captures goes where the walk does not follow it (US-5 «уход»).
+                if (Model(name.SyntaxTree)?.GetSymbolInfo(name) is { } info
                     && (info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is IMethodSymbol { MethodKind: MethodKind.LocalFunction } or ILocalSymbol { Type.TypeKind: TypeKind.Delegate })
-                    EscapeDelegate(identifier, identifier);
+                    EscapeDelegate(name, name);
                 return value;
             }
 
