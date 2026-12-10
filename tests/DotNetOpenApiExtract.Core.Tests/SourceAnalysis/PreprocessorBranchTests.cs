@@ -368,11 +368,16 @@ public sealed class PreprocessorBranchTests
 
     // ── Programs on a copy of a fixture's project ────────────────────────────
 
-    /// <summary>The diagnostics of the fixture build <paramref name="build"/> read with its Program.cs replaced by <paramref name="program"/>.</summary>
-    private static IReadOnlyList<ExtractionDiagnostic> DiagnosticsWithProgram(string build, string program)
+    /// <summary>
+    /// The diagnostics of the fixture build <paramref name="build"/> read with its Program.cs replaced by
+    /// <paramref name="program"/> and <paramref name="branchOptions"/> appended to its BranchOptions.cs — a file
+    /// the PDB names, so it is compiled.
+    /// </summary>
+    private static IReadOnlyList<ExtractionDiagnostic> DiagnosticsWithProgram(string build, string program, string branchOptions = "")
     {
         using var root = BuildOutputVariants.SourceRootCopy(AssemblyOf(build), withObj: true);
         File.WriteAllText(Path.Combine(root.Path, "Program.cs"), program);
+        File.AppendAllText(Path.Combine(root.Path, "BranchOptions.cs"), branchOptions);
         return Build(AssemblyOf(build), root.Path).Diagnostics;
     }
 
@@ -696,22 +701,29 @@ public sealed class PreprocessorBranchTests
 
         """;
 
-    /// <summary>The statement of line 8, the declarations after the program, and the place of the package check (<see langword="null"/>: not asserted).</summary>
-    public static TheoryData<string, string, string?> ActivePackageCandidates => new()
+    /// <summary>
+    /// The statement of line 8, the declarations, the file they stand in (Program.cs: after the program;
+    /// BranchOptions.cs: appended to it), and the place of the package check (<see langword="null"/>: not asserted).
+    /// </summary>
+    public static TheoryData<string, string, string, string?> ActivePackageCandidates => new()
     {
         // the examples of the review: an extension of a library in the entry point; an unreached AddSwaggerGen()
-        { "builder.Services.AddApiSwagger();", "", "Program.cs:8" },
-        { "", "public static class SwaggerSetup { public static void Register(IServiceCollection services) => services.AddSwaggerGen(); }", null },
-        // an unreached AddSwaggerGen with a delegate; an uncalled local function with AddSwaggerGen()
-        { "", "public static class SwaggerSetup { public static void Register(IServiceCollection services) => services.AddSwaggerGen(c => c.SwaggerDoc(\"lib\", new OpenApiInfo { Title = \"Lib\", Version = \"1\" })); }", null },
-        { "static void Uncalled(IServiceCollection s) => s.AddSwaggerGen();", "", null },
+        { "builder.Services.AddApiSwagger();", "", "Program.cs", "Program.cs:8" },
+        { "", "public static class SwaggerSetup { public static void Register(IServiceCollection services) => services.AddSwaggerGen(); }", "Program.cs", null },
+        // an unreached AddSwaggerGen() and AddSwaggerGen with a delegate in another file of the build: the check
+        // stands at the entry point, beside the warning of the inactive branch
+        { "", "public static class SwaggerSetup { public static void Register(IServiceCollection services) => services.AddSwaggerGen(); }", "BranchOptions.cs", null },
+        { "", "public static class SwaggerSetup { public static void Register(IServiceCollection services) => services.AddSwaggerGen(c => c.SwaggerDoc(\"lib\", new OpenApiInfo { Title = \"Lib\", Version = \"1\" })); }", "BranchOptions.cs", null },
+        // an uncalled local function with AddSwaggerGen()
+        { "static void Uncalled(IServiceCollection s) => s.AddSwaggerGen();", "", "Program.cs", null },
     };
 
     [Theory]
     [MemberData(nameof(ActivePackageCandidates))]
-    public void PackageWithAnActiveCandidateBesidesTheInactiveBranch_KeepsThePackageWarning(string statement, string declarations, string? place)
+    public void PackageWithAnActiveCandidateBesidesTheInactiveBranch_KeepsThePackageWarning(string statement, string declarations, string file, string? place)
     {
-        var diagnostics = DiagnosticsWithProgram("none", PackageProgramHeader + statement + "\n\nvar app = builder.Build();\napp.Run();\n\n" + declarations + "\n");
+        var program = PackageProgramHeader + statement + "\n\nvar app = builder.Build();\napp.Run();\n\n" + (file == "Program.cs" ? declarations + "\n" : "");
+        var diagnostics = DiagnosticsWithProgram("none", program, file == "Program.cs" ? "" : "\n" + declarations + "\n");
 
         OfCode(diagnostics, Inactive).Should().Contain(d => d.SourceLocation == "Program.cs:6" && d.Subjects.SequenceEqual(new[] { "AddSwaggerGen" }));
         var package = OfCode(diagnostics, NotReached).Should().ContainSingle(d => d.Subjects.SequenceEqual(new[] { "Swashbuckle.AspNetCore.SwaggerGen" })).Subject;
