@@ -23,7 +23,7 @@ internal static class ConfigurationNodes
     public const string OpenApi = "Microsoft.AspNetCore.OpenApi";
 
     /// <summary>The listed registrations whose type argument names the options they configure.</summary>
-    private static readonly string[] TypedRegistrations = ["Configure", "PostConfigure", "ConfigureAll", "PostConfigureAll"];
+    public static readonly string[] TypedRegistrations = ["Configure", "PostConfigure", "ConfigureAll", "PostConfigureAll"];
 
     /// <summary>The package a listed call configures by its name, if any.</summary>
     public static string? PackageOfCall(string name) => name switch

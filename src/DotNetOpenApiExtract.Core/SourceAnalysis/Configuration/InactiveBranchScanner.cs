@@ -288,10 +288,15 @@ internal static class InactiveBranchScanner
                 if (AreaOfCall(node.Name, invocation) is { } area)
                     yield return new InactiveCall(fragment.Tree, position, node.Name, area, node.Package, RegisteredClass: null);
             }
+            else if (TypedOptions(invocation, Bind) is { } options)
+            {
+                yield return new InactiveCall(fragment.Tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
+                    ConfigurationSurface.AreasOf(options)[0], ConfigurationNodes.PackageOfOptions(options), RegisteredClass: null);
+            }
             else if (Registration(invocation, Bind, declarations) is { } registration)
             {
                 yield return new InactiveCall(fragment.Tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
-                    registration.Options is { } options ? ConfigurationSurface.AreasOf(options)[0] : null,
+                    registration.Options is { } known ? ConfigurationSurface.AreasOf(known)[0] : null,
                     ConfigurationNodes.PackageOfOptions(registration.Options), registration.Class);
             }
         }
@@ -332,6 +337,37 @@ internal static class InactiveBranchScanner
             return area;
         var options = name == "AddSwaggerGen" ? OptionsKind.SwaggerGen : ConfigurationNodes.TypedOptions(invocation);
         return options is { } kind ? ConfigurationSurface.AreasOf(kind)[0] : null;
+    }
+
+    /// <summary>
+    /// The options of the document a typed call of the list (<c>Configure</c>, <c>PostConfigure</c>, <c>…All</c>)
+    /// configures when its written type does not name them: its type argument, or the type of the
+    /// <c>AddOptions&lt;T&gt;()</c> its receiver starts with, bound at the place of the branch (an alias, a type
+    /// imported by a using).
+    /// </summary>
+    private static OptionsKind? TypedOptions(InvocationExpressionSyntax invocation, Func<TypeSyntax, INamedTypeSymbol?> bind)
+    {
+        if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name
+            || !ConfigurationNodes.TypedRegistrations.Contains(name, StringComparer.Ordinal))
+            return null;
+
+        TypeSyntax?[] types = [GenericNameOf(invocation)?.TypeArgumentList.Arguments is [var argument] ? argument : null, OptionsBuilderType(invocation)];
+        return types.OfType<TypeSyntax>()
+            .Select(type => ConfigurationSurface.OptionsOfTypeSyntax(type) ?? (bind(type) is { } bound ? ConfigurationSurface.OptionsOfType(bound) : null))
+            .FirstOrDefault(options => options != null);
+    }
+
+    /// <summary>The type argument of the <c>AddOptions&lt;T&gt;()</c> the chain of receivers of <paramref name="invocation"/> holds, if any.</summary>
+    private static TypeSyntax? OptionsBuilderType(InvocationExpressionSyntax invocation)
+    {
+        var receiver = (invocation.Expression as MemberAccessExpressionSyntax)?.Expression;
+        while (receiver is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax member })
+        {
+            if (member.Name is GenericNameSyntax { Identifier.ValueText: "AddOptions", TypeArgumentList.Arguments: [var type] })
+                return type;
+            receiver = member.Expression;
+        }
+        return null;
     }
 
     /// <summary>

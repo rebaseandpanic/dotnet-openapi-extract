@@ -640,6 +640,29 @@ public sealed class PreprocessorBranchTests
           var app = builder.Build();
           app.Run();
           """, 0, null, null },
+        // a typed call through an alias of its type (the example of the review); the type in the receiver
+        { """
+          using MvcJson = Microsoft.AspNetCore.Mvc.JsonOptions;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.PostConfigure<MvcJson>(o => o.JsonSerializerOptions.WriteIndented = true);
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 6, "PostConfigure", "json" },
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>().Configure(o => o.JsonSerializerOptions.WriteIndented = true);
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 4, "Configure", "json" },
     };
 
     [Theory]
