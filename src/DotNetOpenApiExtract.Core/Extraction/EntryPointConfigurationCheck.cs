@@ -32,6 +32,12 @@ namespace DotNetOpenApiExtract.Core.Extraction;
 /// its body is not read and each one gives the warning.
 /// </para>
 /// <para>
+/// A call in a branch of <c>#if</c> the build did not take is not in the compiled trees and gives the
+/// warning of US-7 instead (<see cref="InactiveBranchScanner"/>); so does an options class whose only
+/// registrations stand in such branches, and the check of a package whose configuration the build left out
+/// that way is not given.
+/// </para>
+/// <para>
 /// When the PDB matches several sets of files equally well, the configuration is not read at all and no
 /// tree is scanned: the warning of the ambiguity stands alone.
 /// </para>
@@ -42,33 +48,7 @@ internal static class EntryPointConfigurationCheck
 
     private static readonly string[] Registrations = ["AddSwaggerGen", "AddOpenApi"];
 
-    /// <summary>The listed registrations whose type argument names the options they configure.</summary>
-    private static readonly string[] TypedRegistrations = ["Configure", "PostConfigure", "ConfigureAll", "PostConfigureAll"];
-
-    /// <summary>
-    /// A configuration node of the sources: its node, the name the warning gives, whether it is deferred,
-    /// and whether it configures Swashbuckle or AddOpenApi (the packages of the package check).
-    /// </summary>
-    private sealed record ConfigurationNode(SyntaxNode Node, string Name, bool Deferred, string? Package);
-
-    private const string Swashbuckle = "Swashbuckle.AspNetCore.SwaggerGen";
-    private const string OpenApi = "Microsoft.AspNetCore.OpenApi";
-
-    /// <summary>The package a listed call configures by its name, if any.</summary>
-    private static string? PackageOfCall(string name) => name switch
-    {
-        "SwaggerDoc" or "AddSecurityDefinition" or "AddSecurityRequirement" or "AddSwaggerGen" => Swashbuckle,
-        "AddOpenApi" => OpenApi,
-        _ => null,
-    };
-
-    /// <summary>The package whose options <paramref name="kind"/> are, if any.</summary>
-    private static string? PackageOfOptions(OptionsKind? kind) => kind switch
-    {
-        OptionsKind.SwaggerGen => Swashbuckle,
-        OptionsKind.OpenApi => OpenApi,
-        _ => null,
-    };
+    private const string Swashbuckle = ConfigurationNodes.Swashbuckle;
 
     /// <summary>Reports to <paramref name="onDiagnostic"/> the configuration the walk did not reach.</summary>
     public static void Check(SourceAnalysisContext context, Assembly assembly, Action<ExtractionDiagnostic> onDiagnostic)
@@ -77,80 +57,20 @@ internal static class EntryPointConfigurationCheck
             return;
 
         var trace = context.Trace;
-        var nodes = compilation.SyntaxTrees.SelectMany(tree => NodesOf(tree, compilation.Compilation)).ToList();
+        var nodes = compilation.SyntaxTrees.SelectMany(tree => ConfigurationNodes.Of(tree, compilation.Compilation)).ToList();
         var unreached = nodes.Where(n => n.Deferred || !trace.IsReached(n.Node)).ToList();
+
+        // One reason, one warning (ПР-9): an options class whose only registrations stand in inactive branches
+        // of #if has the warning of US-7 at them, not one of its own here.
+        var inactive = context.InactiveBranches;
         foreach (var node in unreached)
+        {
+            if (node.Node is TypeDeclarationSyntax type && inactive.IsRegisteredOnlyInInactiveBranches(type.Identifier.Text))
+                continue;
             Deliver(onDiagnostic, context, node);
+        }
 
         PackageCheck(context, assembly, entryPoint, nodes, unreached, onDiagnostic);
-    }
-
-    // =========================================================================
-    // Configuration nodes
-    // =========================================================================
-
-    private static IEnumerable<ConfigurationNode> NodesOf(SyntaxTree tree, Microsoft.CodeAnalysis.CSharp.CSharpCompilation compilation)
-    {
-        var model = compilation.ContainsSyntaxTree(tree) ? compilation.GetSemanticModel(tree) : null;
-        foreach (var node in tree.GetRoot().DescendantNodes())
-        {
-            var found = node switch
-            {
-                InvocationExpressionSyntax invocation => CallNode(invocation, model),
-                TypeDeclarationSyntax { BaseList: not null } type => ClassNode(type, model),
-                _ => null,
-            };
-            if (found != null)
-                yield return found;
-        }
-    }
-
-    /// <summary>The configuration node <paramref name="invocation"/> is: by its bound symbol, else by its name.</summary>
-    private static ConfigurationNode? CallNode(InvocationExpressionSyntax invocation, SemanticModel? model)
-    {
-        if (ConfigurationSurface.MethodName(invocation.Expression) is not { } name || !ConfigurationSurface.ListedCalls.Contains(name))
-            return null;
-        if (ConfigurationSurface.ListedOnlyWithDelegate.Contains(name) && invocation.ArgumentList.Arguments.Count == 0)
-            return null;
-
-        if (model?.GetSymbolInfo(invocation).Symbol is IMethodSymbol symbol)
-        {
-            // A method of the project is never a call of the surface, whatever its name.
-            if (ConfigurationSurface.IsDeclaredInSource(symbol)
-                || ConfigurationSurface.Recognize(invocation, symbol, tracedReceiver: null, tracedOptions: null) is not { } surface
-                || surface.Kind is not (SurfaceKind.ConfigurationCall or SurfaceKind.Registration or SurfaceKind.SectionBinding))
-                return null;
-            return new ConfigurationNode(invocation, name, surface.Deferred, PackageOfCall(name) ?? PackageOfOptions(surface.Options));
-        }
-
-        // Without a symbol, by the syntax: a registration of options names the options type of the document.
-        if (TypedRegistrations.Contains(name, StringComparer.Ordinal))
-        {
-            var typeArgument = invocation.Expression switch
-            {
-                MemberAccessExpressionSyntax { Name: GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } } => argument,
-                GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } => argument,
-                _ => null,
-            };
-            if (typeArgument == null || ConfigurationSurface.OptionsOfTypeSyntax(typeArgument) is not { } options)
-                return null;
-            return new ConfigurationNode(invocation, name, options == OptionsKind.OpenApi, PackageOfOptions(options));
-        }
-
-        return new ConfigurationNode(invocation, name, Deferred: false, PackageOfCall(name));
-    }
-
-    /// <summary>The options class <paramref name="type"/> is: by the interfaces its symbol implements, else by its base list.</summary>
-    private static ConfigurationNode? ClassNode(TypeDeclarationSyntax type, SemanticModel? model)
-    {
-        var shapes = model?.GetDeclaredSymbol(type) is INamedTypeSymbol symbol
-            ? symbol.AllInterfaces.Select(ConfigurationSurface.OptionsInterfaceOfSymbol).ToList()
-            : type.BaseList!.Types.Select(t => ConfigurationSurface.OptionsInterfaceOf(t.Type)).ToList();
-        var found = shapes.Where(s => s != null).Select(s => s!.Value).ToList();
-        if (found.Count == 0)
-            return null;
-        return new ConfigurationNode(type, type.Identifier.Text, found.Any(s => s.Deferred),
-            found.Select(s => PackageOfOptions(s.Options)).FirstOrDefault(p => p != null));
     }
 
     // =========================================================================
@@ -210,6 +130,10 @@ internal static class EntryPointConfigurationCheck
             if (nodes.Any(n => n.Package == package && !unreached.Contains(n)) || ReachedBareRegistration(context, package))
                 continue;
 
+            // The configuration of this package the build left out by its symbols has the warning of US-7.
+            if (context.InactiveBranches is { SymbolsKnown: true } scan && scan.Calls.Any(c => c.Package == package))
+                continue;
+
             // The place: the first call of the entry point named after the package (an extension method such as
             // AddApiSwagger(), AddApiOpenApi()), else the entry point. A node of this package with its own warning
             // of US-8 there says it already: the check of this package is that warning; another package keeps its own.
@@ -245,6 +169,6 @@ internal static class EntryPointConfigurationCheck
             .Any(invocation => invocation.ArgumentList.Arguments.Count == 0
                                && ConfigurationSurface.MethodName(invocation.Expression) is { } name
                                && Registrations.Contains(name, StringComparer.Ordinal)
-                               && PackageOfCall(name) == package
+                               && ConfigurationNodes.PackageOfCall(name) == package
                                && context.Trace.IsReached(invocation));
 }

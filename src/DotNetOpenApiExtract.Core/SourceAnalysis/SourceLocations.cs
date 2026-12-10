@@ -13,10 +13,17 @@ internal static class SourceLocations
     /// <paramref name="sourceRoot"/> when it lies under it (with <c>/</c> separators), otherwise as the
     /// syntax tree names it; the line 1-based. A tree without a path is named <c>&lt;source&gt;</c>.
     /// </summary>
-    public static string Of(SyntaxNode node, string? sourceRoot)
+    public static string Of(SyntaxNode node, string? sourceRoot) => Of(node.SyntaxTree, node.SpanStart, sourceRoot);
+
+    /// <summary>
+    /// <c>file:line</c> of <paramref name="position"/> in <paramref name="tree"/>, as
+    /// <see cref="Of(SyntaxNode, string?)"/> gives it: for a place that is not a node of the tree, such as a call
+    /// in the inactive text of an <c>#if</c>.
+    /// </summary>
+    public static string Of(SyntaxTree tree, int position, string? sourceRoot)
     {
-        var line = node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
-        var path = node.SyntaxTree.FilePath;
+        var line = tree.GetText().Lines.GetLinePosition(position).Line + 1;
+        var path = tree.FilePath;
         if (string.IsNullOrEmpty(path))
             return $"<source>:{line}";
 

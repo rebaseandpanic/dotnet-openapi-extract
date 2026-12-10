@@ -76,6 +76,14 @@ public sealed class SourceAnalysisContext
     /// </summary>
     internal ConfigurationTrace Trace => _trace.Value;
 
+    private readonly Lazy<InactiveBranchScan> _inactiveBranches;
+
+    /// <summary>
+    /// The configuration the build left out by its preprocessor symbols (US-7), scanned on first use and
+    /// once per context: the warnings of US-7 and the check of US-8 read this one scan.
+    /// </summary>
+    internal InactiveBranchScan InactiveBranches => _inactiveBranches.Value;
+
     /// <summary>
     /// Lazy-built lookup of all invocations under <see cref="EntryPointNode"/>,
     /// keyed by simple method name. Shared across extractors to avoid repeated
@@ -129,6 +137,7 @@ public sealed class SourceAnalysisContext
         BuildRecord = buildRecord;
         IsConfigurationReadable = configurationReadable;
         _trace = new Lazy<ConfigurationTrace>(() => ConfigurationWalker.Walk(this), LazyThreadSafetyMode.ExecutionAndPublication);
+        _inactiveBranches = new Lazy<InactiveBranchScan>(() => InactiveBranchScanner.Scan(this), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     /// <summary>
@@ -141,6 +150,7 @@ public sealed class SourceAnalysisContext
         BuildRecord = null;
         IsConfigurationReadable = false;
         _trace = new Lazy<ConfigurationTrace>(() => ConfigurationTrace.Empty);
+        _inactiveBranches = new Lazy<InactiveBranchScan>(() => InactiveBranchScan.None);
     }
 
     /// <summary>

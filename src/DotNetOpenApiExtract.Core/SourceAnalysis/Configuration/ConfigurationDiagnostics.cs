@@ -38,6 +38,10 @@ internal static class ConfigurationDiagnostics
         if (!context.IsAvailable)
             return [];
 
+        // The slot of US-7, first by priority: a call in an inactive branch of #if is not in the compiled
+        // tree, so the walk never meets it and it has no other warning.
+        var inactive = InactiveBranchDiagnostics(context);
+
         var trace = context.Trace;
         var collector = new Collector(trace);
         var contributions = collector.Visit(trace.Root, prefix: null, After.None);
@@ -68,6 +72,7 @@ internal static class ConfigurationDiagnostics
             .ThenBy(u => u.Key.Field, StringComparer.Ordinal)
             .Select(u => Diagnostic(u, context))
             .ToList();
+        diagnostics.InsertRange(0, inactive);
 
         if (ReferencesIncomplete(context, trace, bindingNames) is { } aggregate)
             diagnostics.Add(aggregate);
@@ -232,6 +237,59 @@ internal static class ConfigurationDiagnostics
             public int GetHashCode((TracedBody, ConfigurationLink?, After) obj) =>
                 HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Item1), obj.Item2, obj.Item3);
         }
+    }
+
+    // =========================================================================
+    // US-7: inactive branches of #if
+    // =========================================================================
+
+    /// <summary>
+    /// The warnings of US-7: with the symbols of the build known, one <c>source.inactive-preprocessor-branch</c>
+    /// per configuration call in an inactive branch, at the name of the call, with its name and its area; with
+    /// them unknown, one <c>source.preprocessor-symbols-unknown</c> when a configuration call stands inside a
+    /// directive.
+    /// </summary>
+    private static IReadOnlyList<ExtractionDiagnostic> InactiveBranchDiagnostics(SourceAnalysisContext context)
+    {
+        var scan = context.InactiveBranches;
+        if (!scan.SymbolsKnown)
+        {
+            return scan.CallInsideDirective
+                ?
+                [
+                    new ExtractionDiagnostic
+                    {
+                        Code    = ExtractionDiagnosticCodes.SourcePreprocessorSymbolsUnknown,
+                        Message = "The PDB of the assembly does not record the preprocessor symbols it was built with (no readable Compilation " +
+                                  "Options record), and configuration calls stand inside #if directives: the sources are read without symbols, " +
+                                  "so a branch the build took may be left out and a branch it left out may be read. Keep the application's PDB " +
+                                  "next to its assembly, or write the configuration outside #if.",
+                    },
+                ]
+                : [];
+        }
+
+        var symbols = context.BuildRecord?.PreprocessorSymbols is { Count: > 0 } defined ? string.Join(", ", defined) : "none";
+        var root = context.CompilationResult?.SourceRoot;
+        return scan.Calls
+            .OrderBy(c => c.Tree.FilePath, StringComparer.Ordinal)
+            .ThenBy(c => c.Position)
+            .Select(call =>
+            {
+                var line = call.Tree.GetText().Lines.GetLinePosition(call.Position);
+                var where = SourceLocations.Of(call.Tree, call.Position, root);
+                var feature = Feature(call.Area);
+                return new ExtractionDiagnostic
+                {
+                    Code           = ExtractionDiagnosticCodes.SourceInactivePreprocessorBranch,
+                    Message        = $"{where}:{line.Character + 1}: {call.Name} ({feature}) stands in a branch of #if that is inactive under the " +
+                                     $"preprocessor symbols the assembly was built with ({symbols}), so its configuration is not in the document.",
+                    SourceLocation = where,
+                    Feature        = feature,
+                    Subjects       = [call.Name],
+                };
+            })
+            .ToList();
     }
 
     // =========================================================================
