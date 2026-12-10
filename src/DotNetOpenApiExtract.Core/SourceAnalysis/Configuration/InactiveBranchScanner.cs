@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 
@@ -274,26 +275,52 @@ internal static class InactiveBranchScanner
 
         var model = compilation.GetSemanticModel(tree);
         return root.DescendantNodes().OfType<InvocationExpressionSyntax>()
-            .Any(invocation => regions.Any(region => region.Contains(NameOf(invocation).SpanStart))
+            .Any(invocation => Inside(regions, NameOf(invocation).SpanStart)
                                && (ConfigurationNodes.CallNode(invocation, model) != null
                                    || Registration(invocation, type => Bound(model, type), declarations) != null));
     }
 
-    /// <summary>The spans from each <c>#if</c> to its <c>#endif</c> (to the end of the text when it has none).</summary>
-    private static List<Microsoft.CodeAnalysis.Text.TextSpan> ConditionalRegions(SyntaxNode root)
+    /// <summary>
+    /// The spans from each outermost <c>#if</c> to its <c>#endif</c> (to the end of the text when it has none):
+    /// disjoint, in the order of the text. A nested <c>#if</c> lies inside its outer span.
+    /// </summary>
+    private static List<TextSpan> ConditionalRegions(SyntaxNode root)
     {
-        var regions = new List<Microsoft.CodeAnalysis.Text.TextSpan>();
+        var regions = new List<TextSpan>();
         var open = new Stack<int>();
         foreach (var trivia in root.DescendantTrivia())
         {
             if (trivia.IsKind(SyntaxKind.IfDirectiveTrivia))
                 open.Push(trivia.FullSpan.Start);
             else if (trivia.IsKind(SyntaxKind.EndIfDirectiveTrivia) && open.Count > 0)
-                regions.Add(Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(open.Pop(), trivia.FullSpan.End));
+            {
+                var start = open.Pop();
+                if (open.Count == 0)
+                    regions.Add(TextSpan.FromBounds(start, trivia.FullSpan.End));
+            }
         }
-        while (open.Count > 0)
-            regions.Add(Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(open.Pop(), root.FullSpan.End));
+
+        // Not closed: from the outermost #if not closed to the end of the text, after every closed span.
+        if (open.Count > 0)
+            regions.Add(TextSpan.FromBounds(open.Last(), root.FullSpan.End));
         return regions;
+    }
+
+    /// <summary>Whether <paramref name="position"/> lies in one of <paramref name="regions"/> (disjoint, in order): a binary search.</summary>
+    private static bool Inside(List<TextSpan> regions, int position)
+    {
+        int low = 0, high = regions.Count - 1;
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            if (regions[middle].End <= position)
+                low = middle + 1;
+            else if (regions[middle].Start > position)
+                high = middle - 1;
+            else
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
