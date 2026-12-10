@@ -792,8 +792,12 @@ internal sealed class ConfigurationWalker
         {
             var symbol = Model(variable.SyntaxTree)?.GetDeclaredSymbol(variable) as ILocalSymbol;
             var key = KeyOf(symbol, variable.Identifier.Text);
-            var single = variable.Initializer is { } written && _targets.SingleValueOf(variable, symbol) != null
-                ? ObjectView.Strip(written.Value)
+            // Only a lambda or a method group is looked up as the one value of its local: the lookup reads the whole body.
+            var single = variable.Initializer is { } written
+                         && ObjectView.Strip(written.Value) is var stripped
+                         && (stripped is AnonymousFunctionExpressionSyntax || stripped is MemberAccessExpressionSyntax candidate && IsGroup(candidate))
+                         && _targets.SingleValueOf(variable, symbol) != null
+                ? stripped
                 : null;
             // A lambda that is the one value of its local is read where the local is registered (ПР-4); anywhere else the
             // local goes, it is a delegate the walk does not read (US-5 «уход»). A method group that is its one value is read
