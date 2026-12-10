@@ -524,47 +524,55 @@ internal static class InactiveBranchScanner
         _ => null,
     };
 
+    // =========================================================================
+    // Classes registered only in inactive branches
+    // =========================================================================
+
     /// <summary>
     /// The options classes of the compilation registered in inactive branches and referenced nowhere in the
-    /// compiled trees outside their declarations: one pass over the names of those classes.
+    /// compiled trees outside their declarations: one pass over the names of those classes, each name of them
+    /// bound once and looked up in the classes of its name not yet referenced.
     /// </summary>
     private static IReadOnlySet<INamedTypeSymbol> ClassesOnlyInInactiveBranches(
         IReadOnlyList<InactiveCall> calls, IEnumerable<SyntaxTree> trees, CSharpCompilation compilation)
     {
-        var registered = calls
+        var unreferenced = calls
             .Select(c => c.RegisteredClass?.OriginalDefinition)
             .OfType<INamedTypeSymbol>()
             .Where(type => type.Locations.Any(l => l.IsInSource))
-            .ToHashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
-        if (registered.Count == 0)
-            return registered;
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .GroupBy(type => type.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToHashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default), StringComparer.Ordinal);
+        if (unreferenced.Count == 0)
+            return new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
 
-        var byName = registered.ToLookup(type => type.Name, StringComparer.Ordinal);
-        var referenced = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
         foreach (var tree in trees)
         {
             SemanticModel? model = null;
             foreach (var name in tree.GetRoot().DescendantNodes().OfType<SimpleNameSyntax>())
             {
-                var candidates = byName[name.Identifier.Text].Where(type => !referenced.Contains(type) && !IsInDeclarationOf(name, type)).ToList();
-                if (candidates.Count == 0)
+                // The compiler reads @Setup as Setup.
+                if (!unreferenced.TryGetValue(name.Identifier.ValueText, out var classes) || classes.Count == 0)
                     continue;
 
                 model ??= compilation.GetSemanticModel(tree);
                 var info = model.GetSymbolInfo(name);
-                List<ISymbol> symbols = info.Symbol is { } symbol ? [symbol] : [.. info.CandidateSymbols];
-                var types = symbols.Select(TypeOf).OfType<INamedTypeSymbol>().ToList();
-                foreach (var type in candidates)
+                if (info.Symbol == null && info.CandidateSymbols.IsEmpty)
                 {
-                    // Bound to nothing at all: it may be this class — in doubt, a reference.
-                    if (symbols.Count == 0 || types.Contains(type, SymbolEqualityComparer.Default))
-                        referenced.Add(type);
+                    // Bound to nothing at all: it may be any of these classes — in doubt, a reference.
+                    classes.RemoveWhere(type => !IsInDeclarationOf(name, type));
+                    continue;
+                }
+
+                foreach (var symbol in info.Symbol is { } bound ? [bound] : info.CandidateSymbols)
+                {
+                    if (TypeOf(symbol) is { } type && classes.Contains(type) && !IsInDeclarationOf(name, type))
+                        classes.Remove(type);
                 }
             }
         }
 
-        registered.ExceptWith(referenced);
-        return registered;
+        return unreferenced.Values.SelectMany(classes => classes).ToHashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
     }
 
     /// <summary>The type a bound name refers to: the type itself, the type of a constructor, the target of an alias.</summary>

@@ -869,6 +869,9 @@ public sealed class PreprocessorBranchTests
         // the type through a variable; a descriptor built by its constructor
         "var setupType = typeof(BranchSwaggerOptions); builder.Services.AddTransient(typeof(IConfigureOptions<SwaggerGenOptions>), setupType);",
         "builder.Services.Add(new ServiceDescriptor(typeof(IConfigureOptions<SwaggerGenOptions>), typeof(BranchSwaggerOptions), ServiceLifetime.Singleton));",
+        // the class written as a verbatim identifier (the example of the review), in a descriptor
+        "builder.Services.AddSingleton(typeof(IConfigureOptions<SwaggerGenOptions>), typeof(@BranchSwaggerOptions));",
+        "builder.Services.Add(ServiceDescriptor.Transient<IConfigureOptions<SwaggerGenOptions>, @BranchSwaggerOptions>());",
     };
 
     [Theory]
