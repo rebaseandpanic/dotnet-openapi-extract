@@ -34,8 +34,9 @@ namespace DotNetOpenApiExtract.Core.Extraction;
 /// <para>
 /// A call in a branch of <c>#if</c> the build did not take is not in the compiled trees and gives the
 /// warning of US-7 instead (<see cref="InactiveBranchScanner"/>); so does an options class registered in such
-/// branches and referenced nowhere in the compiled code outside its declaration, and the check of a package
-/// whose configuration the build left out that way is not given.
+/// branches and referenced nowhere in the compiled code outside its declaration. The check of a package whose
+/// configuration the build left out that way is not given, unless it has an active candidate of its own: a call
+/// of the entry point named after the package, or a call of the package the walk did not reach.
 /// </para>
 /// <para>
 /// When the PDB matches several sets of files equally well, the configuration is not read at all and no
@@ -110,8 +111,9 @@ internal static class EntryPointConfigurationCheck
     /// the tool does not see it (a shared library, an extension method without a declaration). Each package is
     /// checked on its own: one warning per package without a reached configuration, named in its subjects, at
     /// the first call of the entry point named after it (else the entry point). It is not given when a node of
-    /// that package at that call has its own warning of US-8; the configuration of JSON or of the API explorer
-    /// does not count.
+    /// that package at that call has its own warning of US-8, or when the configuration of the package stands in
+    /// an inactive branch (US-7) and the check has no active candidate besides; the configuration of JSON or of
+    /// the API explorer does not count.
     /// </summary>
     private static void PackageCheck(
         SourceAnalysisContext context, Assembly assembly, SyntaxNode entryPoint,
@@ -132,17 +134,22 @@ internal static class EntryPointConfigurationCheck
             if (nodes.Any(n => n.Package == package && !unreached.Contains(n)) || ReachedBareRegistration(context, package))
                 continue;
 
-            // The configuration of this package the build left out by its symbols has the warning of US-7.
-            if (context.InactiveBranches is { SymbolsKnown: true } scan && scan.Calls.Any(c => c.Package == package))
-                continue;
-
             // The place: the first call of the entry point named after the package (an extension method such as
-            // AddApiSwagger(), AddApiOpenApi()), else the entry point. A node of this package with its own warning
-            // of US-8 there says it already: the check of this package is that warning; another package keeps its own.
+            // AddApiSwagger(), AddApiOpenApi()), else the entry point.
             var marker = package == Swashbuckle ? "Swagger" : "OpenApi";
             var place = entryPoint.DescendantNodes().OfType<InvocationExpressionSyntax>()
                 .FirstOrDefault(i => InvocationMatcher.GetSimpleMethodName(i.Expression) is { } name && name.Contains(marker, StringComparison.OrdinalIgnoreCase))
                 ?? entryPoint;
+
+            // The configuration of this package the build left out by its symbols has the warning of US-7 — the same
+            // registration, when the check has no active candidate of its own: no call of the entry point named after
+            // the package (the place is the entry point itself) and no call of the package the walk did not reach.
+            if (context.InactiveBranches is { SymbolsKnown: true } scan && scan.Calls.Any(c => c.Package == package)
+                && place == entryPoint && !HasUnreachedCall(context, package, nodes, unreached))
+                continue;
+
+            // A node of this package with its own warning of US-8 at the place says it already: the check of this
+            // package is that warning; another package keeps its own.
             if (unreached.Any(n => n.Node == place && n.Package == package))
                 continue;
 
@@ -159,6 +166,25 @@ internal static class EntryPointConfigurationCheck
                 Subjects       = [package],
             });
         }
+    }
+
+    /// <summary>
+    /// Whether the compiled code holds a call of <paramref name="package"/> the walk did not reach: a configuration
+    /// call of the package, or its registration without arguments. A call in the body of an options class is the
+    /// configuration of that class, not a registration of its own, and does not count.
+    /// </summary>
+    private static bool HasUnreachedCall(
+        SourceAnalysisContext context, string package, IReadOnlyList<ConfigurationNode> nodes, IReadOnlyList<ConfigurationNode> unreached)
+    {
+        var classes = nodes.Where(n => n.Node is TypeDeclarationSyntax).Select(n => n.Node).ToHashSet();
+        return unreached.Any(n => n.Node is InvocationExpressionSyntax && n.Package == package && !n.Node.Ancestors().Any(classes.Contains))
+            || context.CompilationResult!.SyntaxTrees
+                .SelectMany(tree => tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+                .Any(invocation => invocation.ArgumentList.Arguments.Count == 0
+                                   && ConfigurationSurface.MethodName(invocation.Expression) is { } name
+                                   && Registrations.Contains(name, StringComparer.Ordinal)
+                                   && ConfigurationNodes.PackageOfCall(name) == package
+                                   && !context.Trace.IsReached(invocation));
     }
 
     /// <summary>
