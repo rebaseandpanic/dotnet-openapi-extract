@@ -2182,7 +2182,44 @@ public class MultiStatementValueTests
             Inputs.WithPdb,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "group on a collection whose type does not bind, in a delegate variable",
+            ClearedScopesProgram,
+            Inputs.WithoutPdb,
+            "/components/securitySchemes/OAuth", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic
+        },
+        {
+            "group on a collection whose type binds, in a delegate variable",
+            ClearedScopesProgram,
+            Inputs.WithPdb,
+            "/components/securitySchemes/OAuth", null, ExtractionDiagnosticCodes.SecuritySchemeNotStatic
+        },
     };
+
+    private const string ClearedScopesProgram = """
+        using System;
+        using Microsoft.AspNetCore.Builder;
+        using Microsoft.Extensions.DependencyInjection;
+        using Microsoft.OpenApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+        var scopes = new Dictionary<string, string> { ["read"] = "Read access" };
+        Action clear = scopes.Clear; // MARK
+        clear();
+        builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("OAuth", new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.OAuth2,
+            Flows = new OpenApiOAuthFlows
+            {
+                Implicit = new OpenApiOAuthFlow
+                {
+                    AuthorizationUrl = new Uri("https://login.example.com/authorize"),
+                    Scopes = scopes
+                }
+            }
+        }));
+        builder.Build().Run();
+        """;
 
     /// <summary>The inputs of an extraction of a Program.cs of a test.</summary>
     public enum Inputs

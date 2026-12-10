@@ -816,7 +816,8 @@ internal sealed class ConfigurationWalker
     /// Whether <paramref name="member"/> names a method group: bound to a method, or — on the path of ПР-8 — a name on an
     /// object of the document metadata that binds to nothing where it is neither called, read through nor written: every
     /// property of such an object binds, so it is a method the compilation of the walk does not see, an extension of a
-    /// namespace imported only implicitly among them.
+    /// namespace imported only implicitly among them. The object is one by the type its receiver binds to, or, where that
+    /// type does not bind either, by the value the walk holds for the receiver.
     /// </summary>
     private bool IsGroup(MemberAccessExpressionSyntax member)
     {
@@ -825,7 +826,8 @@ internal sealed class ConfigurationWalker
         var info = model.GetSymbolInfo(member);
         if ((info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is { } symbol)
             return symbol is IMethodSymbol;
-        if (!ValueStore.IsTrackedType(model.GetTypeInfo(member.Expression).Type))
+        if (!ValueStore.IsTrackedType(model.GetTypeInfo(member.Expression).Type)
+            && ValueStore.Deref(ValueOfPath(member.Expression)) is not ReferenceValue)
             return false;
         return member.Parent switch
         {
