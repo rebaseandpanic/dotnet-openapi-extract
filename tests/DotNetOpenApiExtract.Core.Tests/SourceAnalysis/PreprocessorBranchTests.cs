@@ -1,0 +1,366 @@
+using System.Text.Json.Nodes;
+using AwesomeAssertions;
+using DotNetOpenApiExtract.Core.Diagnostics;
+using DotNetOpenApiExtract.Core.Tests.Harness;
+using Microsoft.OpenApi;
+using Xunit;
+
+namespace DotNetOpenApiExtract.Core.Tests.SourceAnalysis;
+
+/// <summary>
+/// US-7 by the state of the record of the preprocessor symbols. The three fixtures share one Program.cs and
+/// differ only in their symbols (<c>SYMBOL</c>, <c>OTHER</c>, none — the last with a Compilation Options
+/// record without <c>define</c>). Program.cs holds, under <c>#if SYMBOL</c> / <c>#elif OTHER</c> / <c>#else</c>
+/// in the delegate of <c>AddSwaggerGen</c>, the calls <c>AddSecurityDefinition</c> of lines 12, 19 and 26
+/// (schemes <c>P_If</c>, <c>P_Elif</c>, <c>P_Else</c>); under <c>#if SYMBOL</c> the calls of lines 36–40
+/// (<c>AddSwaggerGen</c> with <c>SwaggerDoc</c> of the title <c>Symbol</c>, <c>AddJsonOptions</c>,
+/// <c>AddApiExplorer</c>, <c>ConfigureOptions&lt;BranchSwaggerOptions&gt;</c>,
+/// <c>AddTransient&lt;IConfigureOptions&lt;SwaggerGenOptions&gt;, BranchTransientSwaggerOptions&gt;</c>); under
+/// <c>#if OTHER</c> configuration names only in a comment (line 44) and a string (line 45). The unknown
+/// record is a variant of the build output: no PDB, a damaged PDB, a PDB without the record or with a
+/// damaged record.
+/// </summary>
+public sealed class PreprocessorBranchTests
+{
+    private const string Inactive = ExtractionDiagnosticCodes.SourceInactivePreprocessorBranch;
+    private const string Unknown = ExtractionDiagnosticCodes.SourcePreprocessorSymbolsUnknown;
+    private const string NotReached = ExtractionDiagnosticCodes.DocumentConfigurationNotInEntryPoint;
+
+    private static string AssemblyOf(string build) => build switch
+    {
+        "SYMBOL" => TestPaths.PreprocessorSymbolApiDll,
+        "OTHER"  => TestPaths.PreprocessorOtherApiDll,
+        _        => TestPaths.PreprocessorNoneApiDll,
+    };
+
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) Build(string assemblyPath, string sourceRoot)
+    {
+        var (document, diagnostics) = VersionedDocumentHarness.BuildCollecting(onDiagnostic => new OpenApiDocumentOptions
+        {
+            AssemblyPath   = assemblyPath,
+            SourceRoot     = sourceRoot,
+            OpenApiVersion = OpenApiSpecVersion.OpenApi3_1,
+            OnDiagnostic   = onDiagnostic,
+        });
+        return (JsonNode.Parse(document.SerializeAsJsonAsync(OpenApiSpecVersion.OpenApi3_1, CancellationToken.None).GetAwaiter().GetResult())!, diagnostics);
+    }
+
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildFixture(string build) =>
+        Build(AssemblyOf(build), BuildOutputVariants.ProjectDirectory(AssemblyOf(build)));
+
+    private static List<string> SchemeNames(JsonNode document) =>
+        document["components"]?["securitySchemes"]?.AsObject().Select(p => p.Key).ToList() ?? [];
+
+    private static List<ExtractionDiagnostic> OfCode(IReadOnlyList<ExtractionDiagnostic> diagnostics, string code) =>
+        diagnostics.Where(d => d.Code == code).ToList();
+
+    /// <summary>The variant of the SYMBOL build output whose record of the symbols is unknown.</summary>
+    private static BuildOutputVariants.BuildOutput UnknownRecord(string variant)
+    {
+        var output = BuildOutputVariants.CopyOf(TestPaths.PreprocessorSymbolApiDll);
+        return variant switch
+        {
+            "no-pdb"         => output.WithoutPdb(),
+            "damaged-pdb"    => output.WithTruncatedPdb(),
+            "no-record"      => output.WithPdbWithoutCompilationOptions(),
+            _                => output.WithDamagedCompilationOptions(),
+        };
+    }
+
+    /// <summary>A program whose only directives hold plain code and names in a comment and a string.</summary>
+    private const string PlainDirectivesProgram = """
+        using Microsoft.AspNetCore.Builder;
+        using Microsoft.Extensions.DependencyInjection;
+        using Microsoft.OpenApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+        builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_Plain", new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.ApiKey,
+            In = ParameterLocation.Header,
+            Name = "X-P-Plain",
+        }));
+
+        #if OTHER
+        // c.AddSecurityDefinition("P_InComment", …) is a comment, not a call.
+        _ = "c.SwaggerDoc(\"in a string\")";
+        #endif
+
+        #if SYMBOL || OTHER
+        _ = "plain code under a directive";
+        #endif
+
+        var app = builder.Build();
+        app.Run();
+        """;
+
+    /// <summary>The same program without any directive.</summary>
+    private const string NoDirectiveProgram = """
+        using Microsoft.AspNetCore.Builder;
+        using Microsoft.Extensions.DependencyInjection;
+        using Microsoft.OpenApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+        builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_Plain", new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.ApiKey,
+            In = ParameterLocation.Header,
+            Name = "X-P-Plain",
+        }));
+
+        var app = builder.Build();
+        app.Run();
+        """;
+
+    // ── M092: a configuration call in an inactive branch ─────────────────────
+
+    /// <summary>The calls of each build's inactive branches: line, name, area (<see langword="null"/>: not named by the spec).</summary>
+    private static (int Line, string Name, string? Feature)[] InactiveCallsOf(string build) => build switch
+    {
+        "SYMBOL" =>
+        [
+            (19, "AddSecurityDefinition", "security"),
+            (26, "AddSecurityDefinition", "security"),
+        ],
+        "OTHER" =>
+        [
+            (12, "AddSecurityDefinition", "security"),
+            (26, "AddSecurityDefinition", "security"),
+            .. SymbolBlockCalls,
+        ],
+        _ =>
+        [
+            (12, "AddSecurityDefinition", "security"),
+            (19, "AddSecurityDefinition", "security"),
+            .. SymbolBlockCalls,
+        ],
+    };
+
+    private static readonly (int Line, string Name, string? Feature)[] SymbolBlockCalls =
+    [
+        (36, "AddSwaggerGen", null),
+        (36, "SwaggerDoc", "info"),
+        (37, "AddJsonOptions", "json"),
+        (38, "AddApiExplorer", "paths"),
+        (39, "ConfigureOptions", null),
+        (40, "AddTransient", null),
+    ];
+
+    public static TheoryData<string> Builds => new() { "SYMBOL", "OTHER", "none" };
+
+    [Theory]
+    [MemberData(nameof(Builds))]
+    public void ConfigurationCallsInInactiveBranches_GiveOneWarningEach_AtTheCall_WithItsNameAndArea(string build)
+    {
+        var (_, diagnostics) = BuildFixture(build);
+        var expected = InactiveCallsOf(build);
+
+        var inactive = OfCode(diagnostics, Inactive);
+        inactive.Select(d => (d.SourceLocation, Subjects: string.Join("|", d.Subjects)))
+            .Should().BeEquivalentTo(expected.Select(c => ((string?)$"Program.cs:{c.Line}", c.Name)));
+        foreach (var (line, name, feature) in expected.Where(c => c.Feature != null))
+            inactive.Should().ContainSingle(d => d.SourceLocation == $"Program.cs:{line}" && d.Subjects.SequenceEqual(new[] { name }))
+                .Which.Feature.Should().Be(feature);
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("OTHER")]
+    [InlineData("none")]
+    public void TheInactiveBranches_GiveNoConfiguration(string build)
+    {
+        var (document, _) = BuildFixture(build);
+
+        SchemeNames(document).Should().NotContain(["P_If", "P_OptionsClass", "P_TransientClass"]);
+        (document["info"]?["title"]?.GetValue<string>()).Should().NotBe("Symbol");
+    }
+
+    // ── M093: a record without define is the known empty set ─────────────────
+
+    [Fact]
+    public void RecordWithoutDefine_ReadsTheElseBranch_WarnsOfTheIfBranch_AndDoesNotCallTheSymbolsUnknown()
+    {
+        var (document, diagnostics) = BuildFixture("none");
+
+        SchemeNames(document).Should().Contain("P_Else").And.NotContain(["P_If", "P_Elif"]);
+        OfCode(diagnostics, Inactive).Should().ContainSingle(d => d.SourceLocation == "Program.cs:12")
+            .Which.Subjects.Should().Equal("AddSecurityDefinition");
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+    }
+
+    // ── M094: the PDB is unusable as a whole — the symbols are unknown ───────
+
+    public static TheoryData<string> UnusablePdb => new() { "no-pdb", "damaged-pdb" };
+
+    [Theory]
+    [MemberData(nameof(UnusablePdb))]
+    public void UnusablePdb_ConfigurationCallInsideADirective_GivesOneSymbolsUnknown_AndReadsTheEmptySetBranch(string variant)
+    {
+        using var output = UnknownRecord(variant);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, BuildOutputVariants.ProjectDirectory(TestPaths.PreprocessorSymbolApiDll));
+
+        var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
+        unknown.SourceLocation.Should().BeNull();
+        unknown.Feature.Should().BeNullOrEmpty();
+        unknown.Subjects.Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+        SchemeNames(document).Should().Contain("P_Else").And.NotContain(["P_If", "P_Elif"]);
+    }
+
+    [Theory]
+    [MemberData(nameof(UnusablePdb))]
+    public void UnusablePdb_DirectivesWithoutConfigurationCalls_GiveNoWarningOfUs7(string variant)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = new TempDirectory();
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), PlainDirectivesProgram);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
+
+        SchemeNames(document).Should().Contain("P_Plain");
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+    }
+
+    [Theory]
+    [MemberData(nameof(UnusablePdb))]
+    public void UnusablePdb_NoDirective_GivesNoWarningOfUs7(string variant)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = new TempDirectory();
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), NoDirectiveProgram);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
+
+        SchemeNames(document).Should().Contain("P_Plain");
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+    }
+
+    // ── M103: the documents of the PDB are usable, its record is not ─────────
+
+    public static TheoryData<string> UnknownRecordWithDocuments => new() { "no-record", "damaged-record" };
+
+    [Theory]
+    [MemberData(nameof(UnknownRecordWithDocuments))]
+    public void UnknownRecord_KeepsTheConfirmedSet_GivesOneSymbolsUnknown_AndReadsTheEmptySetBranch(string variant)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll, withObj: true);
+        // A file the PDB does not name: under the confirmed set it is not compiled, so its configuration
+        // gives no warning of configuration the walk did not reach.
+        File.WriteAllText(Path.Combine(root.Path, "Stray.cs"), """
+            using Microsoft.Extensions.DependencyInjection;
+            using Microsoft.OpenApi;
+
+            internal static class Stray
+            {
+                internal static void Register(IServiceCollection services) =>
+                    services.AddSwaggerGen(c => c.SwaggerDoc("stray", new OpenApiInfo { Title = "Stray", Version = "1" }));
+            }
+            """);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
+
+        OfCode(diagnostics, ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed).Should().BeEmpty();
+        diagnostics.Should().NotContain(d => d.SourceLocation != null && d.SourceLocation.StartsWith("Stray.cs", StringComparison.Ordinal));
+        var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
+        unknown.SourceLocation.Should().BeNull();
+        unknown.Feature.Should().BeNullOrEmpty();
+        unknown.Subjects.Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+        SchemeNames(document).Should().Contain("P_Else").And.NotContain(["P_If", "P_Elif"]);
+    }
+
+    [Theory]
+    [MemberData(nameof(UnknownRecordWithDocuments))]
+    public void UnknownRecord_DirectivesWithoutConfigurationCalls_GiveNoWarningOfUs7(string variant)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), PlainDirectivesProgram);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
+
+        OfCode(diagnostics, ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed).Should().BeEmpty();
+        SchemeNames(document).Should().Contain("P_Plain");
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+    }
+
+    // ── M095: a name in a comment or a string is not a call ──────────────────
+
+    [Theory]
+    [InlineData("SYMBOL")]
+    [InlineData("none")]
+    public void NamesInACommentOrAStringOfAnInactiveBranch_AreNotCalls(string build)
+    {
+        var (_, diagnostics) = BuildFixture(build);
+
+        var inactive = OfCode(diagnostics, Inactive);
+        inactive.Should().NotBeEmpty();
+        inactive.Should().NotContain(d => d.SourceLocation == "Program.cs:44" || d.SourceLocation == "Program.cs:45");
+    }
+
+    // ── M096: one reason, one warning ────────────────────────────────────────
+
+    [Fact]
+    public void InactiveCallsAndClassesRegisteredOnlyThere_GiveNoWarningOfUnreachedConfiguration()
+    {
+        var (_, diagnostics) = BuildFixture("OTHER");
+
+        var inactive = OfCode(diagnostics, Inactive);
+        inactive.Should().Contain(d => d.SourceLocation == "Program.cs:39" && d.Subjects.SequenceEqual(new[] { "ConfigureOptions" }));
+        inactive.Should().Contain(d => d.SourceLocation == "Program.cs:40" && d.Subjects.SequenceEqual(new[] { "AddTransient" }));
+
+        var notReached = OfCode(diagnostics, NotReached);
+        notReached.Should().NotContain(d => d.SourceLocation != null && inactive.Select(i => i.SourceLocation).Contains(d.SourceLocation));
+        notReached.Should().NotContain(d => d.Subjects.Contains("BranchSwaggerOptions") || d.Subjects.Contains("BranchTransientSwaggerOptions"));
+    }
+
+    [Fact]
+    public void PackageWhoseOnlyConfigurationIsInAnInactiveBranch_GivesNoPackageWarning()
+    {
+        using var root = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorNoneApiDll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), """
+            using Microsoft.OpenApi;
+
+            var builder = WebApplication.CreateBuilder(args);
+
+            #if SYMBOL
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Symbol", Version = "1.0" }));
+            #endif
+
+            var app = builder.Build();
+            app.Run();
+            """);
+
+        var (_, diagnostics) = Build(TestPaths.PreprocessorNoneApiDll, root.Path);
+
+        OfCode(diagnostics, Inactive).Should().Contain(d => d.SourceLocation == "Program.cs:6" && d.Subjects.SequenceEqual(new[] { "AddSwaggerGen" }));
+        OfCode(diagnostics, NotReached).Should().NotContain(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"));
+    }
+
+    // ── M097: an ambiguous match scans nothing ───────────────────────────────
+
+    [Fact]
+    public void AmbiguousMatch_GivesOnlyTheAmbiguityWarning_WhileTheSameFilesOnAnUnambiguousRootWarnOfTheInactiveBranch()
+    {
+        using var ambiguous = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll);
+        var project = BuildOutputVariants.ProjectDirectory(TestPaths.PreprocessorSymbolApiDll);
+        Directory.CreateDirectory(Path.Combine(ambiguous.Path, "PreprocessorSymbolApi"));
+        foreach (var file in new[] { "Program.cs", "BranchOptions.cs" })
+            File.Copy(Path.Combine(project, file), Path.Combine(ambiguous.Path, "PreprocessorSymbolApi", file));
+        using var unambiguous = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll);
+
+        var (_, onAmbiguous) = Build(TestPaths.PreprocessorSymbolApiDll, ambiguous.Path);
+        var (_, onUnambiguous) = Build(TestPaths.PreprocessorSymbolApiDll, unambiguous.Path);
+
+        OfCode(onAmbiguous, ExtractionDiagnosticCodes.SourceCompiledFilesAmbiguous).Should().ContainSingle();
+        OfCode(onAmbiguous, Inactive).Should().BeEmpty();
+        OfCode(onAmbiguous, Unknown).Should().BeEmpty();
+        OfCode(onUnambiguous, ExtractionDiagnosticCodes.SourceCompiledFilesAmbiguous).Should().BeEmpty();
+        OfCode(onUnambiguous, Inactive).Should().Contain(d => d.SourceLocation == "Program.cs:19");
+    }
+}
