@@ -1035,4 +1035,36 @@ public sealed class PreprocessorBranchTests
                                                          && d.Subjects.SequenceEqual(new[] { "AddSwaggerGen" }));
         OfCode(diagnostics, NotReached).Should().NotContain(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"));
     }
+
+    /// <summary>A method of the project named as a registration of the package, not reached, appended to BranchOptions.cs.</summary>
+    public static TheoryData<string> UnreachedProjectMethodsOfThePackageName => new()
+    {
+        // the example of the review: a static method
+        """
+        public static class Tooling
+        {
+            public static void Run() => AddSwaggerGen();
+            private static void AddSwaggerGen() { }
+        }
+        """,
+        // an instance method
+        """
+        public sealed class Fake
+        {
+            public void AddSwaggerGen() { }
+            public static void Run() => new Fake().AddSwaggerGen();
+        }
+        """,
+    };
+
+    [Theory]
+    [MemberData(nameof(UnreachedProjectMethodsOfThePackageName))]
+    public void UnreachedProjectMethodOfThePackageName_IsNotACandidateOfThePackageCheck(string declarations)
+    {
+        var program = PackageProgramHeader + "\nvar app = builder.Build();\napp.Run();\n";
+        var diagnostics = DiagnosticsWithProgram("none", program, "\n" + declarations + "\n");
+
+        OfCode(diagnostics, Inactive).Should().Contain(d => d.SourceLocation == "Program.cs:6" && d.Subjects.SequenceEqual(new[] { "AddSwaggerGen" }));
+        OfCode(diagnostics, NotReached).Should().NotContain(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"));
+    }
 }

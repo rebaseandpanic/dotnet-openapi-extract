@@ -172,8 +172,9 @@ internal static class EntryPointConfigurationCheck
 
     /// <summary>
     /// Whether the compiled code holds a call of <paramref name="package"/> the walk did not reach: a configuration
-    /// call of the package, or its registration without arguments. A call in the body of an options class is the
-    /// configuration of that class, not a registration of its own, and does not count.
+    /// call of the package, or its registration without arguments — not a method of the project of the same name.
+    /// A call in the body of an options class is the configuration of that class, not a registration of its own,
+    /// and does not count.
     /// </summary>
     private static bool HasUnreachedCall(
         SourceAnalysisContext context, string package, IReadOnlyList<ConfigurationNode> nodes, IReadOnlyList<ConfigurationNode> unreached)
@@ -186,7 +187,8 @@ internal static class EntryPointConfigurationCheck
                                    && ConfigurationSurface.MethodName(invocation.Expression) is { } name
                                    && Registrations.Contains(name, StringComparer.Ordinal)
                                    && ConfigurationNodes.PackageOfCall(name) == package
-                                   && !context.Trace.IsReached(invocation));
+                                   && !context.Trace.IsReached(invocation)
+                                   && !IsMethodOfTheProject(context.CompilationResult!, invocation));
     }
 
     /// <summary>Whether <paramref name="node"/> is a call of a method declared in the sources of the project.</summary>
