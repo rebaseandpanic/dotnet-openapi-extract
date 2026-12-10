@@ -165,12 +165,14 @@ public sealed class PreprocessorBranchTests
     }
 
     [Theory]
-    [InlineData("OTHER")]
-    [InlineData("none")]
-    public void TheInactiveBranches_GiveNoConfiguration(string build)
+    [InlineData("OTHER", "P_Elif")]
+    [InlineData("none", "P_Else")]
+    public void TheInactiveBranches_GiveNoConfiguration(string build, string activeScheme)
     {
         var (document, _) = BuildFixture(build);
 
+        // The branch the build took is read: the document is not empty of the configuration of the sources.
+        SchemeNames(document).Should().Contain(activeScheme);
         SchemeNames(document).Should().NotContain(["P_If", "P_OptionsClass", "P_TransientClass"]);
         (document["info"]?["title"]?.GetValue<string>()).Should().NotBe("Symbol");
     }
