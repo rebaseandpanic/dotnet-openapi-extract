@@ -270,6 +270,13 @@ internal sealed class ConfigurationWalker
         }
         else
         {
+            // A replay of a body around it would repeat this walk without counting it against the bound (ИНВ-5): no body on
+            // the path is kept as a summary.
+            if (fresh)
+            {
+                foreach (var frame in _frames)
+                    frame.WalkedAnewInside = true;
+            }
             _walks[body] = _walks.GetValueOrDefault(body) + 1;
             summary = Summarize(key, parameters, fresh);
         }
@@ -349,7 +356,9 @@ internal sealed class ConfigurationWalker
             // call may find more (П2).
             && !frame.NotFollowedInside
             // A replay does not mark a variable of the frames around it again: the next call has frames of its own.
-            && !frame.MarksAFrameAround;
+            && !frame.MarksAFrameAround
+            // A body walked anew in it is walked anew at every call of it, and counted (ИНВ-5).
+            && !frame.WalkedAnewInside;
         summary = summary with { Frames = [.. free.Select(c => _cellFrames.GetValueOrDefault(c)).OfType<Frame>().Distinct()] };
         // A local function that writes a local it captures changes its caller, which a replay would not do. A body
         // that stopped at a body on the path above it is kept with those bodies (Cut): it holds where they are on the
@@ -3270,6 +3279,12 @@ internal sealed class ConfigurationWalker
         /// (US-5 «уход»): it is not kept as a summary.
         /// </summary>
         public bool MarksAFrameAround { get; set; }
+
+        /// <summary>
+        /// Whether a body that reaches an object of several statements was walked anew in it, or in a body it called: it is
+        /// not kept as a summary, whose replay would skip that walk and its count (ИНВ-5).
+        /// </summary>
+        public bool WalkedAnewInside { get; set; }
 
         /// <summary>
         /// The variables of this frame whose every later value goes where the walk does not follow it (US-5 «уход»):

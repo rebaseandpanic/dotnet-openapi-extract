@@ -2023,6 +2023,29 @@ public class MultiStatementValueTests
             """ + ExplicitProbe,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "object passed to a method past the bound, after a method without objects called it as often as the walk follows it",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+
+            """ + string.Concat(Enumerable.Repeat("Docs.Warm();\n", 256)) + """
+            Docs.Touch(info); // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+
+            static class Docs
+            {
+                public static void Warm()
+                {
+                    var tmp = new OpenApiInfo();
+                    Touch(tmp);
+                }
+
+                public static void Touch(OpenApiInfo i) => i.Title = "Changed";
+            }
+            """,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
 
     /// <summary>A type of the project whose explicit conversion to <see cref="int"/> writes the info it holds.</summary>
