@@ -99,6 +99,7 @@ internal static class ConfigurationNodes
         var typeArgument = invocation.Expression switch
         {
             MemberAccessExpressionSyntax { Name: GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } } => argument,
+            MemberBindingExpressionSyntax { Name: GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } } => argument,
             GenericNameSyntax { TypeArgumentList.Arguments: [var argument] } => argument,
             _ => null,
         };

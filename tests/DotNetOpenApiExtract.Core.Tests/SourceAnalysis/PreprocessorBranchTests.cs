@@ -365,4 +365,81 @@ public sealed class PreprocessorBranchTests
         OfCode(onUnambiguous, ExtractionDiagnosticCodes.SourceCompiledFilesAmbiguous).Should().BeEmpty();
         OfCode(onUnambiguous, Inactive).Should().Contain(d => d.SourceLocation == "Program.cs:19");
     }
+
+    // ── Programs on a copy of a fixture's project ────────────────────────────
+
+    /// <summary>The diagnostics of the fixture build <paramref name="build"/> read with its Program.cs replaced by <paramref name="program"/>.</summary>
+    private static IReadOnlyList<ExtractionDiagnostic> DiagnosticsWithProgram(string build, string program)
+    {
+        using var root = BuildOutputVariants.SourceRootCopy(AssemblyOf(build), withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), program);
+        return Build(AssemblyOf(build), root.Path).Diagnostics;
+    }
+
+    // ── With known symbols, the inactive call in any form ────────────────────
+
+    /// <summary>
+    /// A program with one call in an inactive branch: the line and the name of that call, and its area
+    /// (<see langword="null"/>: not asserted; empty: none) — or no name when the branch holds no configuration call.
+    /// </summary>
+    public static TheoryData<string, int, string?, string?> InactiveCallForms => new()
+    {
+        // a typed registration by a conditional access (the example of the review)
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+          IServiceCollection? services = builder.Services;
+
+          #if SYMBOL
+          services?.Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(_ => { });
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 5, "Configure", "json" },
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+          IServiceCollection? services = builder.Services;
+
+          #if SYMBOL
+          services?.PostConfigureAll<Microsoft.AspNetCore.Http.Json.JsonOptions>(_ => { });
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 5, "PostConfigureAll", "json" },
+        // … of options not of the document: no configuration call
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+          IServiceCollection? services = builder.Services;
+
+          #if SYMBOL
+          services?.Configure<Microsoft.AspNetCore.Routing.RouteOptions>(_ => { });
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 0, null, null },
+    };
+
+    [Theory]
+    [MemberData(nameof(InactiveCallForms))]
+    public void KnownSymbols_TheInactiveCallInAnyForm_GivesOneWarningAtItsName(string program, int line, string? name, string? feature)
+    {
+        var diagnostics = DiagnosticsWithProgram("none", program);
+
+        var inactive = OfCode(diagnostics, Inactive);
+        if (name == null)
+        {
+            inactive.Should().BeEmpty();
+            return;
+        }
+
+        var warning = inactive.Should().ContainSingle().Subject;
+        warning.SourceLocation.Should().Be($"Program.cs:{line}");
+        warning.Subjects.Should().Equal(name);
+        if (feature == "")
+            warning.Feature.Should().BeNullOrEmpty();
+        else if (feature != null)
+            warning.Feature.Should().Be(feature);
+    }
 }
