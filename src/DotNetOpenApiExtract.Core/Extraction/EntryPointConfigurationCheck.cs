@@ -33,9 +33,9 @@ namespace DotNetOpenApiExtract.Core.Extraction;
 /// </para>
 /// <para>
 /// A call in a branch of <c>#if</c> the build did not take is not in the compiled trees and gives the
-/// warning of US-7 instead (<see cref="InactiveBranchScanner"/>); so does an options class whose only
-/// registrations stand in such branches, and the check of a package whose configuration the build left out
-/// that way is not given.
+/// warning of US-7 instead (<see cref="InactiveBranchScanner"/>); so does an options class registered in such
+/// branches and referenced nowhere in the compiled code outside its declaration, and the check of a package
+/// whose configuration the build left out that way is not given.
 /// </para>
 /// <para>
 /// When the PDB matches several sets of files equally well, the configuration is not read at all and no
@@ -61,11 +61,13 @@ internal static class EntryPointConfigurationCheck
         var unreached = nodes.Where(n => n.Deferred || !trace.IsReached(n.Node)).ToList();
 
         // One reason, one warning (ПР-9): an options class whose only registrations stand in inactive branches
-        // of #if has the warning of US-7 at them, not one of its own here.
+        // of #if has the warning of US-7 at them, not one of its own here. The class is told by its symbol.
         var inactive = context.InactiveBranches;
         foreach (var node in unreached)
         {
-            if (node.Node is TypeDeclarationSyntax type && inactive.IsRegisteredOnlyInInactiveBranches(type.Identifier.Text))
+            if (node.Node is TypeDeclarationSyntax type
+                && compilation.Compilation.GetSemanticModel(type.SyntaxTree).GetDeclaredSymbol(type) is INamedTypeSymbol symbol
+                && inactive.IsRegisteredOnlyInInactiveBranches(symbol))
                 continue;
             Deliver(onDiagnostic, context, node);
         }

@@ -8,23 +8,26 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// A configuration call (the list of US-8) or a registration of an options class written in a branch of
 /// <c>#if</c> / <c>#elif</c> / <c>#else</c> that the compiled sources do not take: the tree it is in, the
 /// position of its name in that tree, its name, its area (<see langword="null"/> for a registration of a class
-/// whose options are not known), the package it configures and, for a registration of an options class, the
-/// simple name of the class.
+/// whose options are not known), the package it configures and, for a registration of an options class the
+/// compilation binds, that class.
 /// </summary>
-internal sealed record InactiveCall(SyntaxTree Tree, int Position, string Name, ConfigurationArea? Area, string? Package, string? RegisteredClass);
+internal sealed record InactiveCall(SyntaxTree Tree, int Position, string Name, ConfigurationArea? Area, string? Package, INamedTypeSymbol? RegisteredClass);
 
 /// <summary>What <see cref="InactiveBranchScanner"/> found in the compiled sources of an extraction.</summary>
 internal sealed class InactiveBranchScan
 {
     /// <summary>Nothing scanned: no build record, or the configuration is not read.</summary>
-    public static InactiveBranchScan None { get; } = new(symbolsKnown: false, [], callInsideDirective: false, new HashSet<string>(StringComparer.Ordinal));
+    public static InactiveBranchScan None { get; } =
+        new(symbolsKnown: false, [], callInsideDirective: false, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
 
-    internal InactiveBranchScan(bool symbolsKnown, IReadOnlyList<InactiveCall> calls, bool callInsideDirective, IReadOnlySet<string> activeRegisteredClasses)
+    private readonly IReadOnlySet<INamedTypeSymbol> _classesOnlyInInactiveBranches;
+
+    internal InactiveBranchScan(bool symbolsKnown, IReadOnlyList<InactiveCall> calls, bool callInsideDirective, IReadOnlySet<INamedTypeSymbol> classesOnlyInInactiveBranches)
     {
         SymbolsKnown = symbolsKnown;
         Calls = calls;
         CallInsideDirective = callInsideDirective;
-        ActiveRegisteredClasses = activeRegisteredClasses;
+        _classesOnlyInInactiveBranches = classesOnlyInInactiveBranches;
     }
 
     /// <summary>
@@ -43,17 +46,15 @@ internal sealed class InactiveBranchScan
     /// </summary>
     public bool CallInsideDirective { get; }
 
-    /// <summary>The simple names of the options classes a registration in the compiled (active) code registers.</summary>
-    public IReadOnlySet<string> ActiveRegisteredClasses { get; }
-
     /// <summary>
-    /// Whether the only registrations of the options class <paramref name="name"/> stand in inactive branches
-    /// of the build: then the class is not configuration the walk failed to reach — US-7 gives the warning.
+    /// Whether the options class <paramref name="type"/> is registered in inactive branches of the build and
+    /// referenced nowhere in the compiled code outside its declaration: then the class is not configuration the
+    /// walk failed to reach — US-7 gives the warning. The class is told by its symbol, not by its name; a
+    /// same-named name the compilation binds to nothing counts as a reference: in doubt the class keeps its
+    /// warning of US-8.
     /// </summary>
-    public bool IsRegisteredOnlyInInactiveBranches(string name) =>
-        SymbolsKnown
-        && Calls.Any(c => string.Equals(c.RegisteredClass, name, StringComparison.Ordinal))
-        && !ActiveRegisteredClasses.Contains(name);
+    public bool IsRegisteredOnlyInInactiveBranches(INamedTypeSymbol type) =>
+        SymbolsKnown && _classesOnlyInInactiveBranches.Contains(type.OriginalDefinition);
 }
 
 /// <summary>
@@ -112,20 +113,14 @@ internal static class InactiveBranchScanner
         var declarations = DeclarationsOf(fragments);
         var calls = fragments.SelectMany(fragment => CallsIn(fragment, compilation, declarations)).ToList();
 
-        var activeClasses = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var tree in result.SyntaxTrees)
+        var symbolsKnown = record.PreprocessorSymbols != null;
+        if (!symbolsKnown)
         {
-            var model = compilation.GetSemanticModel(tree);
-            foreach (var invocation in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
-            {
-                if (Registration(invocation, type => Bound(model, type), declarations) is { Class: { } registered })
-                    activeClasses.Add(registered);
-            }
+            var insideDirective = calls.Count > 0 || result.SyntaxTrees.Any(tree => ActiveCallInsideDirective(tree, compilation, declarations));
+            return new InactiveBranchScan(symbolsKnown: false, calls, insideDirective, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
         }
 
-        var symbolsKnown = record.PreprocessorSymbols != null;
-        var insideDirective = !symbolsKnown && (calls.Count > 0 || result.SyntaxTrees.Any(tree => ActiveCallInsideDirective(tree, compilation, declarations)));
-        return new InactiveBranchScan(symbolsKnown, calls, insideDirective, activeClasses);
+        return new InactiveBranchScan(symbolsKnown: true, calls, callInsideDirective: false, ClassesOnlyInInactiveBranches(calls, result.SyntaxTrees, compilation));
     }
 
     /// <summary>The inactive text of <paramref name="tree"/>, each trivia parsed as C#.</summary>
@@ -211,7 +206,8 @@ internal static class InactiveBranchScanner
 
     /// <summary>
     /// The registration of an options class <paramref name="invocation"/> is, by its syntax, with the options
-    /// it configures (<see langword="null"/>: not known) and the simple name of its class:
+    /// it configures (<see langword="null"/>: not known) and its class (<see langword="null"/>: not bound in the
+    /// compilation):
     /// <list type="bullet">
     /// <item><c>ConfigureOptions&lt;T&gt;</c> — <c>T</c> bound by <paramref name="bind"/> configures the options of
     /// the interfaces it implements (none of the document: not a registration of an options class); not bound,
@@ -220,7 +216,7 @@ internal static class InactiveBranchScanner
     /// its options, and the class of the second type argument, when there is one.</item>
     /// </list>
     /// </summary>
-    private static (OptionsKind? Options, string? Class)? Registration(
+    private static (OptionsKind? Options, INamedTypeSymbol? Class)? Registration(
         InvocationExpressionSyntax invocation, Func<TypeSyntax, INamedTypeSymbol?> bind, InactiveDeclarations declarations)
     {
         var generic = invocation.Expression switch
@@ -237,23 +233,22 @@ internal static class InactiveBranchScanner
         var arguments = generic.TypeArgumentList.Arguments;
         if (name == ConfigureOptions && arguments is [var type])
         {
-            var className = SimpleName(type);
             if (bind(type) is { } bound)
             {
                 var options = bound.AllInterfaces
                     .Select(ConfigurationSurface.OptionsInterfaceOfSymbol)
                     .FirstOrDefault(shape => shape != null)?.Options;
-                return options is { } known ? (known, className) : null;
+                return options is { } known ? (known, bound) : null;
             }
 
-            var (declared, declaredOptions) = className != null ? declarations.Of(className) : (false, null);
-            return declared && declaredOptions == null ? null : (declaredOptions, className);
+            var (declared, declaredOptions) = SimpleName(type) is { } className ? declarations.Of(className) : (false, null);
+            return declared && declaredOptions == null ? null : (declaredOptions, null);
         }
 
         if (ServiceRegistrations.Contains(name, StringComparer.Ordinal)
             && arguments.Count is 1 or 2
             && ConfigurationSurface.OptionsInterfaceOf(arguments[0]) is { } shape)
-            return (shape.Options, arguments.Count == 2 ? SimpleName(arguments[1]) : null);
+            return (shape.Options, arguments.Count == 2 ? bind(arguments[1]) : null);
 
         return null;
     }
@@ -300,4 +295,59 @@ internal static class InactiveBranchScanner
             regions.Add(Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(open.Pop(), root.FullSpan.End));
         return regions;
     }
+
+    /// <summary>
+    /// The options classes of the compilation registered in inactive branches and referenced nowhere in the
+    /// compiled trees outside their declarations: one pass over the names of those classes.
+    /// </summary>
+    private static IReadOnlySet<INamedTypeSymbol> ClassesOnlyInInactiveBranches(
+        IReadOnlyList<InactiveCall> calls, IEnumerable<SyntaxTree> trees, CSharpCompilation compilation)
+    {
+        var registered = calls
+            .Select(c => c.RegisteredClass?.OriginalDefinition)
+            .OfType<INamedTypeSymbol>()
+            .Where(type => type.Locations.Any(l => l.IsInSource))
+            .ToHashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        if (registered.Count == 0)
+            return registered;
+
+        var byName = registered.ToLookup(type => type.Name, StringComparer.Ordinal);
+        var referenced = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var tree in trees)
+        {
+            SemanticModel? model = null;
+            foreach (var name in tree.GetRoot().DescendantNodes().OfType<SimpleNameSyntax>())
+            {
+                var candidates = byName[name.Identifier.Text].Where(type => !referenced.Contains(type) && !IsInDeclarationOf(name, type)).ToList();
+                if (candidates.Count == 0)
+                    continue;
+
+                model ??= compilation.GetSemanticModel(tree);
+                var info = model.GetSymbolInfo(name);
+                List<ISymbol> symbols = info.Symbol is { } symbol ? [symbol] : [.. info.CandidateSymbols];
+                var types = symbols.Select(TypeOf).OfType<INamedTypeSymbol>().ToList();
+                foreach (var type in candidates)
+                {
+                    // Bound to nothing at all: it may be this class — in doubt, a reference.
+                    if (symbols.Count == 0 || types.Contains(type, SymbolEqualityComparer.Default))
+                        referenced.Add(type);
+                }
+            }
+        }
+
+        registered.ExceptWith(referenced);
+        return registered;
+    }
+
+    /// <summary>The type a bound name refers to: the type itself, the type of a constructor, the target of an alias.</summary>
+    private static INamedTypeSymbol? TypeOf(ISymbol symbol) => symbol switch
+    {
+        INamedTypeSymbol type => type.OriginalDefinition,
+        IMethodSymbol { MethodKind: MethodKind.Constructor } constructor => constructor.ContainingType.OriginalDefinition,
+        IAliasSymbol { Target: INamedTypeSymbol target } => target.OriginalDefinition,
+        _ => null,
+    };
+
+    private static bool IsInDeclarationOf(SyntaxNode node, INamedTypeSymbol type) =>
+        type.DeclaringSyntaxReferences.Any(reference => reference.SyntaxTree == node.SyntaxTree && reference.Span.Contains(node.Span));
 }

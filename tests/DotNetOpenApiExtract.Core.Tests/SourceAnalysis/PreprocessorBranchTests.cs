@@ -606,4 +606,80 @@ public sealed class PreprocessorBranchTests
         else if (feature != null)
             warning.Feature.Should().Be(feature);
     }
+
+    // ── An options class registered in active code in another form keeps US-8 ─
+
+    private const string ClassProgramHeader = """
+        using Microsoft.Extensions.Options;
+        using Swashbuckle.AspNetCore.SwaggerGen;
+        using PreprocessorNoneApi;
+
+        var builder = WebApplication.CreateBuilder(args);
+
+        #if SYMBOL
+        builder.Services.ConfigureOptions<BranchSwaggerOptions>();
+        #endif
+
+        """;
+
+    private const string ClassProgramFooter = """
+
+
+        var app = builder.Build();
+        app.Run();
+        """;
+
+    public static TheoryData<string> ActiveRegistrationsTheWalkDoesNotFollow => new()
+    {
+        // the examples of the review
+        "builder.Services.AddSingleton(typeof(IConfigureOptions<SwaggerGenOptions>), typeof(BranchSwaggerOptions));",
+        "builder.Services.Add(ServiceDescriptor.Transient<IConfigureOptions<SwaggerGenOptions>, BranchSwaggerOptions>());",
+        // the type through a variable; a descriptor built by its constructor
+        "var setupType = typeof(BranchSwaggerOptions); builder.Services.AddTransient(typeof(IConfigureOptions<SwaggerGenOptions>), setupType);",
+        "builder.Services.Add(new ServiceDescriptor(typeof(IConfigureOptions<SwaggerGenOptions>), typeof(BranchSwaggerOptions), ServiceLifetime.Singleton));",
+    };
+
+    [Theory]
+    [MemberData(nameof(ActiveRegistrationsTheWalkDoesNotFollow))]
+    public void ClassAlsoRegisteredInActiveCode_KeepsItsWarningOfUnreachedConfiguration(string activeRegistration)
+    {
+        var diagnostics = DiagnosticsWithProgram("none", ClassProgramHeader + activeRegistration + ClassProgramFooter);
+
+        OfCode(diagnostics, Inactive).Should().ContainSingle(d => d.SourceLocation == "Program.cs:8")
+            .Which.Subjects.Should().Equal("ConfigureOptions");
+        OfCode(diagnostics, NotReached).Should().ContainSingle(d => d.Subjects.SequenceEqual(new[] { "BranchSwaggerOptions" }))
+            .Which.SourceLocation.Should().Be("BranchOptions.cs:8");
+    }
+
+    [Fact]
+    public void ClassOfTheSameNameInAnotherNamespace_IsNotTheClassRegisteredInTheInactiveBranch()
+    {
+        // The inactive branch registers Offline.BranchSwaggerOptions, registered nowhere else: no US-8 of its own.
+        // PreprocessorNoneApi.BranchSwaggerOptions of the same name is registered nowhere: its US-8 stays.
+        var diagnostics = DiagnosticsWithProgram("none", """
+            using Microsoft.Extensions.Options;
+            using Swashbuckle.AspNetCore.SwaggerGen;
+
+            var builder = WebApplication.CreateBuilder(args);
+
+            #if SYMBOL
+            builder.Services.ConfigureOptions<Offline.BranchSwaggerOptions>();
+            #endif
+
+            var app = builder.Build();
+            app.Run();
+
+            namespace Offline
+            {
+                public sealed class BranchSwaggerOptions : IConfigureOptions<SwaggerGenOptions>
+                {
+                    public void Configure(SwaggerGenOptions c) { }
+                }
+            }
+            """);
+
+        OfCode(diagnostics, Inactive).Should().ContainSingle(d => d.SourceLocation == "Program.cs:7");
+        var notReached = OfCode(diagnostics, NotReached).Where(d => d.Subjects.SequenceEqual(new[] { "BranchSwaggerOptions" })).ToList();
+        notReached.Should().ContainSingle().Which.SourceLocation.Should().Be("BranchOptions.cs:8");
+    }
 }
