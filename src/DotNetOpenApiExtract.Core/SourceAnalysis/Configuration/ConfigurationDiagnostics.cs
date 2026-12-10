@@ -246,22 +246,22 @@ internal static class ConfigurationDiagnostics
     /// <summary>
     /// The warnings of US-7: with the symbols of the build known, one <c>source.inactive-preprocessor-branch</c>
     /// per configuration call in an inactive branch, at the name of the call, with its name and its area; with
-    /// them unknown, one <c>source.preprocessor-symbols-unknown</c> when a configuration call stands inside a
-    /// directive.
+    /// them unknown, one <c>source.preprocessor-symbols-unknown</c> when the configuration may depend on the
+    /// directives (<see cref="InactiveBranchScan.MayDependOnSymbols"/>).
     /// </summary>
     private static IReadOnlyList<ExtractionDiagnostic> InactiveBranchDiagnostics(SourceAnalysisContext context)
     {
         var scan = context.InactiveBranches;
         if (!scan.SymbolsKnown)
         {
-            return scan.CallInsideDirective
+            return scan.MayDependOnSymbols
                 ?
                 [
                     new ExtractionDiagnostic
                     {
                         Code    = ExtractionDiagnosticCodes.SourcePreprocessorSymbolsUnknown,
                         Message = "The PDB of the assembly does not record the preprocessor symbols it was built with (no readable Compilation " +
-                                  "Options record), and configuration calls stand inside #if directives: the sources are read without symbols, " +
+                                  "Options record), and the configuration may depend on #if directives: the sources are read without symbols, " +
                                   "so a branch the build took may be left out and a branch it left out may be read. Keep the application's PDB " +
                                   "next to its assembly, or write the configuration outside #if.",
                     },

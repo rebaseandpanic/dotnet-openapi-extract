@@ -404,6 +404,7 @@ public sealed class PreprocessorBranchTests
         using Microsoft.Extensions.Options;
         using Microsoft.OpenApi;
         using Swashbuckle.AspNetCore.SwaggerGen;
+        using MvcJson = Microsoft.AspNetCore.Mvc.JsonOptions;
 
         var builder = WebApplication.CreateBuilder(args);
         builder.Services.AddSwaggerGen();
@@ -437,23 +438,40 @@ public sealed class PreprocessorBranchTests
         """;
 
     /// <summary>
-    /// Configuration whose only directive is a branch read without symbols (<c>#if !SYMBOL</c>) or a branch
-    /// left out without symbols: the statements, and the scheme the read branch gives (<see langword="null"/>:
-    /// not asserted).
+    /// Configuration that may depend on the symbols: the statements of the program, the declarations after it,
+    /// and the scheme the branch read gives (<see langword="null"/>: not asserted).
     /// </summary>
-    private static readonly (string Statements, string? Scheme)[] OnlyUnderADirective =
+    private static readonly (string Statements, string Declarations, string? Scheme)[] OnlyUnderADirective =
     [
         // a registration of an options class is a configuration call (the example of the review)
-        ("#if !SYMBOL\nbuilder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif", null),
-        ("#if !SYMBOL\nbuilder.Services.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif", null),
-        // the class of ConfigureOptions<T> declared in the same branch, left out without symbols
-        ("#if SYMBOL\nbuilder.Services.ConfigureOptions<SymbolOnlySwaggerOptions>();\nsealed class SymbolOnlySwaggerOptions : IConfigureOptions<SwaggerGenOptions>\n{\n    public void Configure(SwaggerGenOptions c) { }\n}\n#endif", null),
+        ("#if !SYMBOL\nbuilder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif", "", null),
+        ("#if !SYMBOL\nbuilder.Services.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif", "", null),
+        // the class of ConfigureOptions<T> declared in a branch left out without symbols, after the program
+        ("#if SYMBOL\nbuilder.Services.ConfigureOptions<SymbolOnlySwaggerOptions>();\n#endif",
+         "#if SYMBOL\nsealed class SymbolOnlySwaggerOptions : IConfigureOptions<SwaggerGenOptions>\n{\n    public void Configure(SwaggerGenOptions c) { }\n}\n#endif", null),
         // the name of the call under the directive, the start of its receiver before it (the example of the review)
-        ("builder.Services.AddControllers()\n#if !SYMBOL\n    .AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true)\n#endif\n    ;", null),
-        ("builder.Services.AddRouting()\n#if !SYMBOL\n    .AddSwaggerGen(c => c.IncludeXmlComments(\"api.xml\"))\n#endif\n    ;", null),
+        ("builder.Services.AddControllers()\n#if !SYMBOL\n    .AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true)\n#endif\n    ;", "", null),
+        ("builder.Services.AddRouting()\n#if !SYMBOL\n    .AddSwaggerGen(c => c.IncludeXmlComments(\"api.xml\"))\n#endif\n    ;", "", null),
         // a listed call: only the branch read stands under the directive, plain or nested
-        ($"#if !SYMBOL\n{NotSymbolSwaggerGen}\n#endif", "P_NotSymbol"),
-        ($"#if !SYMBOL\n#if !OTHER\n{NotSymbolSwaggerGen}\n#endif\n#endif", "P_NotSymbol"),
+        ($"#if !SYMBOL\n{NotSymbolSwaggerGen}\n#endif", "", "P_NotSymbol"),
+        ($"#if !SYMBOL\n#if !OTHER\n{NotSymbolSwaggerGen}\n#endif\n#endif", "", "P_NotSymbol"),
+        // the directive inside the arguments of a call (the example of the review), inside its delegate
+        ("builder.Services.AddSwaggerGen(c => c.SwaggerDoc(\"v1\", new OpenApiInfo\n{\n#if SYMBOL\n    Title = \"Symbol\",\n#else\n    Title = \"NotSymbol\",\n#endif\n    Version = \"1.0\",\n}));", "", null),
+        ("builder.Services.AddControllers().AddJsonOptions(o =>\n{\n#if !SYMBOL\n    o.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower;\n#endif\n});", "", null),
+        // an options class declared in both branches; a directive inside the body of an options class
+        ("builder.Services.ConfigureOptions<BothBranchesJsonSetup>();",
+         "#if SYMBOL\nsealed class BothBranchesJsonSetup : IConfigureOptions<MvcJson>\n{\n    public void Configure(MvcJson o) => o.JsonSerializerOptions.WriteIndented = true;\n}\n#else\nsealed class BothBranchesJsonSetup : IConfigureOptions<MvcJson>\n{\n    public void Configure(MvcJson o) => o.JsonSerializerOptions.WriteIndented = false;\n}\n#endif", null),
+        ("builder.Services.ConfigureOptions<BodyJsonSetup>();",
+         "sealed class BodyJsonSetup : IConfigureOptions<MvcJson>\n{\n    public void Configure(MvcJson o)\n    {\n#if !SYMBOL\n        o.JsonSerializerOptions.WriteIndented = true;\n#endif\n    }\n}", null),
+        // a typed call through an alias of its type (the example of the review); the type in the receiver
+        ("#if SYMBOL\nbuilder.Services.PostConfigure<MvcJson>(o => o.JsonSerializerOptions.WriteIndented = true);\n#endif", "", null),
+        ("#if SYMBOL\nbuilder.Services.AddOptions<Microsoft.AspNetCore.Mvc.JsonOptions>().Configure(o => o.JsonSerializerOptions.WriteIndented = true);\n#endif", "", null),
+        // the class of ConfigureOptions<T> declared in the branch, a class of its name without options in the other
+        // (the example of the review); the same in a namespace
+        ("_ = BuildJsonOptions.Mode;\n\n#if SYMBOL\nbuilder.Services.ConfigureOptions<BuildJsonOptions>();\n#endif",
+         "#if SYMBOL\npublic sealed class BuildJsonOptions : IConfigureOptions<MvcJson>\n{\n    public const string Mode = \"special\";\n    public void Configure(MvcJson o) => o.JsonSerializerOptions.WriteIndented = true;\n}\n#else\npublic sealed class BuildJsonOptions\n{\n    public const string Mode = \"default\";\n}\n#endif", null),
+        ("_ = new Tools.Setup();\n\n#if SYMBOL\nbuilder.Services.ConfigureOptions<Tools.Setup>();\n#endif",
+         "#if SYMBOL\nnamespace Tools\n{\n    sealed class Setup : IConfigureOptions<MvcJson>\n    {\n        public void Configure(MvcJson o) { }\n    }\n}\n#else\nnamespace Tools\n{\n    sealed class Setup { }\n}\n#endif", null),
     ];
 
     public static TheoryData<string, int> OnlyUnderADirectiveRows()
@@ -469,9 +487,9 @@ public sealed class PreprocessorBranchTests
     [MemberData(nameof(OnlyUnderADirectiveRows))]
     public void UnknownSymbols_ConfigurationUnderADirectiveInAnyForm_GivesOneSymbolsUnknown(string variant, int row)
     {
-        var (statements, scheme) = OnlyUnderADirective[row];
+        var (statements, declarations, scheme) = OnlyUnderADirective[row];
 
-        var (document, diagnostics) = BuildUnknownWithProgram(variant, UnknownHeader + statements + "\n" + UnknownFooter);
+        var (document, diagnostics) = BuildUnknownWithProgram(variant, UnknownHeader + statements + "\n" + UnknownFooter + declarations + "\n");
 
         var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
         unknown.SourceLocation.Should().BeNull();
@@ -479,6 +497,40 @@ public sealed class PreprocessorBranchTests
         OfCode(diagnostics, Inactive).Should().BeEmpty();
         if (scheme != null)
             SchemeNames(document).Should().Contain(scheme);
+    }
+
+    /// <summary>
+    /// A method of the project named as a registration of an options class, called under a directive: the
+    /// statements of the program and the declarations after it. The class is registered outside the directive.
+    /// </summary>
+    private static readonly (string Statements, string Declarations)[] ProjectMethodsUnderADirective =
+    [
+        // the example of the review
+        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif",
+         "static class Registry\n{\n    public static void ConfigureOptions<T>() { }\n}"),
+        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif",
+         "static class Registry\n{\n    public static void AddSingleton<TService, TImplementation>() { }\n}"),
+    ];
+
+    public static TheoryData<string, int> ProjectMethodsUnderADirectiveRows()
+    {
+        var rows = new TheoryData<string, int>();
+        foreach (var variant in new[] { "no-pdb", "no-record" })
+            for (var i = 0; i < ProjectMethodsUnderADirective.Length; i++)
+                rows.Add(variant, i);
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(ProjectMethodsUnderADirectiveRows))]
+    public void UnknownSymbols_AProjectMethodNamedAsARegistrationUnderADirective_IsNotConfiguration(string variant, int row)
+    {
+        var (statements, declarations) = ProjectMethodsUnderADirective[row];
+
+        var (_, diagnostics) = BuildUnknownWithProgram(variant, UnknownHeader + statements + "\n" + UnknownFooter + declarations + "\n");
+
+        OfCode(diagnostics, Unknown).Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
     }
 
     // ── With known symbols, the inactive call in any form ────────────────────
