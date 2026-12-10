@@ -1105,6 +1105,7 @@ internal sealed class ConfigurationWalker
         if (assignment.IsKind(SyntaxKind.CoalesceAssignmentExpression))
         {
             // The write happens only when the member is null: a field write under the condition of ??=.
+            EvalWayOf(assignment.Left);
             var written = Conditionally(LinkKind.CoalesceRight, assignment.Right, () =>
             {
                 var right = Eval(assignment.Right);
@@ -1133,6 +1134,7 @@ internal sealed class ConfigurationWalker
             return TracedValue.Unknown;
         }
 
+        EvalWayOf(assignment.Left);
         var value = Eval(assignment.Right);
         if (LocalKey(assignment.Left) is { } key)
         {
@@ -1170,6 +1172,36 @@ internal sealed class ConfigurationWalker
             Hide([value], assignment);
         }
         return value;
+    }
+
+    /// <summary>
+    /// Evaluates the indices on the way to the member <paramref name="target"/> writes, before its value, in the order C#
+    /// runs them: the way itself is read without evaluating it (<see cref="ValueOfPath"/>), and an index may run code — a
+    /// call, a user-defined conversion — whose effects stand there (US-5 «уход»). The target of an indexed write evaluates
+    /// its own receiver and indices.
+    /// </summary>
+    private void EvalWayOf(ExpressionSyntax target)
+    {
+        if (target is not MemberAccessExpressionSyntax member)
+            return;
+        var indices = new Stack<ArgumentSyntax>();
+        for (var way = ObjectView.Strip(member.Expression); ; )
+        {
+            switch (way)
+            {
+                case MemberAccessExpressionSyntax inner:
+                    way = ObjectView.Strip(inner.Expression);
+                    continue;
+                case ElementAccessExpressionSyntax element:
+                    foreach (var argument in element.ArgumentList.Arguments.Reverse())
+                        indices.Push(argument);
+                    way = ObjectView.Strip(element.Expression);
+                    continue;
+            }
+            break;
+        }
+        while (indices.TryPop(out var index))
+            Eval(index.Expression);
     }
 
     private TracedValue EvalCreation(BaseObjectCreationExpressionSyntax creation)

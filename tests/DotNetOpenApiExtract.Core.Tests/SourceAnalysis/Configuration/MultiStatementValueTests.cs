@@ -1987,7 +1987,61 @@ public class MultiStatementValueTests
             """,
             "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
         },
+        {
+            "user-defined conversion in an index on the way of a written member",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            var slots = new[] { new OpenApiContact() };
+            slots[(int)probe].Name = "Unused"; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """ + ExplicitProbe,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "user-defined conversion in an index on the way of a member given a value by a coalescing assignment",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            var slots = new[] { new OpenApiContact() };
+            slots[(int)probe].Name ??= "Unused"; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """ + ExplicitProbe,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
+        {
+            "user-defined conversion in an inner index on the way of a written member",
+            """
+            var info = new OpenApiInfo { Title = "Before", Version = "1" };
+            var probe = new Probe.OpenApiInfo { Inner = info };
+            var grid = new[] { new[] { new OpenApiContact() } };
+            grid[(int)probe][0].Name = "Unused"; // MARK
+            builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+            builder.Build().Run();
+            """ + ExplicitProbe,
+            "/info/title", "ConditionalFormsApi", ExtractionDiagnosticCodes.DocumentMetadataNotStatic
+        },
     };
+
+    /// <summary>A type of the project whose explicit conversion to <see cref="int"/> writes the info it holds.</summary>
+    private const string ExplicitProbe = """
+
+        static class Probe
+        {
+            public sealed class OpenApiInfo
+            {
+                public Microsoft.OpenApi.OpenApiInfo Inner { get; init; } = null!;
+
+                public static explicit operator int(OpenApiInfo probe)
+                {
+                    probe.Inner.Title = "Changed";
+                    return 0;
+                }
+            }
+        }
+        """;
 
     /// <summary>
     /// A call of a method of the project, bound or read by its one fitting declaration (ПР-8): an object it passes into
