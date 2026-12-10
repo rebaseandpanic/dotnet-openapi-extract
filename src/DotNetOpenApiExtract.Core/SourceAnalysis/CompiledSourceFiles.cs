@@ -233,10 +233,10 @@ internal sealed record PdbContents(IReadOnlyList<PdbDocument> Documents, Compila
 internal sealed record CompilationOptionsRecord(IReadOnlyDictionary<string, string>? Options, bool IsDamaged = false)
 {
     /// <summary>The PDB has no Compilation Options record.</summary>
-    public static CompilationOptionsRecord Absent { get; } = new(null);
+    public static CompilationOptionsRecord Absent { get; } = new(Options: null);
 
     /// <summary>The PDB has a Compilation Options record that does not read as key/value pairs.</summary>
-    public static CompilationOptionsRecord Damaged { get; } = new(null, IsDamaged: true);
+    public static CompilationOptionsRecord Damaged { get; } = new(Options: null, IsDamaged: true);
 }
 
 /// <summary>
