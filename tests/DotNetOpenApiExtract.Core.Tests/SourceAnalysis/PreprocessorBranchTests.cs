@@ -376,6 +376,106 @@ public sealed class PreprocessorBranchTests
         return Build(AssemblyOf(build), root.Path).Diagnostics;
     }
 
+    /// <summary>
+    /// The SYMBOL build read with an unknown record of the symbols (<paramref name="variant"/>): without a PDB
+    /// the source root holds only <paramref name="program"/>; with a PDB without the record, a copy of the
+    /// project with its Program.cs replaced.
+    /// </summary>
+    private static (JsonNode Document, IReadOnlyList<ExtractionDiagnostic> Diagnostics) BuildUnknownWithProgram(string variant, string program)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = variant == "no-pdb"
+            ? new TempDirectory()
+            : BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), program);
+        return Build(output.AssemblyPath, root.Path);
+    }
+
+    // ── With unknown symbols, configuration under a directive in any form ────
+
+    private const string UnknownHeader = """
+        using Microsoft.AspNetCore.Builder;
+        using Microsoft.Extensions.DependencyInjection;
+        using Microsoft.Extensions.Options;
+        using Microsoft.OpenApi;
+        using Swashbuckle.AspNetCore.SwaggerGen;
+
+        var builder = WebApplication.CreateBuilder(args);
+        builder.Services.AddSwaggerGen();
+
+        """;
+
+    private const string UnknownFooter = """
+
+        var app = builder.Build();
+        app.Run();
+
+        sealed class NotSymbolSwaggerOptions : IConfigureOptions<SwaggerGenOptions>
+        {
+            public void Configure(SwaggerGenOptions c) => c.AddSecurityDefinition("P_NotSymbolClass", new OpenApiSecurityScheme
+            {
+                Type = SecuritySchemeType.ApiKey,
+                In = ParameterLocation.Header,
+                Name = "X-P-NotSymbolClass",
+            });
+        }
+
+        """;
+
+    private const string NotSymbolSwaggerGen = """
+        builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_NotSymbol", new OpenApiSecurityScheme
+        {
+            Type = SecuritySchemeType.ApiKey,
+            In = ParameterLocation.Header,
+            Name = "X-P-NotSymbol",
+        }));
+        """;
+
+    /// <summary>
+    /// Configuration whose only directive is a branch read without symbols (<c>#if !SYMBOL</c>) or a branch
+    /// left out without symbols: the statements, and the scheme the read branch gives (<see langword="null"/>:
+    /// not asserted).
+    /// </summary>
+    private static readonly (string Statements, string? Scheme)[] OnlyUnderADirective =
+    [
+        // a registration of an options class is a configuration call (the example of the review)
+        ("#if !SYMBOL\nbuilder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif", null),
+        ("#if !SYMBOL\nbuilder.Services.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif", null),
+        // the class of ConfigureOptions<T> declared in the same branch, left out without symbols
+        ("#if SYMBOL\nbuilder.Services.ConfigureOptions<SymbolOnlySwaggerOptions>();\nsealed class SymbolOnlySwaggerOptions : IConfigureOptions<SwaggerGenOptions>\n{\n    public void Configure(SwaggerGenOptions c) { }\n}\n#endif", null),
+        // the name of the call under the directive, the start of its receiver before it (the example of the review)
+        ("builder.Services.AddControllers()\n#if !SYMBOL\n    .AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true)\n#endif\n    ;", null),
+        ("builder.Services.AddRouting()\n#if !SYMBOL\n    .AddSwaggerGen(c => c.IncludeXmlComments(\"api.xml\"))\n#endif\n    ;", null),
+        // a listed call: only the branch read stands under the directive, plain or nested
+        ($"#if !SYMBOL\n{NotSymbolSwaggerGen}\n#endif", "P_NotSymbol"),
+        ($"#if !SYMBOL\n#if !OTHER\n{NotSymbolSwaggerGen}\n#endif\n#endif", "P_NotSymbol"),
+    ];
+
+    public static TheoryData<string, int> OnlyUnderADirectiveRows()
+    {
+        var rows = new TheoryData<string, int>();
+        foreach (var variant in new[] { "no-pdb", "no-record" })
+            for (var i = 0; i < OnlyUnderADirective.Length; i++)
+                rows.Add(variant, i);
+        return rows;
+    }
+
+    [Theory]
+    [MemberData(nameof(OnlyUnderADirectiveRows))]
+    public void UnknownSymbols_ConfigurationUnderADirectiveInAnyForm_GivesOneSymbolsUnknown(string variant, int row)
+    {
+        var (statements, scheme) = OnlyUnderADirective[row];
+
+        var (document, diagnostics) = BuildUnknownWithProgram(variant, UnknownHeader + statements + "\n" + UnknownFooter);
+
+        var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
+        unknown.SourceLocation.Should().BeNull();
+        unknown.Subjects.Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+        if (scheme != null)
+            SchemeNames(document).Should().Contain(scheme);
+    }
+
     // ── With known symbols, the inactive call in any form ────────────────────
 
     /// <summary>
@@ -384,6 +484,70 @@ public sealed class PreprocessorBranchTests
     /// </summary>
     public static TheoryData<string, int, string?, string?> InactiveCallForms => new()
     {
+        // ConfigureOptions<T> whose class is declared in the same inactive branch (the example of the review)
+        { """
+          using Microsoft.Extensions.Options;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<SymbolOnlyJson>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          sealed class SymbolOnlyJson : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+          {
+              public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) => o.JsonSerializerOptions.WriteIndented = true;
+          }
+          #endif
+          """, 6, "ConfigureOptions", "json" },
+        // … declared in another inactive branch
+        { """
+          using Microsoft.Extensions.Options;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<OtherOnlyJson>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if OTHER
+          sealed class OtherOnlyJson : IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>
+          {
+              public void Configure(Microsoft.AspNetCore.Http.Json.JsonOptions o) => o.SerializerOptions.WriteIndented = true;
+          }
+          #endif
+          """, 6, "ConfigureOptions", "json" },
+        // … declared nowhere: still a registration of an options class, of no known area
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<NowhereOptions>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 4, "ConfigureOptions", "" },
+        // the name of the call in the branch, the start of its receiver before it
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+
+          builder.Services.AddControllers()
+          #if SYMBOL
+              .AddJsonOptions(o => o.JsonSerializerOptions.WriteIndented = true)
+          #endif
+              ;
+
+          var app = builder.Build();
+          app.Run();
+          """, 5, "AddJsonOptions", "json" },
         // a typed registration by a conditional access (the example of the review)
         { """
           var builder = WebApplication.CreateBuilder(args);

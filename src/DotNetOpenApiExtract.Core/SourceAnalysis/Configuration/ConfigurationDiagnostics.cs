@@ -278,11 +278,13 @@ internal static class ConfigurationDiagnostics
             {
                 var line = call.Tree.GetText().Lines.GetLinePosition(call.Position);
                 var where = SourceLocations.Of(call.Tree, call.Position, root);
-                var feature = Feature(call.Area);
+                // A registration of a class whose options are not known has no area.
+                var feature = call.Area is { } area ? Feature(area) : null;
+                var named = feature != null ? $"{call.Name} ({feature})" : call.Name;
                 return new ExtractionDiagnostic
                 {
                     Code           = ExtractionDiagnosticCodes.SourceInactivePreprocessorBranch,
-                    Message        = $"{where}:{line.Character + 1}: {call.Name} ({feature}) stands in a branch of #if that is inactive under the " +
+                    Message        = $"{where}:{line.Character + 1}: {named} stands in a branch of #if that is inactive under the " +
                                      $"preprocessor symbols the assembly was built with ({symbols}), so its configuration is not in the document.",
                     SourceLocation = where,
                     Feature        = feature,

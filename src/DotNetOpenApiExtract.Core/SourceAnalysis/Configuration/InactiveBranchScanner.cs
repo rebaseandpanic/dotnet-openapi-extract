@@ -7,10 +7,11 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// <summary>
 /// A configuration call (the list of US-8) or a registration of an options class written in a branch of
 /// <c>#if</c> / <c>#elif</c> / <c>#else</c> that the compiled sources do not take: the tree it is in, the
-/// position of its name in that tree, its name, its area, the package it configures and, for a
-/// registration of an options class, the simple name of the class.
+/// position of its name in that tree, its name, its area (<see langword="null"/> for a registration of a class
+/// whose options are not known), the package it configures and, for a registration of an options class, the
+/// simple name of the class.
 /// </summary>
-internal sealed record InactiveCall(SyntaxTree Tree, int Position, string Name, ConfigurationArea Area, string? Package, string? RegisteredClass);
+internal sealed record InactiveCall(SyntaxTree Tree, int Position, string Name, ConfigurationArea? Area, string? Package, string? RegisteredClass);
 
 /// <summary>What <see cref="InactiveBranchScanner"/> found in the compiled sources of an extraction.</summary>
 internal sealed class InactiveBranchScan
@@ -61,10 +62,20 @@ internal sealed class InactiveBranchScan
 /// a call, and its invocations are recognized as configuration calls by their syntax.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The trees are parsed with the symbols the build recorded in its PDB; a record without <c>define</c> is the
 /// known empty set. Without a record the trees are parsed without symbols, as before: the branches are not the
 /// build's, no call is said to be inactive, and only whether a configuration call stands inside a directive is
 /// told. When the PDB matches several sets of files the configuration is not read and nothing is scanned.
+/// </para>
+/// <para>
+/// Both sides recognize the same calls: the listed calls of US-8 and the registrations of options classes
+/// (<c>ConfigureOptions&lt;T&gt;</c>, <c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of an options
+/// interface). A call stands where its name stands, not where its receiver starts. The class of
+/// <c>ConfigureOptions&lt;T&gt;</c> is bound in the compilation at the place of the branch, else looked for among
+/// the declarations of the inactive text; found nowhere, the call is still a registration of an options class,
+/// of options not known.
+/// </para>
 /// </remarks>
 internal static class InactiveBranchScanner
 {
@@ -73,6 +84,23 @@ internal static class InactiveBranchScanner
 
     private const string ConfigureOptions = "ConfigureOptions";
 
+    /// <summary>A branch of inactive text: the tree, the trivia and the text parsed as C#.</summary>
+    private sealed record Fragment(SyntaxTree Tree, SyntaxTrivia Trivia, SyntaxNode Root);
+
+    /// <summary>
+    /// The options of the classes declared in inactive text, by simple name: the options of the first options
+    /// interface each declaration names, <see langword="null"/> for a declaration that names none.
+    /// </summary>
+    private sealed class InactiveDeclarations(IReadOnlyDictionary<string, List<OptionsKind?>> byName)
+    {
+        /// <summary>
+        /// Whether a class <paramref name="name"/> is declared in inactive text, and the options it configures
+        /// (the first known among its declarations).
+        /// </summary>
+        public (bool Declared, OptionsKind? Options) Of(string name) =>
+            byName.TryGetValue(name, out var options) ? (true, options.FirstOrDefault(o => o != null)) : (false, null);
+    }
+
     /// <summary>Scans the compiled sources of <paramref name="context"/>.</summary>
     public static InactiveBranchScan Scan(SourceAnalysisContext context)
     {
@@ -80,50 +108,86 @@ internal static class InactiveBranchScanner
             return InactiveBranchScan.None;
 
         var compilation = result.Compilation;
-        var calls = new List<InactiveCall>();
+        var fragments = result.SyntaxTrees.SelectMany(Fragments).ToList();
+        var declarations = DeclarationsOf(fragments);
+        var calls = fragments.SelectMany(fragment => CallsIn(fragment, compilation, declarations)).ToList();
+
         var activeClasses = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tree in result.SyntaxTrees)
         {
-            var root = tree.GetRoot();
-            foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            var model = compilation.GetSemanticModel(tree);
+            foreach (var invocation in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
             {
-                if (RegisteredClass(invocation, compilation) is { Class: { } registered })
+                if (Registration(invocation, type => Bound(model, type), declarations) is { Class: { } registered })
                     activeClasses.Add(registered);
-            }
-
-            foreach (var trivia in root.DescendantTrivia())
-            {
-                if (trivia.IsKind(SyntaxKind.DisabledTextTrivia))
-                    calls.AddRange(CallsIn(trivia, tree, compilation));
             }
         }
 
         var symbolsKnown = record.PreprocessorSymbols != null;
-        var insideDirective = !symbolsKnown && (calls.Count > 0 || result.SyntaxTrees.Any(tree => ActiveCallInsideDirective(tree, compilation)));
+        var insideDirective = !symbolsKnown && (calls.Count > 0 || result.SyntaxTrees.Any(tree => ActiveCallInsideDirective(tree, compilation, declarations)));
         return new InactiveBranchScan(symbolsKnown, calls, insideDirective, activeClasses);
     }
 
-    /// <summary>The configuration calls of the inactive text <paramref name="trivia"/>, parsed as C#.</summary>
-    private static IEnumerable<InactiveCall> CallsIn(SyntaxTrivia trivia, SyntaxTree tree, CSharpCompilation compilation)
+    /// <summary>The inactive text of <paramref name="tree"/>, each trivia parsed as C#.</summary>
+    private static IEnumerable<Fragment> Fragments(SyntaxTree tree)
     {
         // The text holds no directive (each one is its own trivia), so the symbols do not matter to it.
         var options = (tree.Options as CSharpParseOptions ?? CSharpParseOptions.Default).WithKind(SourceCodeKind.Regular);
-        var fragment = CSharpSyntaxTree.ParseText(trivia.ToFullString(), options);
-        foreach (var invocation in fragment.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+        foreach (var trivia in tree.GetRoot().DescendantTrivia())
         {
-            var position = trivia.FullSpan.Start + NameOf(invocation).SpanStart;
+            if (trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                yield return new Fragment(tree, trivia, CSharpSyntaxTree.ParseText(trivia.ToFullString(), options).GetRoot());
+        }
+    }
+
+    /// <summary>The classes declared in the inactive text and the options interfaces they name.</summary>
+    private static InactiveDeclarations DeclarationsOf(IEnumerable<Fragment> fragments)
+    {
+        var byName = new Dictionary<string, List<OptionsKind?>>(StringComparer.Ordinal);
+        foreach (var type in fragments.SelectMany(f => f.Root.DescendantNodes().OfType<TypeDeclarationSyntax>()))
+        {
+            var options = type.BaseList?.Types
+                .Select(t => ConfigurationSurface.OptionsInterfaceOf(t.Type))
+                .FirstOrDefault(shape => shape != null)?.Options;
+            if (!byName.TryGetValue(type.Identifier.Text, out var list))
+                byName[type.Identifier.Text] = list = [];
+            list.Add(options);
+        }
+        return new InactiveDeclarations(byName);
+    }
+
+    /// <summary>The configuration calls of the inactive text of <paramref name="fragment"/>.</summary>
+    private static IEnumerable<InactiveCall> CallsIn(Fragment fragment, CSharpCompilation compilation, InactiveDeclarations declarations)
+    {
+        // A type of the inactive text is bound where the branch stands, with the usings and the namespace there.
+        var model = compilation.GetSemanticModel(fragment.Tree);
+        var at = fragment.Trivia.SpanStart;
+        INamedTypeSymbol? Bind(TypeSyntax type) =>
+            model.GetSpeculativeTypeInfo(at, type, SpeculativeBindingOption.BindAsTypeOrNamespace).Type is INamedTypeSymbol named
+            && named is not IErrorTypeSymbol
+                ? named
+                : null;
+
+        foreach (var invocation in fragment.Root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            var position = fragment.Trivia.FullSpan.Start + NameOf(invocation).SpanStart;
             if (ConfigurationNodes.CallNode(invocation, model: null) is { } node)
             {
                 if (AreaOfCall(node.Name, invocation) is { } area)
-                    yield return new InactiveCall(tree, position, node.Name, area, node.Package, RegisteredClass: null);
+                    yield return new InactiveCall(fragment.Tree, position, node.Name, area, node.Package, RegisteredClass: null);
             }
-            else if (RegisteredClass(invocation, compilation) is { } registration)
+            else if (Registration(invocation, Bind, declarations) is { } registration)
             {
-                yield return new InactiveCall(tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
-                    ConfigurationSurface.AreasOf(registration.Options)[0], ConfigurationNodes.PackageOfOptions(registration.Options), registration.Class);
+                yield return new InactiveCall(fragment.Tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
+                    registration.Options is { } options ? ConfigurationSurface.AreasOf(options)[0] : null,
+                    ConfigurationNodes.PackageOfOptions(registration.Options), registration.Class);
             }
         }
     }
+
+    /// <summary>The type <paramref name="type"/> of a compiled tree binds to, if any.</summary>
+    private static INamedTypeSymbol? Bound(SemanticModel model, TypeSyntax type) =>
+        model.GetSymbolInfo(type).Symbol is INamedTypeSymbol named && named is not IErrorTypeSymbol ? named : null;
 
     /// <summary>The name of the called method: where a warning of a call stands.</summary>
     private static SyntaxNode NameOf(InvocationExpressionSyntax invocation) => invocation.Expression switch
@@ -146,12 +210,18 @@ internal static class InactiveBranchScanner
     }
 
     /// <summary>
-    /// The options and the class a registration of an options class names by its syntax:
-    /// <c>ConfigureOptions&lt;T&gt;</c> (the options of <c>T</c>, found by the interfaces of its declaration in the
-    /// compilation) or <c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of an options interface of
-    /// the document (the class is the second type argument, when there is one).
+    /// The registration of an options class <paramref name="invocation"/> is, by its syntax, with the options
+    /// it configures (<see langword="null"/>: not known) and the simple name of its class:
+    /// <list type="bullet">
+    /// <item><c>ConfigureOptions&lt;T&gt;</c> — <c>T</c> bound by <paramref name="bind"/> configures the options of
+    /// the interfaces it implements (none of the document: not a registration of an options class); not bound,
+    /// those of its declaration in the inactive text; declared nowhere, options not known;</item>
+    /// <item><c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of an options interface of the document —
+    /// its options, and the class of the second type argument, when there is one.</item>
+    /// </list>
     /// </summary>
-    private static (OptionsKind Options, string? Class)? RegisteredClass(InvocationExpressionSyntax invocation, CSharpCompilation compilation)
+    private static (OptionsKind? Options, string? Class)? Registration(
+        InvocationExpressionSyntax invocation, Func<TypeSyntax, INamedTypeSymbol?> bind, InactiveDeclarations declarations)
     {
         var generic = invocation.Expression switch
         {
@@ -168,7 +238,16 @@ internal static class InactiveBranchScanner
         if (name == ConfigureOptions && arguments is [var type])
         {
             var className = SimpleName(type);
-            return className != null && OptionsOfClass(className, compilation) is { } options ? (options, className) : null;
+            if (bind(type) is { } bound)
+            {
+                var options = bound.AllInterfaces
+                    .Select(ConfigurationSurface.OptionsInterfaceOfSymbol)
+                    .FirstOrDefault(shape => shape != null)?.Options;
+                return options is { } known ? (known, className) : null;
+            }
+
+            var (declared, declaredOptions) = className != null ? declarations.Of(className) : (false, null);
+            return declared && declaredOptions == null ? null : (declaredOptions, className);
         }
 
         if (ServiceRegistrations.Contains(name, StringComparer.Ordinal)
@@ -187,22 +266,22 @@ internal static class InactiveBranchScanner
         _ => null,
     };
 
-    /// <summary>The options a class of the compilation named <paramref name="className"/> configures, by its interfaces.</summary>
-    private static OptionsKind? OptionsOfClass(string className, CSharpCompilation compilation) =>
-        compilation.GetSymbolsWithName(className, SymbolFilter.Type)
-            .OfType<INamedTypeSymbol>()
-            .SelectMany(type => type.AllInterfaces)
-            .Select(ConfigurationSurface.OptionsInterfaceOfSymbol)
-            .FirstOrDefault(shape => shape != null)?.Options;
-
-    /// <summary>Whether a configuration call of the read text of <paramref name="tree"/> stands inside an <c>#if</c> … <c>#endif</c>.</summary>
-    private static bool ActiveCallInsideDirective(SyntaxTree tree, CSharpCompilation compilation)
+    /// <summary>
+    /// Whether a configuration call of the read text of <paramref name="tree"/> — a listed call or a
+    /// registration of an options class — has its name inside an <c>#if</c> … <c>#endif</c>.
+    /// </summary>
+    private static bool ActiveCallInsideDirective(SyntaxTree tree, CSharpCompilation compilation, InactiveDeclarations declarations)
     {
-        var regions = ConditionalRegions(tree.GetRoot());
+        var root = tree.GetRoot();
+        var regions = ConditionalRegions(root);
         if (regions.Count == 0)
             return false;
-        return ConfigurationNodes.Of(tree, compilation)
-            .Any(node => node.Node is InvocationExpressionSyntax && regions.Any(region => region.Contains(node.Node.SpanStart)));
+
+        var model = compilation.GetSemanticModel(tree);
+        return root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Any(invocation => regions.Any(region => region.Contains(NameOf(invocation).SpanStart))
+                               && (ConfigurationNodes.CallNode(invocation, model) != null
+                                   || Registration(invocation, type => Bound(model, type), declarations) != null));
     }
 
     /// <summary>The spans from each <c>#if</c> to its <c>#endif</c> (to the end of the text when it has none).</summary>
