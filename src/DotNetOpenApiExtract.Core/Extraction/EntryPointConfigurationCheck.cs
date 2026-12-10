@@ -36,7 +36,8 @@ namespace DotNetOpenApiExtract.Core.Extraction;
 /// warning of US-7 instead (<see cref="InactiveBranchScanner"/>); so does an options class registered in such
 /// branches and referenced nowhere in the compiled code outside its declaration. The check of a package whose
 /// configuration the build left out that way is not given, unless it has an active candidate of its own: a call
-/// of the entry point named after the package, or a call of the package the walk did not reach.
+/// of the entry point named after the package that is not a method of the project, or a call of the package the
+/// walk did not reach.
 /// </para>
 /// <para>
 /// When the PDB matches several sets of files equally well, the configuration is not read at all and no
@@ -73,7 +74,7 @@ internal static class EntryPointConfigurationCheck
             Deliver(onDiagnostic, context, node);
         }
 
-        PackageCheck(context, assembly, entryPoint, nodes, unreached, onDiagnostic);
+        PackageCheck(context, compilation, assembly, entryPoint, nodes, unreached, onDiagnostic);
     }
 
     // =========================================================================
@@ -116,7 +117,7 @@ internal static class EntryPointConfigurationCheck
     /// the API explorer does not count.
     /// </summary>
     private static void PackageCheck(
-        SourceAnalysisContext context, Assembly assembly, SyntaxNode entryPoint,
+        SourceAnalysisContext context, SourceCompilationResult compilation, Assembly assembly, SyntaxNode entryPoint,
         IReadOnlyList<ConfigurationNode> nodes, IReadOnlyList<ConfigurationNode> unreached, Action<ExtractionDiagnostic> onDiagnostic)
     {
         var packages = assembly.GetReferencedAssemblies()
@@ -143,9 +144,10 @@ internal static class EntryPointConfigurationCheck
 
             // The configuration of this package the build left out by its symbols has the warning of US-7 — the same
             // registration, when the check has no active candidate of its own: no call of the entry point named after
-            // the package (the place is the entry point itself) and no call of the package the walk did not reach.
+            // the package other than of a method of the project (the walk enters it, its body is read), and no call of
+            // the package the walk did not reach.
             if (context.InactiveBranches is { SymbolsKnown: true } scan && scan.Calls.Any(c => c.Package == package)
-                && place == entryPoint && !HasUnreachedCall(context, package, nodes, unreached))
+                && (place == entryPoint || IsMethodOfTheProject(compilation, place)) && !HasUnreachedCall(context, package, nodes, unreached))
                 continue;
 
             // A node of this package with its own warning of US-8 at the place says it already: the check of this
@@ -186,6 +188,12 @@ internal static class EntryPointConfigurationCheck
                                    && ConfigurationNodes.PackageOfCall(name) == package
                                    && !context.Trace.IsReached(invocation));
     }
+
+    /// <summary>Whether <paramref name="node"/> is a call of a method declared in the sources of the project.</summary>
+    private static bool IsMethodOfTheProject(SourceCompilationResult compilation, SyntaxNode node) =>
+        node is InvocationExpressionSyntax invocation
+        && compilation.Compilation.GetSemanticModel(invocation.SyntaxTree).GetSymbolInfo(invocation).Symbol is IMethodSymbol method
+        && ConfigurationSurface.IsDeclaredInSource(method);
 
     /// <summary>
     /// Whether the walk reached <c>AddSwaggerGen()</c> / <c>AddOpenApi()</c> without arguments — not a

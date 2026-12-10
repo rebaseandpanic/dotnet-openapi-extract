@@ -993,4 +993,46 @@ public sealed class PreprocessorBranchTests
         if (place != null)
             package.SourceLocation.Should().Be(place);
     }
+
+    /// <summary>A call of the entry point, and the method of the project it calls, appended to BranchOptions.cs.</summary>
+    public static TheoryData<string, string> ProjectMethodsWithTheOnlyRegistrationInAnInactiveBranch => new()
+    {
+        // the example of the review: an extension of the project the walk enters
+        { "builder.Services.AddApiSwagger();", """
+            public static class SwaggerSetup
+            {
+                public static IServiceCollection AddApiSwagger(this IServiceCollection services)
+                {
+            #if SYMBOL
+                    services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Symbol", Version = "1.0" }));
+            #endif
+                    return services;
+                }
+            }
+            """ },
+        // a static method of the project
+        { "SwaggerSetup.RegisterSwagger(builder.Services);", """
+            public static class SwaggerSetup
+            {
+                public static void RegisterSwagger(IServiceCollection services)
+                {
+            #if SYMBOL
+                    services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = "Symbol", Version = "1.0" }));
+            #endif
+                }
+            }
+            """ },
+    };
+
+    [Theory]
+    [MemberData(nameof(ProjectMethodsWithTheOnlyRegistrationInAnInactiveBranch))]
+    public void ProjectMethodWhoseOnlyRegistrationIsInAnInactiveBranch_IsNotACandidateOfThePackageCheck(string call, string declarations)
+    {
+        var program = "using PreprocessorNoneApi;\n\nvar builder = WebApplication.CreateBuilder(args);\n\n" + call + "\n\nvar app = builder.Build();\napp.Run();\n";
+        var diagnostics = DiagnosticsWithProgram("none", program, "\n" + declarations + "\n");
+
+        OfCode(diagnostics, Inactive).Should().Contain(d => d.SourceLocation!.StartsWith("BranchOptions.cs:", StringComparison.Ordinal)
+                                                         && d.Subjects.SequenceEqual(new[] { "AddSwaggerGen" }));
+        OfCode(diagnostics, NotReached).Should().NotContain(d => d.Subjects.Contains("Swashbuckle.AspNetCore.SwaggerGen"));
+    }
 }
