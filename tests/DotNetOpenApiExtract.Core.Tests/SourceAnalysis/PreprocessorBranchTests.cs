@@ -663,6 +663,158 @@ public sealed class PreprocessorBranchTests
           var app = builder.Build();
           app.Run();
           """, 4, "Configure", "json" },
+        // the class declared in the branch, a class of its name without options in the other (the example of the
+        // review); a class of its name in an imported namespace
+        { """
+          using Microsoft.Extensions.Options;
+
+          var builder = WebApplication.CreateBuilder(args);
+          _ = BuildJsonOptions.Mode;
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<BuildJsonOptions>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          public sealed class BuildJsonOptions : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+          {
+              public const string Mode = "special";
+              public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) { }
+          }
+          #else
+          public sealed class BuildJsonOptions
+          {
+              public const string Mode = "default";
+          }
+          #endif
+          """, 7, "ConfigureOptions", "json" },
+        { """
+          using Microsoft.Extensions.Options;
+          using Tools;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<Setup>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          sealed class Setup : IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>
+          {
+              public void Configure(Microsoft.AspNetCore.Http.Json.JsonOptions o) { }
+          }
+          #endif
+
+          namespace Tools
+          {
+              public sealed class Setup { }
+          }
+          """, 7, "ConfigureOptions", "json" },
+        // the class of the inactive text by its qualified name (the example of the review); a simple name two
+        // classes of different options answer: no known area
+        { """
+          using Microsoft.Extensions.Options;
+          using Swashbuckle.AspNetCore.SwaggerGen;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<HttpOnly.Setup>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          namespace SwaggerOnly
+          {
+              sealed class Setup : IConfigureOptions<SwaggerGenOptions>
+              {
+                  public void Configure(SwaggerGenOptions c) { }
+              }
+          }
+
+          namespace HttpOnly
+          {
+              sealed class Setup : IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>
+              {
+                  public void Configure(Microsoft.AspNetCore.Http.Json.JsonOptions o) { }
+              }
+          }
+          #endif
+          """, 7, "ConfigureOptions", "json" },
+        { """
+          using Microsoft.Extensions.Options;
+          using Swashbuckle.AspNetCore.SwaggerGen;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<Setup>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          namespace SwaggerOnly
+          {
+              sealed class Setup : IConfigureOptions<SwaggerGenOptions>
+              {
+                  public void Configure(SwaggerGenOptions c) { }
+              }
+          }
+
+          namespace HttpOnly
+          {
+              sealed class Setup : IConfigureOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>
+              {
+                  public void Configure(Microsoft.AspNetCore.Http.Json.JsonOptions o) { }
+              }
+          }
+          #endif
+          """, 7, "ConfigureOptions", "" },
+        // the class of the inactive text written as a verbatim identifier
+        { """
+          using Microsoft.Extensions.Options;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<SymbolOnlyVerbatim>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          sealed class @SymbolOnlyVerbatim : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+          {
+              public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) { }
+          }
+          #endif
+          """, 6, "ConfigureOptions", "json" },
+        // the class of the inactive text derives from a base class the compilation does not bind: options not known
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.ConfigureOptions<DebugSetup>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          sealed class DebugSetup : ExternalSetupBase { }
+          #endif
+          """, 4, "ConfigureOptions", "" },
     };
 
     [Theory]
@@ -761,6 +913,39 @@ public sealed class PreprocessorBranchTests
         OfCode(diagnostics, Inactive).Should().ContainSingle(d => d.SourceLocation == "Program.cs:7");
         var notReached = OfCode(diagnostics, NotReached).Where(d => d.Subjects.SequenceEqual(new[] { "BranchSwaggerOptions" })).ToList();
         notReached.Should().ContainSingle().Which.SourceLocation.Should().Be("BranchOptions.cs:8");
+    }
+
+    [Fact]
+    public void ClassOfTheInactiveBranchDerivedFromAnActiveOptionsClass_IsARegistrationOfItsOptions()
+    {
+        // The base class is registered only through the class of the inactive branch: US-7, no US-8 of its own.
+        var diagnostics = DiagnosticsWithProgram("none", """
+            using Microsoft.Extensions.Options;
+
+            var builder = WebApplication.CreateBuilder(args);
+
+            #if SYMBOL
+            builder.Services.ConfigureOptions<DebugJsonSetup>();
+            #endif
+
+            var app = builder.Build();
+            app.Run();
+
+            abstract class JsonSetupBase : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+            {
+                public virtual void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) { }
+            }
+
+            #if SYMBOL
+            sealed class DebugJsonSetup : JsonSetupBase { }
+            #endif
+            """);
+
+        var warning = OfCode(diagnostics, Inactive).Should().ContainSingle().Subject;
+        warning.SourceLocation.Should().Be("Program.cs:6");
+        warning.Subjects.Should().Equal("ConfigureOptions");
+        warning.Feature.Should().Be("json");
+        OfCode(diagnostics, NotReached).Should().NotContain(d => d.Subjects.Contains("JsonSetupBase"));
     }
 
     // ── The package check yields to US-7 only without an active candidate ───

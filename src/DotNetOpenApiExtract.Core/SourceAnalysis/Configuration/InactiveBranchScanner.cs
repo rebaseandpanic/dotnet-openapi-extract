@@ -10,7 +10,7 @@ namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 /// <c>#if</c> / <c>#elif</c> / <c>#else</c> that the compiled sources do not take: the tree it is in, the
 /// position of its name in that tree, its name, its area (<see langword="null"/> for a registration of a class
 /// whose options are not known), the package it configures and, for a registration of an options class the
-/// compilation binds, that class.
+/// compilation binds, the class of the compilation whose configuration it runs.
 /// </summary>
 internal sealed record InactiveCall(SyntaxTree Tree, int Position, string Name, ConfigurationArea? Area, string? Package, INamedTypeSymbol? RegisteredClass);
 
@@ -73,10 +73,12 @@ internal sealed class InactiveBranchScan
 /// <para>
 /// With the symbols known, the inactive text gives the listed calls of US-8 and the registrations of options
 /// classes (<c>ConfigureOptions&lt;T&gt;</c>, <c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of an
-/// options interface). A call stands where its name stands, not where its receiver starts. The class of
-/// <c>ConfigureOptions&lt;T&gt;</c> is bound in the compilation at the place of the branch, else looked for among
-/// the declarations of the inactive text; found nowhere, the call is still a registration of an options class,
-/// of options not known.
+/// options interface). A call stands where its name stands, not where its receiver starts. A type the inactive
+/// text writes is bound in the compilation at the place of the branch, with the usings and the namespace there,
+/// and looked for among the classes the inactive text declares, by its qualified name: when the two disagree, or
+/// several classes answer, the registration has the options all of them agree on (else options not known) and no
+/// class of the compilation — the owner is not proved. Found nowhere, the call is still a registration of an
+/// options class, of options not known.
 /// </para>
 /// <para>
 /// Without a record the trees are parsed without symbols, as before, and no call is said to be inactive. The
@@ -98,18 +100,10 @@ internal static class InactiveBranchScanner
     private sealed record Fragment(SyntaxTree Tree, SyntaxTrivia Trivia, SyntaxNode Root);
 
     /// <summary>
-    /// The options of the classes declared in inactive text, by simple name: the options of the first options
-    /// interface each declaration names, <see langword="null"/> for a declaration that names none.
+    /// What a class configures: its options (<see langword="null"/>: an options class of options not known) and the
+    /// class of the compilation whose configuration it runs (<see langword="null"/>: none proved).
     /// </summary>
-    private sealed class InactiveDeclarations(IReadOnlyDictionary<string, List<OptionsKind?>> byName)
-    {
-        /// <summary>
-        /// Whether a class <paramref name="name"/> is declared in inactive text, and the options it configures
-        /// (the first known among its declarations).
-        /// </summary>
-        public (bool Declared, OptionsKind? Options) Of(string name) =>
-            byName.TryGetValue(name, out var options) ? (true, options.FirstOrDefault(o => o != null)) : (false, null);
-    }
+    private sealed record OptionsClass(OptionsKind? Options, INamedTypeSymbol? Class);
 
     /// <summary>Scans the compiled sources of <paramref name="context"/>.</summary>
     public static InactiveBranchScan Scan(SourceAnalysisContext context)
@@ -125,8 +119,8 @@ internal static class InactiveBranchScanner
             return new InactiveBranchScan(symbolsKnown: false, [], mayDepend, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
         }
 
-        var declarations = DeclarationsOf(fragments);
-        var calls = fragments.SelectMany(fragment => CallsIn(fragment, compilation, declarations)).ToList();
+        var declarations = new InactiveDeclarations(fragments, compilation);
+        var calls = fragments.SelectMany(fragment => CallsIn(fragment, declarations)).ToList();
         return new InactiveBranchScan(symbolsKnown: true, calls, mayDependOnSymbols: false, ClassesOnlyInInactiveBranches(calls, result.SyntaxTrees, compilation));
     }
 
@@ -252,34 +246,10 @@ internal static class InactiveBranchScanner
     // Symbols known
     // =========================================================================
 
-    /// <summary>The classes declared in the inactive text and the options interfaces they name.</summary>
-    private static InactiveDeclarations DeclarationsOf(IEnumerable<Fragment> fragments)
-    {
-        var byName = new Dictionary<string, List<OptionsKind?>>(StringComparer.Ordinal);
-        foreach (var type in fragments.SelectMany(f => f.Root.DescendantNodes().OfType<TypeDeclarationSyntax>()))
-        {
-            var options = type.BaseList?.Types
-                .Select(t => ConfigurationSurface.OptionsInterfaceOf(t.Type))
-                .FirstOrDefault(shape => shape != null)?.Options;
-            if (!byName.TryGetValue(type.Identifier.Text, out var list))
-                byName[type.Identifier.Text] = list = [];
-            list.Add(options);
-        }
-        return new InactiveDeclarations(byName);
-    }
-
     /// <summary>The configuration calls of the inactive text of <paramref name="fragment"/>.</summary>
-    private static IEnumerable<InactiveCall> CallsIn(Fragment fragment, CSharpCompilation compilation, InactiveDeclarations declarations)
+    private static IEnumerable<InactiveCall> CallsIn(Fragment fragment, InactiveDeclarations declarations)
     {
-        // A type of the inactive text is bound where the branch stands, with the usings and the namespace there.
-        var model = compilation.GetSemanticModel(fragment.Tree);
-        var at = fragment.Trivia.SpanStart;
-        INamedTypeSymbol? Bind(TypeSyntax type) =>
-            model.GetSpeculativeTypeInfo(at, type, SpeculativeBindingOption.BindAsTypeOrNamespace).Type is INamedTypeSymbol named
-            && named is not IErrorTypeSymbol
-                ? named
-                : null;
-
+        var bind = declarations.BinderAt(fragment);
         foreach (var invocation in fragment.Root.DescendantNodes().OfType<InvocationExpressionSyntax>())
         {
             var position = fragment.Trivia.FullSpan.Start + NameOf(invocation).SpanStart;
@@ -288,12 +258,12 @@ internal static class InactiveBranchScanner
                 if (AreaOfCall(node.Name, invocation) is { } area)
                     yield return new InactiveCall(fragment.Tree, position, node.Name, area, node.Package, RegisteredClass: null);
             }
-            else if (TypedOptions(invocation, Bind) is { } options)
+            else if (TypedOptions(invocation, bind) is { } options)
             {
                 yield return new InactiveCall(fragment.Tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
                     ConfigurationSurface.AreasOf(options)[0], ConfigurationNodes.PackageOfOptions(options), RegisteredClass: null);
             }
-            else if (Registration(invocation, Bind, declarations) is { } registration)
+            else if (Registration(invocation, bind, declarations) is { } registration)
             {
                 yield return new InactiveCall(fragment.Tree, position, ConfigurationSurface.MethodName(invocation.Expression)!,
                     registration.Options is { } known ? ConfigurationSurface.AreasOf(known)[0] : null,
@@ -371,45 +341,56 @@ internal static class InactiveBranchScanner
     }
 
     /// <summary>
-    /// The registration of an options class <paramref name="invocation"/> is, by its syntax, with the options
-    /// it configures (<see langword="null"/>: not known) and its class (<see langword="null"/>: not bound in the
-    /// compilation):
+    /// The registration of an options class <paramref name="invocation"/> is, by its syntax, with the options it
+    /// configures and the class of the compilation whose configuration it runs:
     /// <list type="bullet">
-    /// <item><c>ConfigureOptions&lt;T&gt;</c> — <c>T</c> bound by <paramref name="bind"/> configures the options of
-    /// the interfaces it implements (none of the document: not a registration of an options class); not bound,
-    /// those of its declaration in the inactive text; declared nowhere, options not known;</item>
+    /// <item><c>ConfigureOptions&lt;T&gt;</c> — the options of the classes <c>T</c> may be: the class it binds to at the
+    /// place of the branch and the classes of the inactive text of its qualified name; none of them an options
+    /// class: not a registration; found nowhere: options not known;</item>
     /// <item><c>AddTransient</c> / <c>AddSingleton</c> / <c>AddScoped</c> of an options interface of the document —
-    /// its options, and the class of the second type argument, when there is one.</item>
+    /// its options, and the class of the second type argument, when one is bound and the inactive text declares no
+    /// class of its name.</item>
     /// </list>
     /// </summary>
-    private static (OptionsKind? Options, INamedTypeSymbol? Class)? Registration(
+    private static OptionsClass? Registration(
         InvocationExpressionSyntax invocation, Func<TypeSyntax, INamedTypeSymbol?> bind, InactiveDeclarations declarations)
     {
         if (GenericNameOf(invocation) is not { } generic)
             return null;
 
-        var name = generic.Identifier.Text;
+        var name = generic.Identifier.ValueText;
         var arguments = generic.TypeArgumentList.Arguments;
         if (name == ConfigureOptions && arguments is [var type])
         {
+            List<OptionsClass?> alternatives = [.. declarations.Of(type)];
             if (bind(type) is { } bound)
-            {
-                var options = bound.AllInterfaces
-                    .Select(ConfigurationSurface.OptionsInterfaceOfSymbol)
-                    .FirstOrDefault(shape => shape != null)?.Options;
-                return options is { } known ? (known, bound) : null;
-            }
-
-            var (declared, declaredOptions) = SimpleName(type) is { } className ? declarations.Of(className) : (false, null);
-            return declared && declaredOptions == null ? null : (declaredOptions, null);
+                alternatives.Add(OptionsOfClass(bound) is { } options ? new OptionsClass(options, bound.OriginalDefinition) : null);
+            return alternatives.Count == 0 ? new OptionsClass(null, null) : Agreed(alternatives);
         }
 
-        if (ServiceRegistrations.Contains(name, StringComparer.Ordinal)
-            && arguments.Count is 1 or 2
-            && ConfigurationSurface.OptionsInterfaceOf(arguments[0]) is { } shape)
-            return (shape.Options, arguments.Count == 2 ? bind(arguments[1]) : null);
+        if (ServiceRegistrations.Contains(name, StringComparer.Ordinal) && arguments.Count is 1 or 2
+            && (ConfigurationSurface.OptionsInterfaceOf(arguments[0])?.Options
+                ?? (bind(arguments[0]) is { } service ? ConfigurationSurface.OptionsInterfaceOfSymbol(service)?.Options : null)) is { } registered)
+        {
+            var implementation = arguments.Count == 2 && declarations.Of(arguments[1]).Count == 0 ? bind(arguments[1])?.OriginalDefinition : null;
+            return new OptionsClass(registered, implementation);
+        }
 
         return null;
+    }
+
+    /// <summary>
+    /// What the classes a written type may name agree on: none an options class — not a registration; else the
+    /// options all the options classes among them configure (they differ: not known), and the class of the
+    /// compilation only when one class alone answers.
+    /// </summary>
+    private static OptionsClass? Agreed(IReadOnlyList<OptionsClass?> alternatives)
+    {
+        var classes = alternatives.OfType<OptionsClass>().ToList();
+        if (classes.Count == 0)
+            return null;
+        var options = classes.Select(c => c.Options).Distinct().ToList();
+        return new OptionsClass(options is [var agreed] ? agreed : null, alternatives.Count == 1 ? classes[0].Class : null);
     }
 
     /// <summary>The options of the document a bound class or interface configures, by the options interfaces it implements.</summary>
@@ -418,11 +399,128 @@ internal static class InactiveBranchScanner
             .Select(ConfigurationSurface.OptionsInterfaceOfSymbol)
             .FirstOrDefault(shape => shape != null)?.Options;
 
-    private static string? SimpleName(TypeSyntax type) => type switch
+    /// <summary>
+    /// The classes declared in the inactive text, by their qualified names: the namespaces and types around the
+    /// branch in its tree, then those around the declaration in the branch.
+    /// </summary>
+    private sealed class InactiveDeclarations
     {
-        SimpleNameSyntax simple => simple.Identifier.Text,
-        QualifiedNameSyntax qualified => qualified.Right.Identifier.Text,
-        AliasQualifiedNameSyntax aliased => aliased.Name.Identifier.Text,
+        private sealed record Declaration(string[] Path, Fragment Fragment, TypeDeclarationSyntax Type);
+
+        private readonly ILookup<string, Declaration> _byName;
+        private readonly CSharpCompilation _compilation;
+        private readonly Dictionary<SyntaxTree, SemanticModel> _models = [];
+        private readonly Dictionary<TypeDeclarationSyntax, OptionsClass?> _options = [];
+
+        public InactiveDeclarations(IEnumerable<Fragment> fragments, CSharpCompilation compilation)
+        {
+            _compilation = compilation;
+            _byName = fragments
+                .SelectMany(fragment =>
+                {
+                    var around = ContainersAround(fragment);
+                    return fragment.Root.DescendantNodes().OfType<TypeDeclarationSyntax>()
+                        .Select(type => new Declaration([.. around, .. Containers(type.Parent), type.Identifier.ValueText], fragment, type));
+                })
+                .ToLookup(declaration => declaration.Path[^1], StringComparer.Ordinal);
+        }
+
+        /// <summary>Binds a type written in <paramref name="fragment"/> where the branch stands, with the usings and the namespace there.</summary>
+        public Func<TypeSyntax, INamedTypeSymbol?> BinderAt(Fragment fragment)
+        {
+            if (!_models.TryGetValue(fragment.Tree, out var model))
+                _models[fragment.Tree] = model = _compilation.GetSemanticModel(fragment.Tree);
+            var at = fragment.Trivia.SpanStart;
+            return type => model.GetSpeculativeTypeInfo(at, type, SpeculativeBindingOption.BindAsTypeOrNamespace).Type switch
+            {
+                INamedTypeSymbol named and not IErrorTypeSymbol => named,
+                _ => null,
+            };
+        }
+
+        /// <summary>
+        /// What each class of the inactive text <paramref name="written"/> may name configures (<see langword="null"/>:
+        /// not an options class): the classes whose qualified names end with the written one.
+        /// </summary>
+        public IReadOnlyList<OptionsClass?> Of(TypeSyntax written)
+        {
+            if (Segments(written) is not { Count: > 0 } segments)
+                return [];
+            return _byName[segments[^1]]
+                .Where(declaration => declaration.Path.Length >= segments.Count && declaration.Path[^segments.Count..].SequenceEqual(segments))
+                .Select(OptionsOf)
+                .ToList();
+        }
+
+        /// <summary>
+        /// What a class of the inactive text configures: the options interface its base list names; else the options
+        /// of a base it derives from, bound at the place of its branch (that base is the class whose configuration
+        /// runs); else, with a base not bound, options not known; else it is not an options class.
+        /// </summary>
+        private OptionsClass? OptionsOf(Declaration declaration)
+        {
+            if (_options.TryGetValue(declaration.Type, out var known))
+                return known;
+
+            OptionsClass? found = null;
+            var bases = declaration.Type.BaseList?.Types.Select(t => t.Type).ToList() ?? [];
+            if (bases.Select(ConfigurationSurface.OptionsInterfaceOf).FirstOrDefault(shape => shape != null) is { } shape)
+                found = new OptionsClass(shape.Options, null);
+            else
+            {
+                var bind = BinderAt(declaration.Fragment);
+                var unbound = false;
+                foreach (var type in bases)
+                {
+                    if (bind(type) is not { } bound)
+                        unbound = true;
+                    else if (OptionsOfClass(bound) is { } options)
+                    {
+                        found = new OptionsClass(options, bound.TypeKind == TypeKind.Class ? bound.OriginalDefinition : null);
+                        break;
+                    }
+                }
+                if (found == null && unbound)
+                    found = new OptionsClass(null, null);
+            }
+
+            _options[declaration.Type] = found;
+            return found;
+        }
+
+        /// <summary>The namespaces and types around the branch of <paramref name="fragment"/> in its tree, outermost first.</summary>
+        private static List<string> ContainersAround(Fragment fragment)
+        {
+            var at = fragment.Trivia.SpanStart;
+            var around = fragment.Trivia.Token.Parent?.AncestorsAndSelf().Where(node => node.Span.Contains(at)).ToList() ?? [];
+            var names = Containers(around.FirstOrDefault()).ToList();
+
+            // After the last member of a file-scoped namespace the branch is trivia of the end of the file.
+            if (!around.Any(node => node is BaseNamespaceDeclarationSyntax)
+                && fragment.Tree.GetRoot() is CompilationUnitSyntax { Members: var members }
+                && members.OfType<FileScopedNamespaceDeclarationSyntax>().FirstOrDefault(ns => ns.SpanStart < at) is { } fileScoped)
+                names.InsertRange(0, Segments(fileScoped.Name) ?? []);
+            return names;
+        }
+
+        /// <summary>The names of the namespaces and types around <paramref name="node"/> and of itself, outermost first.</summary>
+        private static IEnumerable<string> Containers(SyntaxNode? node) =>
+            node == null ? [] : node.AncestorsAndSelf().Reverse().SelectMany(NamesOf);
+
+        private static IEnumerable<string> NamesOf(SyntaxNode node) => node switch
+        {
+            BaseNamespaceDeclarationSyntax ns => Segments(ns.Name) ?? [],
+            BaseTypeDeclarationSyntax type => [type.Identifier.ValueText],
+            _ => [],
+        };
+    }
+
+    /// <summary>The identifiers of a written name, as the compiler reads them (<c>@Setup</c> is <c>Setup</c>); an alias qualifier is left out.</summary>
+    private static List<string>? Segments(TypeSyntax type) => type switch
+    {
+        QualifiedNameSyntax qualified => Segments(qualified.Left) is { } left ? [.. left, qualified.Right.Identifier.ValueText] : null,
+        AliasQualifiedNameSyntax aliased => [aliased.Name.Identifier.ValueText],
+        SimpleNameSyntax simple => [simple.Identifier.ValueText],
         _ => null,
     };
 
