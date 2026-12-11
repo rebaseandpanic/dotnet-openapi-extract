@@ -17,8 +17,8 @@ public static class ExtractionDiagnosticCodes
     /// <summary>
     /// The portable PDB of the assembly matches several sets of files under the source root equally well
     /// — a document <c>…/Api/Program.cs</c> matches both <c>Api/Program.cs</c> and a root
-    /// <c>Program.cs</c> — and the checksums it records do not single out one of them. Program.cs is not
-    /// read: its configuration is missing from the document. Subjects: the files of the matches, relative
+    /// <c>Program.cs</c> — and the checksums it records do not single out one of them. No source is
+    /// read: the configuration is missing from the document. Subjects: the files of the matches, relative
     /// to the source root.
     /// </summary>
     public const string SourceCompiledFilesAmbiguous = "source.compiled-files-ambiguous";
@@ -68,8 +68,8 @@ public static class ExtractionDiagnosticCodes
 
     /// <summary>
     /// The preprocessor symbols the assembly was built with are unknown — its PDB has no Compilation
-    /// Options record or the record cannot be read — and a configuration call stands inside a conditional
-    /// compilation directive. The sources are read without symbols, and
+    /// Options record or the record cannot be read — and a compiled source of the assembly holds at least
+    /// one <c>#if</c> directive. The sources are read without symbols, and
     /// <see cref="SourceInactivePreprocessorBranch"/> is not reported. One per extraction. No source
     /// location. No subjects. Feature: empty.
     /// </summary>
