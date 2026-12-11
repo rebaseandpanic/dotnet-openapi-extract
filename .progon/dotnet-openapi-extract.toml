@@ -13,3 +13,19 @@ prepare = ["dotnet build DotNetOpenApiExtract.slnx -c Release"]
 [kind.unit.options]
 project = "DotNetOpenApiExtract.slnx"
 configuration = "Release"
+
+# Mutation testing (Stryker.NET, pinned in .config/dotnet-tools.json): once at the end of a piece of work,
+# on the lines changed since the fork point of the main branch. Workers stay at 2: each test host holds
+# 300-400 MB per integration class (see tests/DotNetOpenApiExtract.Core.Tests/xunit.runner.json).
+[kind.mutation]
+adapter = "stryker-net"
+workdir = "tests/DotNetOpenApiExtract.Core.Tests"
+# prepare runs in workdir: the solution is two levels up.
+prepare = ["dotnet build ../../DotNetOpenApiExtract.slnx -c Release"]
+
+[kind.mutation.options]
+workers = 2
+# The test project references several projects; the product under test in-process is Core (the CLI is run
+# as a process, so its mutants would not be measured).
+args = ["--project", "DotNetOpenApiExtract.Core.csproj"]
+since_paths = ["src/"]
