@@ -1,7 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using Microsoft.CodeAnalysis.Text;
 
 namespace DotNetOpenApiExtract.Core.SourceAnalysis.Configuration;
 
@@ -19,15 +18,15 @@ internal sealed class InactiveBranchScan
 {
     /// <summary>Nothing scanned: no build record, or the configuration is not read.</summary>
     public static InactiveBranchScan None { get; } =
-        new(symbolsKnown: false, [], mayDependOnSymbols: false, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
+        new(symbolsKnown: false, [], hasConditionalDirectives: false, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
 
     private readonly IReadOnlySet<INamedTypeSymbol> _classesOnlyInInactiveBranches;
 
-    internal InactiveBranchScan(bool symbolsKnown, IReadOnlyList<InactiveCall> calls, bool mayDependOnSymbols, IReadOnlySet<INamedTypeSymbol> classesOnlyInInactiveBranches)
+    internal InactiveBranchScan(bool symbolsKnown, IReadOnlyList<InactiveCall> calls, bool hasConditionalDirectives, IReadOnlySet<INamedTypeSymbol> classesOnlyInInactiveBranches)
     {
         SymbolsKnown = symbolsKnown;
         Calls = calls;
-        MayDependOnSymbols = mayDependOnSymbols;
+        HasConditionalDirectives = hasConditionalDirectives;
         _classesOnlyInInactiveBranches = classesOnlyInInactiveBranches;
     }
 
@@ -42,11 +41,11 @@ internal sealed class InactiveBranchScan
     public IReadOnlyList<InactiveCall> Calls { get; }
 
     /// <summary>
-    /// With unknown symbols: whether the configuration may depend on them — the condition of the one
-    /// <c>source.preprocessor-symbols-unknown</c>. A directive crosses a configuration node of the text read, or
-    /// the inactive text names configuration.
+    /// With unknown symbols: whether the compiled sources hold a directive <c>#if</c> — the condition of the one
+    /// <c>source.preprocessor-symbols-unknown</c>. Which configuration depends on the symbols is not told by the
+    /// forms of the code: any directive may change it.
     /// </summary>
-    public bool MayDependOnSymbols { get; }
+    public bool HasConditionalDirectives { get; }
 
     /// <summary>
     /// Whether the options class <paramref name="type"/> is registered in inactive branches of the build and
@@ -81,12 +80,10 @@ internal sealed class InactiveBranchScan
 /// options class, of options not known.
 /// </para>
 /// <para>
-/// Without a record the trees are parsed without symbols, as before, and no call is said to be inactive. The
-/// configuration may depend on the symbols — one warning — when a region of <c>#if</c> … <c>#endif</c> crosses a
-/// configuration node of the text read whole (a listed call or a registration of an options class with its
-/// arguments and delegate, the declaration of an options class), or the inactive text holds a call of the name of
-/// a listed call or of a registration, or the declaration of a type with a base list — by the syntax alone. The
-/// rule is conservative: a needless warning is allowed, a missed one is not.
+/// Without a record the trees are parsed without symbols, as before, and no call is said to be inactive. Any
+/// directive <c>#if</c> of the compiled sources may change the configuration — one warning; the forms of the code
+/// do not tell which configuration depends on the symbols, so none is recognized. Without a directive there is
+/// no warning.
 /// </para>
 /// </remarks>
 internal static class InactiveBranchScanner
@@ -111,17 +108,17 @@ internal static class InactiveBranchScanner
         if (!context.IsConfigurationReadable || context.BuildRecord is not { } record || context.CompilationResult is not { } result)
             return InactiveBranchScan.None;
 
-        var compilation = result.Compilation;
-        var fragments = result.SyntaxTrees.SelectMany(Fragments).ToList();
         if (record.PreprocessorSymbols == null)
         {
-            var mayDepend = fragments.Any(NamesConfiguration) || result.SyntaxTrees.Any(tree => DirectiveCrossesConfiguration(tree, compilation));
-            return new InactiveBranchScan(symbolsKnown: false, [], mayDepend, new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
+            return new InactiveBranchScan(symbolsKnown: false, [], result.SyntaxTrees.Any(HasConditionalDirective),
+                new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default));
         }
 
+        var compilation = result.Compilation;
+        var fragments = result.SyntaxTrees.SelectMany(Fragments).ToList();
         var declarations = new InactiveDeclarations(fragments, compilation);
         var calls = fragments.SelectMany(fragment => CallsIn(fragment, declarations)).ToList();
-        return new InactiveBranchScan(symbolsKnown: true, calls, mayDependOnSymbols: false, ClassesOnlyInInactiveBranches(calls, result.SyntaxTrees, compilation));
+        return new InactiveBranchScan(symbolsKnown: true, calls, hasConditionalDirectives: false, ClassesOnlyInInactiveBranches(calls, result.SyntaxTrees, compilation));
     }
 
     /// <summary>The inactive text of <paramref name="tree"/>, each trivia parsed as C#.</summary>
@@ -136,111 +133,10 @@ internal static class InactiveBranchScanner
         }
     }
 
-    // =========================================================================
-    // Symbols not known
-    // =========================================================================
-
-    /// <summary>
-    /// Whether the inactive text of <paramref name="fragment"/> names configuration, by its syntax alone: a call
-    /// of the name of a listed call of US-8 or of a registration of an options class, or the declaration of a type
-    /// with a base list.
-    /// </summary>
-    private static bool NamesConfiguration(Fragment fragment) =>
-        fragment.Root.DescendantNodes().Any(node => node switch
-        {
-            InvocationExpressionSyntax invocation => ConfigurationSurface.MethodName(invocation.Expression) is { } name
-                                                     && (ConfigurationSurface.ListedCalls.Contains(name, StringComparer.Ordinal)
-                                                         || name == ConfigureOptions
-                                                         || ServiceRegistrations.Contains(name, StringComparer.Ordinal)),
-            TypeDeclarationSyntax { BaseList: not null } => true,
-            _ => false,
-        });
-
-    /// <summary>
-    /// Whether a region of <c>#if</c> … <c>#endif</c> of <paramref name="tree"/> crosses a configuration node of
-    /// the text read, whole: a listed call or a registration of an options class with its arguments and delegate,
-    /// or the declaration of an options class. Only the nodes that touch a region are visited.
-    /// </summary>
-    private static bool DirectiveCrossesConfiguration(SyntaxTree tree, CSharpCompilation compilation)
-    {
-        var root = tree.GetRoot();
-        var regions = ConditionalRegions(root);
-        if (regions.Count == 0)
-            return false;
-
-        var model = compilation.GetSemanticModel(tree);
-        return root.DescendantNodes(node => Crosses(regions, node.FullSpan))
-            .Where(node => Crosses(regions, node.Span))
-            .Any(node => node switch
-            {
-                InvocationExpressionSyntax invocation => ConfigurationNodes.CallNode(invocation, model) != null || IsRegistration(invocation, model),
-                TypeDeclarationSyntax { BaseList: not null } type => ConfigurationNodes.ClassNode(type, model) != null,
-                _ => false,
-            });
-    }
-
-    /// <summary>
-    /// Whether <paramref name="invocation"/> of the text read is a registration of an options class:
-    /// <c>ConfigureOptions&lt;T&gt;</c> of a class of options of the document (or not bound), <c>AddTransient</c> /
-    /// <c>AddSingleton</c> / <c>AddScoped</c> of an options interface. A method of the project is none, whatever its name.
-    /// </summary>
-    private static bool IsRegistration(InvocationExpressionSyntax invocation, SemanticModel model)
-    {
-        if (GenericNameOf(invocation) is not { } generic)
-            return false;
-        var name = generic.Identifier.ValueText;
-        var arguments = generic.TypeArgumentList.Arguments;
-        var configuresOptions = name == ConfigureOptions && arguments is [var type]
-            ? Bound(model, type) is not { } bound || OptionsOfClass(bound) != null
-            : ServiceRegistrations.Contains(name, StringComparer.Ordinal) && arguments.Count is 1 or 2
-              && (Bound(model, arguments[0]) is { } service
-                  ? ConfigurationSurface.OptionsInterfaceOfSymbol(service) != null
-                  : ConfigurationSurface.OptionsInterfaceOf(arguments[0]) != null);
-        return configuresOptions
-               && !(model.GetSymbolInfo(invocation).Symbol is IMethodSymbol method && ConfigurationSurface.IsDeclaredInSource(method));
-    }
-
-    /// <summary>
-    /// The spans from each outermost <c>#if</c> to its <c>#endif</c> (to the end of the text when it has none):
-    /// disjoint, in the order of the text. A nested <c>#if</c> lies inside its outer span.
-    /// </summary>
-    private static List<TextSpan> ConditionalRegions(SyntaxNode root)
-    {
-        var regions = new List<TextSpan>();
-        var open = new Stack<int>();
-        foreach (var trivia in root.DescendantTrivia())
-        {
-            if (trivia.IsKind(SyntaxKind.IfDirectiveTrivia))
-                open.Push(trivia.FullSpan.Start);
-            else if (trivia.IsKind(SyntaxKind.EndIfDirectiveTrivia) && open.Count > 0)
-            {
-                var start = open.Pop();
-                if (open.Count == 0)
-                    regions.Add(TextSpan.FromBounds(start, trivia.FullSpan.End));
-            }
-        }
-
-        // Not closed: from the outermost #if not closed to the end of the text, after every closed span.
-        if (open.Count > 0)
-            regions.Add(TextSpan.FromBounds(open.Last(), root.FullSpan.End));
-        return regions;
-    }
-
-    /// <summary>Whether <paramref name="span"/> crosses one of <paramref name="regions"/> (disjoint, in order): a binary search.</summary>
-    private static bool Crosses(List<TextSpan> regions, TextSpan span)
-    {
-        // The first region that ends after the span starts; it crosses the span when it starts before the span ends.
-        int low = 0, high = regions.Count;
-        while (low < high)
-        {
-            var middle = (low + high) / 2;
-            if (regions[middle].End <= span.Start)
-                low = middle + 1;
-            else
-                high = middle;
-        }
-        return low < regions.Count && regions[low].Start < span.End;
-    }
+    /// <summary>Whether <paramref name="tree"/> holds a directive <c>#if</c>.</summary>
+    private static bool HasConditionalDirective(SyntaxTree tree) =>
+        tree.GetCompilationUnitRoot() is { ContainsDirectives: true } root
+        && root.GetFirstDirective(directive => directive.IsKind(SyntaxKind.IfDirectiveTrivia)) != null;
 
     // =========================================================================
     // Symbols known

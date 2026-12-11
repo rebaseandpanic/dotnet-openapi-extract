@@ -67,7 +67,10 @@ public sealed class PreprocessorBranchTests
         };
     }
 
-    /// <summary>A program whose only directives hold plain code and names in a comment and a string.</summary>
+    /// <summary>
+    /// A program whose only directives hold plain code and names in a comment and a string. With unknown symbols
+    /// it gives one warning: any directive may change the configuration (spec.md, changelog 2026-12-11).
+    /// </summary>
     private const string PlainDirectivesProgram = """
         using Microsoft.AspNetCore.Builder;
         using Microsoft.Extensions.DependencyInjection;
@@ -94,13 +97,14 @@ public sealed class PreprocessorBranchTests
         app.Run();
         """;
 
-    /// <summary>The same program without any directive.</summary>
+    /// <summary>The same program without any directive: <c>#if</c> stands only in a comment.</summary>
     private const string NoDirectiveProgram = """
         using Microsoft.AspNetCore.Builder;
         using Microsoft.Extensions.DependencyInjection;
         using Microsoft.OpenApi;
 
         var builder = WebApplication.CreateBuilder(args);
+        // #if SYMBOL c.SwaggerDoc("v1", …) #endif is a comment, not a directive.
         builder.Services.AddSwaggerGen(c => c.AddSecurityDefinition("P_Plain", new OpenApiSecurityScheme
         {
             Type = SecuritySchemeType.ApiKey,
@@ -212,7 +216,7 @@ public sealed class PreprocessorBranchTests
 
     [Theory]
     [MemberData(nameof(UnusablePdb))]
-    public void UnusablePdb_DirectivesWithoutConfigurationCalls_GiveNoWarningOfUs7(string variant)
+    public void UnusablePdb_DirectivesWithoutConfigurationCalls_GiveOneSymbolsUnknown(string variant)
     {
         using var output = UnknownRecord(variant);
         using var root = new TempDirectory();
@@ -221,7 +225,10 @@ public sealed class PreprocessorBranchTests
         var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
 
         SchemeNames(document).Should().Contain("P_Plain");
-        OfCode(diagnostics, Unknown).Should().BeEmpty();
+        var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
+        unknown.SourceLocation.Should().BeNull();
+        unknown.Feature.Should().BeNullOrEmpty();
+        unknown.Subjects.Should().BeEmpty();
         OfCode(diagnostics, Inactive).Should().BeEmpty();
     }
 
@@ -277,11 +284,30 @@ public sealed class PreprocessorBranchTests
 
     [Theory]
     [MemberData(nameof(UnknownRecordWithDocuments))]
-    public void UnknownRecord_DirectivesWithoutConfigurationCalls_GiveNoWarningOfUs7(string variant)
+    public void UnknownRecord_DirectivesWithoutConfigurationCalls_GiveOneSymbolsUnknown(string variant)
     {
         using var output = UnknownRecord(variant);
         using var root = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll, withObj: true);
         File.WriteAllText(Path.Combine(root.Path, "Program.cs"), PlainDirectivesProgram);
+
+        var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
+
+        OfCode(diagnostics, ExtractionDiagnosticCodes.SourceCompiledFilesUnconfirmed).Should().BeEmpty();
+        SchemeNames(document).Should().Contain("P_Plain");
+        var unknown = OfCode(diagnostics, Unknown).Should().ContainSingle().Subject;
+        unknown.SourceLocation.Should().BeNull();
+        unknown.Feature.Should().BeNullOrEmpty();
+        unknown.Subjects.Should().BeEmpty();
+        OfCode(diagnostics, Inactive).Should().BeEmpty();
+    }
+
+    [Theory]
+    [MemberData(nameof(UnknownRecordWithDocuments))]
+    public void UnknownRecord_NoDirective_GivesNoWarningOfUs7(string variant)
+    {
+        using var output = UnknownRecord(variant);
+        using var root = BuildOutputVariants.SourceRootCopy(TestPaths.PreprocessorSymbolApiDll, withObj: true);
+        File.WriteAllText(Path.Combine(root.Path, "Program.cs"), NoDirectiveProgram);
 
         var (document, diagnostics) = Build(output.AssemblyPath, root.Path);
 
@@ -399,6 +425,7 @@ public sealed class PreprocessorBranchTests
     // ── With unknown symbols, configuration under a directive in any form ────
 
     private const string UnknownHeader = """
+        using System.Text.Json;
         using Microsoft.AspNetCore.Builder;
         using Microsoft.Extensions.DependencyInjection;
         using Microsoft.Extensions.Options;
@@ -438,8 +465,9 @@ public sealed class PreprocessorBranchTests
         """;
 
     /// <summary>
-    /// Configuration that may depend on the symbols: the statements of the program, the declarations after it,
-    /// and the scheme the branch read gives (<see langword="null"/>: not asserted).
+    /// Programs with a directive <c>#if</c>: the statements of the program, the declarations after it, and the
+    /// scheme the branch read gives (<see langword="null"/>: not asserted). Each gives one warning, whatever the
+    /// directive holds (spec.md, changelog 2026-12-11).
     /// </summary>
     private static readonly (string Statements, string Declarations, string? Scheme)[] OnlyUnderADirective =
     [
@@ -472,6 +500,149 @@ public sealed class PreprocessorBranchTests
          "#if SYMBOL\npublic sealed class BuildJsonOptions : IConfigureOptions<MvcJson>\n{\n    public const string Mode = \"special\";\n    public void Configure(MvcJson o) => o.JsonSerializerOptions.WriteIndented = true;\n}\n#else\npublic sealed class BuildJsonOptions\n{\n    public const string Mode = \"default\";\n}\n#endif", null),
         ("_ = new Tools.Setup();\n\n#if SYMBOL\nbuilder.Services.ConfigureOptions<Tools.Setup>();\n#endif",
          "#if SYMBOL\nnamespace Tools\n{\n    sealed class Setup : IConfigureOptions<MvcJson>\n    {\n        public void Configure(MvcJson o) { }\n    }\n}\n#else\nnamespace Tools\n{\n    sealed class Setup { }\n}\n#endif", null),
+        // a directive inside the delegate of Configure on AddOptions<T>()
+        ("""
+         builder.Services.AddOptions<MvcJson>().Configure(options =>
+         {
+         #if SYMBOL
+             options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+         #else
+             options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+         #endif
+         });
+         """, "", null),
+        // a directive inside the part of a partial options class without the base list
+        ("builder.Services.ConfigureOptions<ReviewSetup>();",
+         """
+         sealed partial class ReviewSetup : IConfigureOptions<MvcJson> { }
+
+         sealed partial class ReviewSetup
+         {
+             public void Configure(MvcJson options)
+             {
+         #if SYMBOL
+                 options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+         #else
+                 options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+         #endif
+             }
+         }
+         """, null),
+        // a call written with a verbatim name under a directive
+        ("""
+         builder.Services.Configure<MvcJson>(options =>
+             options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+         #if SYMBOL
+         builder.Services.@PostConfigure<MvcJson>(options =>
+             options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+         #endif
+         """, "", null),
+        // a directive in the body of a method group given as the delegate of a registration
+        ("builder.Services.AddSwaggerGen(SwaggerSetup.Configure);",
+         """
+         static class SwaggerSetup
+         {
+             public static void Configure(SwaggerGenOptions c)
+             {
+                 var info = new OpenApiInfo { Title = "NotSymbol", Version = "1.0" };
+         #if SYMBOL
+                 info.Title = "Symbol";
+         #endif
+                 c.SwaggerDoc("v1", info);
+             }
+         }
+         """, null),
+        // the same in a method group of the JSON options
+        ("builder.Services.AddControllers().AddJsonOptions(JsonSetup.Configure);",
+         """
+         static class JsonSetup
+         {
+             public static void Configure(MvcJson o)
+             {
+         #if SYMBOL
+                 o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
+         #else
+                 o.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+         #endif
+             }
+         }
+         """, null),
+        // a directive inside the delegate of PostConfigure on AddOptions<T>()
+        ("""
+         builder.Services.AddOptions<MvcJson>().PostConfigure(options =>
+         {
+         #if SYMBOL
+             options.JsonSerializerOptions.WriteIndented = true;
+         #endif
+         });
+         """, "", null),
+        // a directive around a whole method of the part of a partial options class without the base list
+        ("builder.Services.ConfigureOptions<ReviewSetupWhole>();",
+         """
+         sealed partial class ReviewSetupWhole : IConfigureOptions<MvcJson> { }
+
+         sealed partial class ReviewSetupWhole
+         {
+         #if SYMBOL
+             public void Configure(MvcJson options) => options.JsonSerializerOptions.WriteIndented = true;
+         #else
+             public void Configure(MvcJson options) => options.JsonSerializerOptions.WriteIndented = false;
+         #endif
+         }
+         """, null),
+        // a record of an object read by the configuration (US-5) under a directive, outside the delegate
+        ("""
+         var info = new OpenApiInfo { Title = "NotSymbol", Version = "1.0" };
+         #if SYMBOL
+         info.Title = "Symbol";
+         #endif
+         builder.Services.AddSwaggerGen(c => c.SwaggerDoc("v1", info));
+         """, "", null),
+        // the argument of a method of the project under a directive
+        ("""
+         #if SYMBOL
+         builder.Services.AddDocs("Symbol");
+         #else
+         builder.Services.AddDocs("NotSymbol");
+         #endif
+         """,
+         """
+         static class DocsSetup
+         {
+             public static IServiceCollection AddDocs(this IServiceCollection services, string title) =>
+                 services.AddSwaggerGen(c => c.SwaggerDoc("v1", new OpenApiInfo { Title = title, Version = "1.0" }));
+         }
+         """, null),
+        // a constant the configuration reads, under a directive
+        ("builder.Services.AddSwaggerGen(c => c.SwaggerDoc(\"v1\", new OpenApiInfo { Title = Titles.Name, Version = \"1.0\" }));",
+         """
+         static class Titles
+         {
+         #if SYMBOL
+             public const string Name = "Symbol";
+         #else
+             public const string Name = "NotSymbol";
+         #endif
+         }
+         """, null),
+        // a return and a removal of the registrations under a directive
+        ("""
+         #if SYMBOL
+         return;
+         #endif
+         builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();
+         """, "", null),
+        ("""
+         builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();
+         #if SYMBOL
+         builder.Services.RemoveAll<IConfigureOptions<SwaggerGenOptions>>();
+         #endif
+         """, "", null),
+        // a method of the project named as a registration of an options class, under a directive
+        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif",
+         "static class Registry\n{\n    public static void ConfigureOptions<T>() { }\n}", null),
+        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif",
+         "static class Registry\n{\n    public static void AddSingleton<TService, TImplementation>() { }\n}", null),
     ];
 
     public static TheoryData<string, int> OnlyUnderADirectiveRows()
@@ -485,7 +656,7 @@ public sealed class PreprocessorBranchTests
 
     [Theory]
     [MemberData(nameof(OnlyUnderADirectiveRows))]
-    public void UnknownSymbols_ConfigurationUnderADirectiveInAnyForm_GivesOneSymbolsUnknown(string variant, int row)
+    public void UnknownSymbols_AnyDirective_GivesOneSymbolsUnknown(string variant, int row)
     {
         var (statements, declarations, scheme) = OnlyUnderADirective[row];
 
@@ -497,40 +668,6 @@ public sealed class PreprocessorBranchTests
         OfCode(diagnostics, Inactive).Should().BeEmpty();
         if (scheme != null)
             SchemeNames(document).Should().Contain(scheme);
-    }
-
-    /// <summary>
-    /// A method of the project named as a registration of an options class, called under a directive: the
-    /// statements of the program and the declarations after it. The class is registered outside the directive.
-    /// </summary>
-    private static readonly (string Statements, string Declarations)[] ProjectMethodsUnderADirective =
-    [
-        // the example of the review
-        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.ConfigureOptions<NotSymbolSwaggerOptions>();\n#endif",
-         "static class Registry\n{\n    public static void ConfigureOptions<T>() { }\n}"),
-        ("builder.Services.ConfigureOptions<NotSymbolSwaggerOptions>();\n\n#if !SYMBOL\nRegistry.AddSingleton<IConfigureOptions<SwaggerGenOptions>, NotSymbolSwaggerOptions>();\n#endif",
-         "static class Registry\n{\n    public static void AddSingleton<TService, TImplementation>() { }\n}"),
-    ];
-
-    public static TheoryData<string, int> ProjectMethodsUnderADirectiveRows()
-    {
-        var rows = new TheoryData<string, int>();
-        foreach (var variant in new[] { "no-pdb", "no-record" })
-            for (var i = 0; i < ProjectMethodsUnderADirective.Length; i++)
-                rows.Add(variant, i);
-        return rows;
-    }
-
-    [Theory]
-    [MemberData(nameof(ProjectMethodsUnderADirectiveRows))]
-    public void UnknownSymbols_AProjectMethodNamedAsARegistrationUnderADirective_IsNotConfiguration(string variant, int row)
-    {
-        var (statements, declarations) = ProjectMethodsUnderADirective[row];
-
-        var (_, diagnostics) = BuildUnknownWithProgram(variant, UnknownHeader + statements + "\n" + UnknownFooter + declarations + "\n");
-
-        OfCode(diagnostics, Unknown).Should().BeEmpty();
-        OfCode(diagnostics, Inactive).Should().BeEmpty();
     }
 
     // ── With known symbols, the inactive call in any form ────────────────────
@@ -815,6 +952,22 @@ public sealed class PreprocessorBranchTests
           sealed class DebugSetup : ExternalSetupBase { }
           #endif
           """, 4, "ConfigureOptions", "" },
+        // a typed call written with a verbatim name
+        { """
+          using System.Text.Json;
+          using MvcJson = Microsoft.AspNetCore.Mvc.JsonOptions;
+
+          var builder = WebApplication.CreateBuilder(args);
+          builder.Services.Configure<MvcJson>(options =>
+              options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase);
+          #if SYMBOL
+          builder.Services.@PostConfigure<MvcJson>(options =>
+              options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower);
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 8, "PostConfigure", "json" },
     };
 
     [Theory]
