@@ -176,15 +176,16 @@ public static class InvocationMatcher
 
     /// <summary>
     /// Returns the rightmost simple identifier name from a method-call expression.
-    /// For <c>builder.Services.AddControllers()</c>, returns <c>"AddControllers"</c>.
+    /// For <c>builder.Services.AddControllers()</c>, returns <c>"AddControllers"</c>. The name is the one the compiler
+    /// reads: <c>@AddControllers</c> is <c>AddControllers</c>.
     /// </summary>
     public static string? GetSimpleMethodName(ExpressionSyntax expression)
     {
         return expression switch
         {
-            MemberAccessExpressionSyntax mae => mae.Name.Identifier.Text,
-            IdentifierNameSyntax id          => id.Identifier.Text,
-            GenericNameSyntax gen            => gen.Identifier.Text,
+            MemberAccessExpressionSyntax mae => mae.Name.Identifier.ValueText,
+            IdentifierNameSyntax id          => id.Identifier.ValueText,
+            GenericNameSyntax gen            => gen.Identifier.ValueText,
             _                                => null,
         };
     }

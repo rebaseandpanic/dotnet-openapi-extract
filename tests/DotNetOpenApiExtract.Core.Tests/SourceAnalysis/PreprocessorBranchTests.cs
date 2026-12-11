@@ -968,6 +968,35 @@ public sealed class PreprocessorBranchTests
           var app = builder.Build();
           app.Run();
           """, 8, "PostConfigure", "json" },
+        { """
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.@Configure<Microsoft.AspNetCore.Mvc.JsonOptions>(o => o.JsonSerializerOptions.WriteIndented = true);
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+          """, 4, "Configure", "json" },
+        { """
+          using Microsoft.Extensions.Options;
+
+          var builder = WebApplication.CreateBuilder(args);
+
+          #if SYMBOL
+          builder.Services.@ConfigureOptions<VerbatimCallJson>();
+          #endif
+
+          var app = builder.Build();
+          app.Run();
+
+          #if SYMBOL
+          sealed class VerbatimCallJson : IConfigureOptions<Microsoft.AspNetCore.Mvc.JsonOptions>
+          {
+              public void Configure(Microsoft.AspNetCore.Mvc.JsonOptions o) { }
+          }
+          #endif
+          """, 6, "ConfigureOptions", "json" },
     };
 
     [Theory]

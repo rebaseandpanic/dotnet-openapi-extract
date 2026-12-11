@@ -379,11 +379,12 @@ internal static class ConfigurationSurface
 
     /// <summary>
     /// The simple name of the method a call expression names: <c>M</c> of <c>M(…)</c>, <c>x.M(…)</c>,
-    /// <c>M&lt;T&gt;(…)</c>, and of <c>x?.M(…)</c>, whose expression is a member binding.
+    /// <c>M&lt;T&gt;(…)</c>, and of <c>x?.M(…)</c>, whose expression is a member binding — as the compiler reads it
+    /// (<c>@M</c> is <c>M</c>).
     /// </summary>
     public static string? MethodName(ExpressionSyntax expression) => expression switch
     {
-        MemberBindingExpressionSyntax binding => binding.Name.Identifier.Text,
+        MemberBindingExpressionSyntax binding => binding.Name.Identifier.ValueText,
         _ => InvocationMatcher.GetSimpleMethodName(expression),
     };
 
