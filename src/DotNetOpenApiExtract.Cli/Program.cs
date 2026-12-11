@@ -128,18 +128,18 @@ var formatOption = new Option<string>("--format")
 var titleOption = new Option<string?>("--title")
 {
     Description = "API title. Defaults to [AssemblyTitle], then [AssemblyProduct], then the Title of SwaggerDoc / " +
-                  "AddOpenApi in Program.cs, then DLL file name",
+                  "AddOpenApi in the code, then DLL file name",
 };
 
 var versionOption = new Option<string?>("--version")
 {
-    Description = "Document version (info.version). Defaults to the Version of SwaggerDoc / AddOpenApi in Program.cs, then v1",
+    Description = "Document version (info.version). Defaults to the Version of SwaggerDoc / AddOpenApi in the code, then v1",
 };
 
 var descriptionOption = new Option<string?>("--description")
 {
     Description = "API description written to the info block. Defaults to [AssemblyDescription], then the Description " +
-                  "of SwaggerDoc / AddOpenApi in Program.cs",
+                  "of SwaggerDoc / AddOpenApi in the code",
 };
 
 var xmlOption = new Option<string[]>("--xml")
@@ -293,7 +293,7 @@ var openIdConnectUrlOption = new Option<string[]>("--openid-connect-url")
 var summaryOption = new Option<string?>("--summary")
 {
     Description = "Short summary of the API (info.summary, OpenAPI 3.1+; omitted with a warning for 3.0). " +
-                  "Wins over OpenApiInfo.Summary in Program.cs",
+                  "Wins over OpenApiInfo.Summary in the code",
 };
 
 var serverNameOption = new Option<string[]>("--server-name")
@@ -352,11 +352,13 @@ var noEnumVarnamesOption = new Option<bool>("--no-enum-varnames")
 
 var rootCommand = new RootCommand(
     "Extract an OpenAPI specification from a compiled .NET assembly without running the application.\n\n" +
-    "Program.cs is read as source code and never run, so configuration that exists only at run time is not seen: " +
+    "The configuration is read as source code, from the entry point along the code it runs (Startup, methods of the " +
+    "project, options classes, Configure<T>), and never run. Configuration not proved to run on every start is not " +
+    "applied and gives a warning; configuration that exists only at run time is not seen: " +
     "values from IConfiguration, appsettings and environment variables, anything computed at startup, and Swashbuckle " +
     "filters (IDocumentFilter, IOperationFilter, ISchemaFilter) or AddOpenApi transformers. A value the tool recognizes " +
     "but cannot compute is reported as a warning with its file:line and, where one exists, the flag that sets it. " +
-    "Document metadata is read from the OpenApiInfo of SwaggerDoc / AddOpenApi in Program.cs; a flag overrides it. " +
+    "Document metadata is read from the OpenApiInfo of SwaggerDoc / AddOpenApi; a flag overrides it. " +
     "Set document metadata explicitly with --title, --version, --description, --summary, --contact-name, " +
     "--contact-email, --contact-url, --license-name, --license-url, --license-identifier, --terms-of-service and --server; " +
     "the addresses of OAuth 2 and OpenID Connect schemes with --oauth-authorization-url, --oauth-token-url, " +
