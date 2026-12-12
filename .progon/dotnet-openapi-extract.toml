@@ -1,5 +1,9 @@
 schema = 1
 root = ".."
+# Mutation over the work diff collects per-test coverage for the whole suite (~2 h) before the first mutant.
+[limits]
+max_timeout_seconds = 43200
+
 [defaults]
 adapter = "dotnet"
 image = "mcr.microsoft.com/dotnet/sdk:10.0"
